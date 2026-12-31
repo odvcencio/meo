@@ -1,0 +1,45 @@
+pkg meo.protocol
+
+import std.text
+
+const (
+    OP_RESOURCE: u8 = 24
+    STYLE: u8 = 1
+    IMAGE: u8 = 2
+    SCRIPT: u8 = 3
+    JSON_DATA: u8 = 4
+    RESOURCE_LIMIT: usize = 16
+    IMAGE_PIXELS: usize = 32768
+    IMAGE_AREA: usize = 1572864
+)
+
+// The renderer supplies only a reference. Derive the authority from the
+// supervisor's final document URL, including the effective port.
+func ResourceUrl(base: []u8, ref: []u8, mut out: []mut u8) -> usize {
+    var page: UrlParts
+    var item: UrlParts
+    let path = text.TrimAscii(ref)
+    if path.len == 0 || path[0] == 35 || !ParseUrl(base, &mut page) || page.host_len == 0 {
+        return 0
+    }
+    let n = ResolveRedirect(base, path, out)
+    guard n > 0 && ParseUrl(out[..n], &mut item) && page.port == item.port && eqAsciiCI(base[..page.scheme_len], out[..item.scheme_len]) && eqAsciiCI(base[page.host_off..page.host_off + page.host_len], out[item.host_off..item.host_off + item.host_len]) else {
+        return 0
+    }
+    return n
+}
+
+func Crc32(data: []u8) -> u32 {
+    var crc: u32 = 0xffffffffu32
+    for i in 0..data.len {
+        crc ^= data[i] as u32
+        for _b in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    return crc ^ 0xffffffffu32
+}

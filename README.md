@@ -119,7 +119,17 @@ Use the `ref` fields in `result.structuredContent.a11y` for `type_text` and `cli
 | Navigation and input | `navigate`, `go_back`, `go_forward`, `reload`, `scroll_to`, `type_text`, `click`, `eval_script`. Pass an absolute document coordinate in pixels as `y` to `scroll_to`. |
 | 9P2000.L | Walk to `/tabs/0/` over TCP. This path always points to the active tab. Read `url`, `markdown`, `a11y`, `policy`, `console` or `shot.png`. Start each PNG at offset zero. Write a single direct `click` or `type_text` object to `act` at offset zero. |
 
-The default policy lets agents inspect the page and call `navigate`. Use `--allow-mutate` to enable clicks, typing, tab changes, history, reload and scrolling. A click can run a compiled Kuda handler on a built-in page or an inline script on a fetched page. `--allow-script` separately enables direct script evaluation. `--allow-local` permits local HTTP fixtures. Repeat `--allow-origin HOST` to restrict requests and redirects to specific host names.
+The default policy lets agents inspect the page and call `navigate`. Use `--allow-mutate` to enable clicks, typing, tab changes, history, reload and scrolling. Page scripts run automatically inside the renderer cell on fetched pages. `--allow-script` separately enables direct evaluation by an agent. `--allow-local` permits local HTTP fixtures. Repeat `--allow-origin HOST` to restrict requests and redirects to specific host names.
+
+## Load styles, images and scripts
+
+Open an HTML page normally. Mèo resolves linked stylesheets, PNG images, external scripts and startup JSON requests against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. The network worker requires a 200 response with the matching media type and no content compression. It rejects redirects for these resources. A page can request up to 16 resources with a combined body limit of 1 MiB. Mèo stops starting requests after 15 seconds.
+
+- Linked stylesheets up to 64 KiB participate in the cascade alongside embedded styles. Use simple tag, class and ID selectors.
+- Use non-interlaced PNGs up to 1024 × 1024. The renderer keeps at most 16,384 samples per image and 32,768 per document. Large images lose detail. Provide `alt` text for failed or unsupported images, including JPEG and WebP.
+- Inline, classic and module scripts share a bounded Kuda interpreter. It handles selectors, text and class changes, input and click listeners, template strings, simple functions, and list construction with `for…of` and `createElement`. Top-level `await fetch` can read a same-origin JSON object up to 4 KiB during startup. It lacks module imports, a general promise queue, and the APIs required by most framework bundles.
+
+See [the example app](tests/identity/app.kd) for the supported syntax and the five responses served by the test site.
 
 ## Use Factotum with a test site
 
@@ -206,7 +216,7 @@ The runner checks terminal output, permission defaults, script evaluation and th
 
 A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
-The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service signs a mutual TLS login. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates five HTTPS requests for a local travel app. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the itinerary from JSON, both counter states and the external theme, PNG and confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
 
 ### Test live HTTPS browsing
 

@@ -8,7 +8,7 @@ import (
     std.text
 )
 
-func loadHtml(origin: &mut cell.CellHandle, html: []u8, mut scratch: []mut u8) -> bool uses /proc:exec {
+func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     var payload: [262152]u8
     if html.len + 8 > payload.len {
         return false
@@ -16,7 +16,37 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, mut scratch: []mut u8) -
     protocol.PutI32Le(payload[..], 0, VIEW_W)
     protocol.PutI32Le(payload[..], 4, VIEW_H)
     let _c = text.Put(payload[..], 8, html)
-    return ipcCall(origin, protocol.OP_LOAD_DOC, 0u8, payload[0..8 + html.len], scratch).is_some()
+    var request: [2049]u8
+    var reply = ipcCall(origin, protocol.OP_LOAD_DOC, 1u8, payload[..8 + html.len], request[..])
+    var budget = 1048576usize
+    let start = clock.mono_ns()
+    for i in 0..protocol.RESOURCE_LIMIT {
+        if reply.is_none() || reply.val.len == 0 {
+            return reply.is_some()
+        }
+        if budget == 0 || clock.mono_ns() - start > 15000000000u64 {
+            break
+        }
+        let kind = request[0]
+        var url: [2048]u8
+        let n = protocol.ResourceUrl(base, reply.val[1..], url[..])
+        var size: usize
+        if n != 0 && kind >= protocol.STYLE && kind <= protocol.JSON_DATA {
+            var final: [2048]u8
+            var len: usize
+            let result = fetchViaNetBroker(broker, policy, url[..n], kind, payload[..262144], final[..], &mut len)
+            if result.is_some() && result.val.len <= budget && text.Equal(url[..n], final[..len]) {
+                size = result.val.len
+                budget -= size
+            }
+        }
+        reply = ipcCall(origin, protocol.OP_RESOURCE, 0u8, payload[..size], request[..])
+    }
+    if reply.is_none() || reply.val.len == 0 {
+        return reply.is_some()
+    }
+    // Finish with whatever the cell already has.
+    return ipcCall(origin, protocol.OP_RESOURCE, 1u8, b"", request[..]).is_some()
 }
 
 func renderFrame(origin: &mut cell.CellHandle, shm: &cell.ShmRegion, has_shm: bool, fb: &mut compositor.Framebuffer, mut dl_buf: []mut u8, readback: bool) -> bool uses /io/stderr:wo, /gpu:rw, /window:rw, /proc:exec {
@@ -71,7 +101,7 @@ func initBroker(h: &mut cell.CellHandle, ca: str) -> bool uses /fs:ro, /proc:exe
     return n != 0 && ipcCall(h, protocol.OP_NET_INIT, 0u8, buf[..n], result[..]).is_some()
 }
 
-func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, resource: u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     *final_url_len = 0
     if protocol.CheckNavigation(policy, url).err != 0 {
         return none
@@ -79,7 +109,7 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if os.windows() && desktopWeb && publicSize > 0 {
         let local = protocol.LocalClient(policy, identityOrigin.bytes(), url)
         if local.is_some() {
-            let result = localLogin(netCell, url, &local.val, body_out)
+            let result = localLogin(netCell, url, &local.val, resource, body_out)
             if result.is_some() {
                 *final_url_len = text.Put(final_url_out, 0, url)
             }
@@ -103,9 +133,9 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if rp == 0 {
         return none
     }
-    var flags: u8
+    var flags = resource << 1u8
     if policy.allow_local {
-        flags = 1u8
+        flags |= 1u8
     }
     var respBuf: [266240]u8
     let respOpt = if useIdentity {
@@ -158,8 +188,8 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
     var body: [262144]u8
     var finalUrl: [2048]u8
     var finalLen: usize
-    let html = fetchViaNetBroker(broker, policy, target, body[..], finalUrl[..], &mut finalLen)
-    if html.is_none() || !loadHtml(origin, html.val, status[..]) {
+    let html = fetchViaNetBroker(broker, policy, target, 0, body[..], finalUrl[..], &mut finalLen)
+    if html.is_none() || !loadHtml(origin, html.val, finalUrl[..finalLen], broker, policy) {
         return false
     }
     * urlLen = text.Put(url[..], 0, finalUrl[0..finalLen])

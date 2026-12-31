@@ -36,7 +36,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
     if roots.is_none() || resolvers.is_none() || pos != data.val.len {
         return 1
     }
-    let transport = netbroker.Transport.{ roots: roots.val, resolvers: resolvers.val }
+    var transport = netbroker.Transport.{ roots: roots.val, resolvers: resolvers.val }
     sendResp(protocol.OP_RESP_OK, b"ready")
     var rx: [262156]u8
     var body: [262144]u8
@@ -58,7 +58,11 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
         }
         if hdr.op == protocol.OP_NET_DECODE {
             // This response is already authenticated. Never follow a redirect.
-            let result = netbroker.DecodeLocalResponse(pay, hdr.flags == 1, body[..])
+            if !netbroker.accepts(hdr.flags >> 1u8, pay) {
+                sendResp(protocol.OP_RESP_ERR, b"invalid resource type")
+                continue
+            }
+            let result = netbroker.DecodeLocalResponse(pay, (hdr.flags & 1u8) != 0, body[..])
             if result.is_none() {
                 sendResp(protocol.OP_RESP_ERR, b"invalid local response")
             } else {
@@ -84,6 +88,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             }
             let cert = certOpt.val
             var resp: netbroker.FetchResponse
+            transport.resource = hdr.flags >> 1u8
             let fetched = netbroker.Fetch(&transport, &policy, urlOpt.val, cert, body[..], &mut resp)
             if fetched.err != 0 {
                 sendResp(protocol.OP_RESP_ERR, b"fetch denied or failed")

@@ -1,0 +1,141 @@
+pkg main
+
+import (
+    meo.compositor
+    std.text
+)
+
+// Each dependency is a separate HTTPS response. None of the initial HTML
+// contains the JSON title, the painted colors, or the final counter text.
+const page = """
+<link rel="stylesheet" href="./assets/site.css">
+<body>
+<img src="assets/dawn.png" alt="Sunrise over the bay" width="576">
+<h1 id="title">Loading</h1>
+<div id="stops"></div>
+<input id="name" placeholder="Your name">
+<button id="join">Join trip</button>
+<p id="status">Waiting</p>
+<p>Signed in with Factotum</p>
+<input type="password" value="private-canary">
+<script type="module" src="/app.js"></script>
+</body>
+"""
+
+const style = """
+/* External theme */
+body { background: #102c40; color: #f1f6f5; padding: 24px; }
+h1 { color: #ffe4bb; }
+.stop { background: #164559; color: #ffdfaf; padding: 8px; margin: 4px; }
+#stops { display: flex; gap: 8px; }
+button { background: #fcb379; color: #112c40; width: 180px; padding: 10px; }
+.ready { background: #11675b; color: #ffffff; padding: 12px; }
+"""
+
+const app = """
+const response = await fetch('./trip.json');
+const trip = await response.json();
+const guest = document.querySelector('#name');
+const status = document.getElementById('status');
+let count = trip.booked;
+document.querySelector('#title').textContent = trip.title;
+const list = document.querySelector('#stops');
+for (const stop of trip.stops) {
+    const card = document.createElement('div');
+    card.className = 'stop';
+    card.textContent = `${stop.time}  /  ${stop.name}`;
+    list.appendChild(card);
+}
+function render() {
+    status.textContent = `Welcome ${guest.value} | Party of ${count}`;
+}
+guest.addEventListener('input', render);
+document.querySelector('#join').addEventListener('click', () => {
+    count++;
+    status.className = 'ready';
+    render();
+});
+"""
+
+var art: compositor.Framebuffer
+
+var png: [16384]u8
+
+func sunrise() -> []u8 {
+    compositor.Clear(&mut art, 96, 32, 0xfe9671u32)
+    for row in 0..32 {
+        for col in 0..96 {
+            let x = col as i32 - 63
+            let y = row as i32 - 14
+            var color = 0xfe9671u32
+            if x * x + y * y <= 81 {
+                color = 0xffe4bbu32
+            }
+            if row >= 19 {
+                color = if (row % 3 == 0 && x * x < 128) {
+                    0xffc38au32
+                } else {
+                    0x248790u32
+                }
+            }
+            if row >= 8 + col || row >= 13 + (95 - col) {
+                color = 0x164559u32
+            }
+            art.pixels[row * 96 + col] = color
+        }
+    }
+    let n = compositor.EncodePng(&art, png[..])
+    assert(n > 0)
+    return png[..n]
+}
+
+func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
+    let paths = ["/", "/assets/site.css", "/assets/dawn.png", "/app.js", "/trip.json"]
+    let types = ["text/html", "text/css; charset=utf-8", "image/png", "text/javascript", "application/json"]
+    var line: [128]u8
+    let prefix = format(line[..], "GET {} HTTP/1.1\r\nHost: localhost:", paths[index]) ?? ""
+    assert(prefix.len > 0 && request.as_str().starts_with(prefix))
+    let body = match index {
+        0 => page.bytes(),
+        1 => style.bytes(),
+        2 => sunrise(),
+        3 => app.bytes(),
+        _ => b"{\"title\":\"Hạ Long Bay\",\"booked\":2,\"stops\":[{\"time\":\"07:00\",\"name\":\"Marina\"},{\"time\":\"09:30\",\"name\":\"Pearl Farm\"},{\"time\":\"11:00\",\"name\":\"Lan Ha Bay\"}]}",
+    }
+    let head = format(out, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\nSet-Cookie: test=private-canary\r\n\r\n", types[index], body.len) ?? ""
+    assert(head.len > 0 && head.len + body.len <= out.len)
+    return text.Put(out, head.len, body)
+}
+
+func control(tree: []u8, label: str) -> str {
+    for i in 0..tree.len {
+        if !tree[i..].as_str().starts_with("{\"ref\":\"e") {
+            continue
+        }
+        let start = i + 8
+        let n = text.FindByte(tree[start..], 34)
+        if n.is_some() && tree[start + n.val..].as_str().starts_with(label) {
+            return tree[start..start + n.val].as_str()
+        }
+    }
+    return ""
+}
+
+func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
+    var n: usize
+    while n < output.len {
+        let got = proc.cell_pipe_read(reader, output[n..])
+        assert(got.err == 0 && got.val > 0)
+        n += got.val
+        if output[n - 1] == 10 {
+            break
+        }
+    }
+    let field = control(output[..n], "\",\"role\":\"textbox\",\"name\":\"Your name\"")
+    let button = control(output[..n], "\",\"role\":\"button\",\"name\":\"Join trip\"")
+    assert(field.len > 1 && button.len > 1)
+    var buffer: [512]u8
+    let commands = format(buffer[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"{}\",\"text\":\"Minh\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"get_policy\"}}\n", field, button) ?? ""
+    assert(commands.len > 0 && proc.cell_pipe_write(writer, commands.bytes()).err == 0)
+    return n
+}

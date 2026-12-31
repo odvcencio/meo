@@ -34,6 +34,9 @@ func roleForTag(tag: []u8) -> ?[]u8 {
     if text.Equal(tag, b"a") {
         return some(b"link")
     }
+    if text.Equal(tag, b"img") {
+        return some(b"img")
+    }
     if text.Equal(tag, b"button") {
         return some(b"button")
     }
@@ -92,6 +95,11 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
             let aria = GetAttr(doc, idx, b"aria-label")
             if aria.is_some() && aria.val.len <= nameBuf.len {
                 nameLen = text.Put(nameBuf[..], 0, aria.val)
+            } else if text.Equal(tag, b"img") {
+                let fallback = GetAttr(doc, idx, b"alt")
+                if fallback.is_some() && fallback.val.len <= nameBuf.len {
+                    nameLen = text.Put(nameBuf[..], 0, fallback.val)
+                }
             } else if text.Equal(tag, b"input") {
                 let ph = GetAttr(doc, idx, b"placeholder")
                 if ph.is_some() && ph.val.len <= nameBuf.len {

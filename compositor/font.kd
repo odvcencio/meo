@@ -48,14 +48,14 @@ func LoadFonts() uses /fs:ro {
     for i in 0..2 {
         for sc in 1..7 {
             let row = protocol.FontRow(sc as u8, i == 1)
-            for cp in 0..256 {
-                let gid = textlayout.LookupGlyph(&faces[i].font, faces[i].data, cp as u32)
+            for column in 0..protocol.FONT_COLUMNS {
+                let gid = textlayout.LookupGlyph(&faces[i].font, faces[i].data, protocol.FontCodepoint(column))
                 let em = textlayout.GlyphAdvanceEm(&faces[i].font, faces[i].data, gid)
                 let advance = (em * (protocol.FontSize(sc as u8) as f64) + 0.5) as i32
                 if advance > 0 && advance < 72 {
-                    protocol.advances[row + cp] = advance as u8
+                    protocol.advances[row + column] = advance as u8
                 } else {
-                    protocol.advances[row + cp] = 8u8
+                    protocol.advances[row + column] = 8u8
                 }
             }
         }

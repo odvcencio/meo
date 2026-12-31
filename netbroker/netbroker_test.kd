@@ -52,3 +52,12 @@ test "local TLS decoding drops headers, denies redirects and rejects incomplete 
     assert(DecodeLocalResponse(b"HTTP/1.1 302 Found\r\nLocation: https://other.example\r\n\r\n", true, out[..]).is_none())
     assert(DecodeLocalResponse(b"invalid\r\n\r\n", true, out[..]).is_none())
 }
+
+test "only successful responses with matching media types can become subresources" {
+    let js = b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n\r\n"
+    assert(accepts(protocol.SCRIPT, js) && !accepts(protocol.STYLE, js))
+    assert(!accepts(protocol.IMAGE, b"HTTP/1.1 302 Found\r\nContent-Type: image/png\r\nLocation: /other\r\n\r\n"))
+    assert(!accepts(protocol.SCRIPT, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"))
+    assert(!accepts(protocol.JSON_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n"))
+    assert(!accepts(protocol.STYLE, b"HTTP/1.1 200 OK\r\n\r\n"))
+}

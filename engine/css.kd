@@ -277,6 +277,18 @@ func selectorMatches(doc: &Document, idx: i32, sel: []u8) -> bool {
 func parseStylesheet(css: []u8, rules: &mut [128]CssRule, count: &mut usize) {
     var i: usize
     while i < css.len && *count < MAX_RULES {
+        if css[i] <= 32 {
+            i += 1
+            continue
+        }
+        if css[i..].as_str().starts_with("/*") {
+            let end = text.Find(css[i + 2..], b"*/")
+            if end.is_none() {
+                break
+            }
+            i += 4 + end.val
+            continue
+        }
         let openOpt = text.FindByte(css[i..css.len], 123u8)
         if openOpt.is_none() {
             break
@@ -381,8 +393,11 @@ func applyUADefaults(doc: &mut Document, idx: i32) {
 func ApplyStyles(doc: &mut Document) {
     var rules: [128]CssRule
     var ruleCount: usize
-    // Gather all <style> elements.
+    // Keep linked and embedded sheets in document order.
     for i in 1..doc.node_count {
+        if doc.nodes[i].kind == NODE_ELEM && text.Equal(NodeTag(doc, i as i32), b"link") {
+            parseStylesheet(NodeText(doc, i as i32), &mut rules, &mut ruleCount)
+        }
         if doc.nodes[i].kind == NODE_ELEM && text.Equal(NodeTag(doc, i as i32), b"style") {
             var c = doc.nodes[i].first_child
             while c >= 0i32 {

@@ -1,0 +1,120 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+// Each reply describes at most one GET. Only the supervisor has the final
+// document URL, the navigation policy and a channel to the network broker.
+struct PageLoad {
+    cursor: usize,
+    pending: u8,
+    node: i32,
+}
+
+func resourceKind(doc: &Document, node: i32) -> u8 {
+    let tag = NodeTag(doc, node)
+    if text.Equal(tag, b"img") {
+        return protocol.IMAGE
+    }
+    if !text.Equal(tag, b"link") && !text.Equal(tag, b"script") {
+        return 0
+    }
+    if GetAttr(doc, node, b"integrity").is_some() {
+        return 0
+    }
+    if text.Equal(tag, b"link") && protocol.eqAsciiCI(GetAttr(doc, node, b"rel") ?? b"", b"stylesheet") {
+        let medium = GetAttr(doc, node, b"media") ?? b"all"
+        if protocol.eqAsciiCI(medium, b"all") || protocol.eqAsciiCI(medium, b"screen") {
+            return protocol.STYLE
+        }
+    }
+    if text.Equal(tag, b"script") && GetAttr(doc, node, b"nomodule").is_none() {
+        let kind = text.TrimAscii(GetAttr(doc, node, b"type") ?? b"")
+        if kind.len == 0 || protocol.eqAsciiCI(kind, b"module") || protocol.eqAsciiCI(kind, b"text/javascript") || protocol.eqAsciiCI(kind, b"application/javascript") {
+            return protocol.SCRIPT
+        }
+    }
+    return 0
+}
+
+func install(load: &PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8) {
+    if load.pending == protocol.JSON_DATA {
+        resumeFetch(st, doc, data)
+    } else if data.len == 0 {
+        return
+    } else if load.pending == protocol.STYLE && data.len <= 65536 {
+        var off: u32
+        var length: u32
+        if poolAdd(doc, data, &mut off, &mut length) {
+            doc.nodes[load.node as usize].text_off = off
+            doc.nodes[load.node as usize].text_len = length
+        }
+    } else if load.pending == protocol.IMAGE {
+        let _decoded = DecodePng(doc, load.node, data)
+    } else if load.pending == protocol.SCRIPT {
+        let _ran = EvalScript(st, doc, data)
+    }
+}
+
+func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8, finish: bool, mut out: []mut u8) -> usize {
+    if finish || out.len < 2049 {
+        st.loading = false
+        st.fetchLen = 0
+        load.pending = 0
+        return 0
+    }
+    st.loading = true
+    install(load, doc, st, data)
+    load.pending = 0
+    while load.cursor < doc.node_count || st.fetchLen != 0 {
+        if st.fetchLen != 0 {
+            load.pending = protocol.JSON_DATA
+            out[0] = load.pending
+            return text.Put(out, 1, st.fetch[..st.fetchLen])
+        }
+        let i = load.cursor
+        load.cursor += 1
+        if doc.nodes[i].kind != NODE_ELEM {
+            continue
+        }
+        let node = i as i32
+        let kind = resourceKind(doc, node)
+        if kind == 0 {
+            continue
+        }
+        let key = if kind == protocol.STYLE {
+            b"href"
+        } else {
+            b"src"
+        }
+        let path = GetAttr(doc, node, key)
+        if path.is_none() {
+            let first = doc.nodes[i].first_child
+            if kind == protocol.SCRIPT && first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
+                let source = NodeText(doc, first)
+                let _ran = EvalScript(st, doc, source)
+            }
+            continue
+        }
+        let ref = text.TrimAscii(path.val)
+        if ref.len == 0 || ref.len > 2048 || ref.as_str().starts_with("data:") {
+            continue
+        }
+        if kind == protocol.IMAGE {
+            // Leave room for later styles and scripts on image-heavy pages.
+            let pathEnd = text.FindByte(ref, 63) ?? ref.len
+            let file = ref[..pathEnd].as_str()
+            if file.ends_with(".gif") || file.ends_with(".jpg") || file.ends_with(".jpeg") || file.ends_with(".svg") || file.ends_with(".webp") || file.ends_with(".avif") {
+                continue
+            }
+        }
+        load.node = node
+        load.pending = kind
+        out[0] = kind
+        return text.Put(out, 1, ref)
+    }
+    st.loading = false
+    return 0
+}

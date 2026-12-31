@@ -1,0 +1,65 @@
+pkg meo.compositor
+
+import meo.protocol
+
+// Solid samples reuse the rectangle path. For translucent samples the GPU
+// uses the same 16-level coverage atlas as the text renderer.
+func drawImage(fb: &mut Framebuffer, c: protocol.DrawCmd, rgba: []u8) {
+    let sw = (c.color & 65535u32) as i32
+    let sh = (c.color >> 16u32) as i32
+    for row in 0..sh as usize {
+        let sy = row as i32
+        var y = c.y + sy * c.h / sh
+        var bottom = c.y + (sy + 1) * c.h / sh
+        if y < 0 {
+            y = 0
+        }
+        if bottom > fb.h as i32 {
+            bottom = fb.h as i32
+        }
+        if bottom <= y {
+            continue
+        }
+        for col in 0..sw as usize {
+            let sx = col as i32
+            var x = c.x + sx * c.w / sw
+            var right = c.x + (sx + 1) * c.w / sw
+            if x < 0 {
+                x = 0
+            }
+            if right > fb.w as i32 {
+                right = fb.w as i32
+            }
+            if right <= x {
+                continue
+            }
+            let p = ((sy * sw + sx) * 4) as usize
+            let a = (rgba[p + 3] as u32 * 16 + 127) / 255
+            if a == 0 {
+                continue
+            }
+            let color = ((rgba[p] as u32) << 16u32) | ((rgba[p + 1] as u32) << 8u32) | (rgba[p + 2] as u32)
+            if a == 16 {
+                fillRect(fb, x, y, right - x, bottom - y, color)
+            } else if scene.recording {
+                let end = scene.used + ((right - x) * (bottom - y)) as usize
+                if end > scene.atlas.len {
+                    scene.overflow = true
+                    return
+                }
+                pushQuad(x, y, right - x, bottom - y, color, scene.used, (right - x) as usize)
+                for i in scene.used..end {
+                    scene.atlas[i] = a as u8
+                }
+                scene.used = end
+            } else {
+                for r in y as usize..bottom as usize {
+                    for k in x as usize..right as usize {
+                        let i = r * fb.w + k
+                        fb.pixels[i] = mix(fb.pixels[i], color, a)
+                    }
+                }
+            }
+        }
+    }
+}

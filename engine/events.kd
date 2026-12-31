@@ -1,0 +1,368 @@
+pkg meo.engine
+
+import (
+    std.json
+    std.text
+)
+
+func templateText(s: &mut Scanner, st: &mut ScriptState, doc: &Document, mut buf: []mut u8) -> ?usize {
+    s.pos += 1
+    var used: usize
+    while s.pos < s.src.len {
+        let c = s.src[s.pos]
+        s.pos += 1
+        if c == 96 {
+            return some(used)
+        }
+        if c == 36 && s.pos < s.src.len && s.src[s.pos] == 123 {
+            s.pos += 1
+            var tmp: [2048]u8
+            var number: i64
+            var numeric: bool
+            let n = expression(s, st, doc, tmp[..], &mut number, &mut numeric)
+            if n.is_none() || !take(s, b"}") || n.val > buf.len - used {
+                return none
+            }
+            used = text.Put(buf, used, tmp[..n.val])
+        } else {
+            if used == buf.len {
+                return none
+            }
+            buf[used] = c
+            used += 1
+        }
+    }
+    return none
+}
+
+// Capture the original source, ignoring delimiters inside string literals.
+// Event listeners own a copy because the cell reuses its IPC buffer.
+func functionBody(s: &mut Scanner, arrow: bool) -> ?[]u8 {
+    let block = take(s, b"{")
+    if !block && !arrow {
+        return none
+    }
+    let start = s.pos
+    var depth: usize
+    var quote: u8
+    while s.pos < s.src.len && s.pos - start <= 4096 {
+        let c = s.src[s.pos]
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            } else if c == 92 && s.pos + 1 < s.src.len {
+                s.pos += 1
+            }
+        } else if c == 34 || c == 39 || c == 96 {
+            quote = c
+        } else if c == 123 || c == 40 {
+            depth += 1
+        } else if c == 125 || c == 41 {
+            if depth == 0 {
+                let end = s.pos
+                if block && c == 125 {
+                    s.pos += 1
+                } else if block || c != 41 {
+                    return none
+                }
+                return some(s.src[start..end])
+            }
+            depth -= 1
+        } else if !block && depth == 0 && (c == 59 || c == 10) {
+            return some(s.src[start..s.pos])
+        }
+        s.pos += 1
+    }
+    if !block && s.pos == s.src.len && quote == 0 && depth == 0 {
+        return some(s.src[start..])
+    }
+    return none
+}
+
+func listen(st: &mut ScriptState, s: &mut Scanner, target: i32) -> bool {
+    var event: [32]u8
+    let n = quoted(s, event[..])
+    if n.is_none() || !take(s, b",") || st.count == st.handlers.len {
+        return false
+    }
+    let click = text.Equal(event[..n.val], b"click")
+    if !click && !text.Equal(event[..n.val], b"input") {
+        return false
+    }
+    let classic = take(s, b"function")
+    var body: []u8 = b""
+    if take(s, b"(") {
+        if !take(s, b")") || (!classic && !take(s, b"=>")) {
+            return false
+        }
+        let captured = functionBody(s, !classic)
+        if captured.is_none() {
+            return false
+        }
+        body = captured.val
+    } else {
+        let slot = lookup(st, identifier(s))
+        if slot == st.vars.len || !st.vars[slot].used || st.vars[slot].kind != FUNCTION {
+            return false
+        }
+        body = st.vars[slot].data[..st.vars[slot].length]
+    }
+    if body.len > 4096 || !take(s, b")") {
+        return false
+    }
+    let h = &mut st.handlers[st.count]
+    h.target = target
+    h.click = click
+    h.length = text.Put(h.body[..], 0, body)
+    st.count += 1
+    return true
+}
+
+func Dispatch(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool) -> bool {
+    let count = st.count
+    for i in 0..count {
+        let h = &st.handlers[i]
+        if h.target == node && h.click == click {
+            var copy: [4096]u8
+            let n = text.Put(copy[..], 0, h.body[..h.length])
+            if !EvalScript(st, doc, copy[..n]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Only the page loader can suspend a top-level script for a JSON GET.
+func suspendFetch(st: &mut ScriptState, s: &mut Scanner, name: []u8) -> bool {
+    if !st.loading || st.depth != 1 {
+        return false
+    }
+    let n = quoted(s, st.fetch[..])
+    if n.is_none() || n.val == 0 || !take(s, b")") || !take(s, b";") || s.src.len - s.pos > st.rest.len {
+        return false
+    }
+    if !bind(st, name, RESPONSE, 0, b"") {
+        return false
+    }
+    st.pending = lookup(st, name)
+    st.fetchLen = n.val
+    st.restLen = text.Put(st.rest[..], 0, s.src[s.pos..])
+    return true
+}
+
+func resumeFetch(st: &mut ScriptState, doc: &mut Document, data: []u8) {
+    st.fetchLen = 0
+    let response = &mut st.vars[st.pending]
+    if data.len > response.data.len {
+        return
+    }
+    let span = json.ReadValue(data, 0)
+    if span.err != 0 || json.SkipWs(data, span.val.end) != data.len || data[span.val.start] != 123 {
+        return
+    }
+    response.length = text.Put(response.data[..], 0, data)
+    var copy: [32768]u8
+    let n = text.Put(copy[..], 0, st.rest[..st.restLen])
+    let _resumed = EvalScript(st, doc, copy[..n])
+}
+
+func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
+    if st.depth >= 10 || st.aborted {
+        return false
+    }
+    st.depth += 1
+    defer {
+        st.depth -= 1
+    }
+    var s = Scanner.{ src: src }
+    while s.pos < src.len {
+        spaces(&mut s)
+        if s.pos == src.len || take(&mut s, b";") || take(&mut s, b"\n") {
+            continue
+        }
+        if take(&mut s, b"//") {
+            while s.pos < src.len && src[s.pos] != 10 {
+                s.pos += 1
+            }
+            continue
+        }
+        if !tick(st) {
+            return false
+        }
+        if src[s.pos..].as_str().starts_with("for ") || src[s.pos..].as_str().starts_with("for(") {
+            s.pos += 3
+            if !forOf(doc, st, &mut s) {
+                return false
+            }
+            continue
+        }
+        if take(&mut s, b"function ") {
+            let fnName = identifier(&mut s)
+            if !take(&mut s, b"()") {
+                return false
+            }
+            let body = functionBody(&mut s, false)
+            if body.is_none() || !bind(st, fnName, FUNCTION, 0, body.val) {
+                return false
+            }
+            continue
+        }
+        let log = take(&mut s, b"console.log(")
+        var target = -1i32
+        var attr: []u8 = b""
+        var name: []u8 = b""
+        var add = false
+        if !log {
+            if src[s.pos..].as_str().starts_with("document.") {
+                target = domTarget(&mut s, doc)
+                if target < 0 {
+                    return false
+                }
+            } else {
+                let decl = take(&mut s, b"let ") || take(&mut s, b"var ") || take(&mut s, b"const ")
+                name = identifier(&mut s)
+                if name.len == 0 || name.len > 32 {
+                    return false
+                }
+                let slot = lookup(st, name)
+                if slot == st.vars.len {
+                    return false
+                }
+                let v = &mut st.vars[slot]
+                if !decl && v.used && v.kind == ELEMENT {
+                    target = v.int_val as i32
+                } else if v.used && v.kind == FUNCTION && take(&mut s, b"()") {
+                    // A call may rebind its own name.
+                    var copy: [4096]u8
+                    let size = text.Put(copy[..], 0, v.data[..v.length])
+                    if !EvalScript(st, doc, copy[..size]) {
+                        return false
+                    }
+                    continue
+                } else if v.used && v.kind == NUMBER && take(&mut s, b"++") {
+                    v.int_val += 1
+                    continue
+                }
+            }
+            if target >= 0 {
+                if take(&mut s, b".append(") || take(&mut s, b".appendChild(") {
+                    if !appendElement(doc, st, &mut s, target) {
+                        return false
+                    }
+                    continue
+                }
+                if take(&mut s, b".addEventListener(") {
+                    if !listen(st, &mut s, target) {
+                        return false
+                    }
+                    continue
+                }
+                if take(&mut s, b".value") {
+                    attr = b"value"
+                } else if take(&mut s, b".className") {
+                    attr = b"class"
+                } else if !take(&mut s, b".textContent") {
+                    return false
+                }
+            }
+            add = take(&mut s, b"+=")
+            if !add && !take(&mut s, b"=") {
+                return false
+            }
+            spaces(&mut s)
+            if target < 0 && !add {
+                if take(&mut s, b"document.createElement(") {
+                    if !createElement(doc, st, &mut s, name) {
+                        return false
+                    }
+                    continue
+                }
+                if take(&mut s, b"await ") {
+                    if take(&mut s, b"fetch(") {
+                        return suspendFetch(st, &mut s, name)
+                    }
+                    let slot = lookup(st, identifier(&mut s))
+                    if slot == st.vars.len || !st.vars[slot].used || st.vars[slot].kind != RESPONSE || !take(&mut s, b".json()") {
+                        return false
+                    }
+                    let response = &st.vars[slot]
+                    var copy: [4096]u8
+                    let n = text.Put(copy[..], 0, response.data[..response.length])
+                    if !bind(st, name, OBJECT, 0, copy[..n]) {
+                        return false
+                    }
+                    continue
+                }
+                if take(&mut s, b"()") {
+                    if !take(&mut s, b"=>") {
+                        return false
+                    }
+                    let body = functionBody(&mut s, true)
+                    if body.is_none() || !bind(st, name, FUNCTION, 0, body.val) {
+                        return false
+                    }
+                    continue
+                }
+                if src[s.pos..].as_str().starts_with("document.") {
+                    let start = s.pos
+                    let node = domTarget(&mut s, doc)
+                    if node < 0 {
+                        return false
+                    }
+                    spaces(&mut s)
+                    if s.pos == src.len || src[s.pos] == 59 || src[s.pos] == 10 {
+                        if !bind(st, name, ELEMENT, node as i64, b"") {
+                            return false
+                        }
+                        continue
+                    }
+                    s.pos = start
+                }
+            }
+        }
+        var tmp: [4096]u8
+        var iv: i64
+        var numeric: bool
+        let n = expression(&mut s, st, doc, tmp[..], &mut iv, &mut numeric)
+        if n.is_none() || (log && !take(&mut s, b")")) {
+            return false
+        }
+        spaces(&mut s)
+        if s.pos < src.len && src[s.pos] != 59 && src[s.pos] != 10 {
+            return false
+        }
+        let result = tmp[..n.val]
+        if log {
+            if st.console_len + result.len + 1 > st.console_buf.len {
+                return false
+            }
+            st.console_len = text.Put(st.console_buf[..], st.console_len, result)
+            st.console_len = text.Put(st.console_buf[..], st.console_len, b"\n")
+        } else if target >= 0 {
+            if add {
+                return false
+            }
+            if attr.len > 0 {
+                if !SetAttr(doc, target, attr, result) {
+                    return false
+                }
+            } else if !SetNodeText(doc, target, result) {
+                return false
+            }
+        } else if add {
+            let v = &mut st.vars[lookup(st, name)]
+            if !numeric || !v.used || v.kind != NUMBER {
+                return false
+            }
+            v.int_val += iv
+        } else if !bind(st, name, if numeric {
+            NUMBER
+        } else {
+            STRING
+        }, iv, result) {
+            return false
+        }
+    }
+    return true
+}

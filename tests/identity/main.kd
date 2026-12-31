@@ -56,7 +56,7 @@ func signOnce() uses /net:rw, /clock:ro {
     let _served = factotum.ServeConn(&mut signer, fd.val, 5000)
 }
 
-func site() uses /net:rw, /clock:ro, /rand:ro {
+func site(index: usize) uses /net:rw, /clock:ro, /rand:ro {
     let fd = net.accept_timeout(webListener, 10000)
     assert(fd.err == 0)
     defer net.close(fd.val)
@@ -66,15 +66,32 @@ func site() uses /net:rw, /clock:ro, /rand:ro {
     var request: [4096]u8
     let n = tls.Read(&mut connection, fd.val, request[..])
     assert(n.err == 0 && n.val > 0)
-    assert(request[..n.val].as_str().starts_with("GET / HTTP/1.1\r\nHost: localhost:"))
-    let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nSet-Cookie: test=private-canary\r\n\r\n<p>Signed in with Factotum</p><input type='password' value='private-canary'>"
-    assert(tls.Write(&mut connection, fd.val, reply).err == 0)
+    var reply: [17408]u8
+    let size = response(index, request[..n.val], reply[..])
+    assert(tls.Write(&mut connection, fd.val, reply[..size]).err == 0)
     tls.Close(&mut connection, fd.val)
 }
 
+func serveSite() uses /net:rw, /clock:ro, /rand:ro {
+    for i in 0..5 {
+        site(i)
+    }
+}
+
+func authenticate() uses /net:rw, /clock:ro {
+    for i in 0..5 {
+        signOnce()
+    }
+}
+
 func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
-    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", origin]
-    let input = b"{\"name\":\"get_page_text\"}\n{\"name\":\"get_a11y_tree\"}\n{\"name\":\"get_policy\"}\n"
+    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", "--allow-mutate", origin, "--renderer", "gpu", "--window-shot", "app.png"]
+    let limit = if beside {
+        args.len
+    } else {
+        args.len - 4
+    }
+    let input = b"{\"name\":\"get_a11y_tree\"}\n"
     let bin = if os.windows() {
         ".\\meo.exe"
     } else if beside {
@@ -84,22 +101,22 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     }
     // Withhold --allow-local. Neither service should see a connection.
     var refused: usize
-    let denied = proc.run(bin, args[1..], input, output[..], &mut refused, 5000)
+    let denied = proc.run(bin, args[1..limit], input, output[..], &mut refused, 5000)
     assert(denied.err == 0 && denied.val == 1)
     assert(str.contains(output[..refused].as_str(), "navigation refused"))
     var writer: i32
     var reader: i32
     var env: [0]str
-    let pid = proc.start_pipes(bin, args[..], env[..], "", &mut writer, &mut reader)
+    let pid = proc.start_pipes(bin, args[..limit], env[..], "", &mut writer, &mut reader)
     assert(pid.err == 0)
     defer proc.cell_pipe_close(reader)
     assert(proc.cell_pipe_write(writer, input).err == 0)
-    proc.cell_pipe_close(writer)
     par {
-        site()
-        signOnce()
+        serveSite()
+        authenticate()
     }
-    var n: usize
+    var n = interact(reader, writer)
+    proc.cell_pipe_close(writer)
     while n < output.len {
         let got = proc.cell_pipe_read(reader, output[n..])
         assert(got.err == 0)
@@ -122,6 +139,10 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     assert(done && code == 0)
     let response = output[..n].as_str()
     assert(n < output.len && str.contains(response, "Signed in with Factotum"))
+    assert(str.contains(response, "Marina") && str.contains(response, "Pearl Farm") && str.contains(response, "Lan Ha Bay"))
+    assert(str.contains(response, "Hạ Long Bay") && str.contains(response, "Sunrise over the bay"))
+    assert(str.contains(response, "Welcome Minh | Party of 2") && str.contains(response, "Welcome Minh | Party of 3"))
+    assert(str.contains(response, "\"clicked\":true"))
     assert(str.contains(response, "\"ok\":true,\"text\":"))
     assert(str.contains(response, "\"ok\":true,\"a11y\":"))
     assert(str.contains(response, "\"ok\":true,\"policy\":"))
@@ -199,6 +220,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     assert(port.err == 0)
     origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
     browser()
+    println("PASS module startup, JSON fetch, input and click events in the renderer cell")
     println("PASS Factotum authenticated Mèo and MCP omitted credential values")
     return 0
 }

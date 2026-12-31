@@ -72,6 +72,12 @@ func clampScroll(y: i32, height: i32, vh: i32) -> i32 {
     return y
 }
 
+var doc: engine.Document
+
+var script: engine.ScriptState
+
+var ps: engine.PaintState
+
 func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     // Optional inherited memfd shared memory on FD 3 for zero-copy DisplayList export.
     var shm = cell.ShmAttach(3, 262144)
@@ -81,12 +87,10 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             cell.ShmClose(&mut shm.val)
         }
     }
-    var doc: engine.Document
+    var load: engine.PageLoad
     engine.NewDocument(&mut doc)
     var ax: engine.AXGraph
-    var script: engine.ScriptState
     engine.InitScript(&mut script)
-    var ps: engine.PaintState
     var builtin = false
     var vw: i32 = 960i32
     var vh: i32 = 640i32
@@ -119,11 +123,20 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 sendResp(protocol.OP_RESP_ERR, b"unknown built-in page")
                 continue
             }
+            load.pending = 0
             builtin = true
             ps.scroll = 0i32
             engine.InitScript(&mut script)
             rebuild(&mut doc, &mut ax, vw)
             sendResp(protocol.OP_RESP_OK, b"loaded")
+            continue
+        }
+        if hdr.op == protocol.OP_RESOURCE && load.pending != 0 {
+            let size = engine.Advance(&mut load, &mut doc, &mut script, pay, hdr.flags == 1, tx[..])
+            if size == 0 {
+                rebuild(&mut doc, &mut ax, vw)
+            }
+            sendResp(protocol.OP_RESP_OK, tx[..size])
             continue
         }
         if hdr.op == protocol.OP_LOAD_DOC {
@@ -140,6 +153,15 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 ps.scroll = 0i32
                 engine.InitScript(&mut script)
                 engine.ParseHtml(&mut doc, pay[8..pay.len])
+                load = engine.PageLoad.{ cursor: 1 }
+                if hdr.flags == 1 {
+                    let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
+                    if size == 0 {
+                        rebuild(&mut doc, &mut ax, vw)
+                    }
+                    sendResp(protocol.OP_RESP_OK, tx[..size])
+                    continue
+                }
                 rebuild(&mut doc, &mut ax, vw)
                 sendResp(protocol.OP_RESP_OK, b"loaded")
             } else {
@@ -244,6 +266,9 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 } else if onclick.is_some() {
                     ok = engine.EvalScript(&mut script, &mut doc, onclick.val)
                 }
+            }
+            if !builtin && (activate || hdr.op == protocol.OP_ACT_TYPE || (hdr.op == protocol.OP_KEY && pay[0] != 9)) {
+                ok = engine.Dispatch(&mut script, &mut doc, target, activate) && ok
             }
             rebuild(&mut doc, &mut ax, vw)
             let node = doc.nodes[target as usize]

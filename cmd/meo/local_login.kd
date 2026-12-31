@@ -13,7 +13,7 @@ var localRoots: [524272]u8
 
 var localSize: usize
 
-func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlParts, mut out: []mut u8) -> ?[]u8 uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /factotum:ctl {
+func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlParts, resource: u8, mut out: []mut u8) -> ?[]u8 uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /factotum:ctl {
     guard localSize != 0 && publicSize != 0 else {
         return none
     }
@@ -53,7 +53,7 @@ func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlPar
             } else {
                 0u8
             }
-            return ipcCall(broker, protocol.OP_NET_DECODE, eof, response[..used], out)
+            return ipcCall(broker, protocol.OP_NET_DECODE, eof | (resource << 1u8), response[..used], out)
         }
         used += read.val
     }

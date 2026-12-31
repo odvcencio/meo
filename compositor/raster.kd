@@ -289,6 +289,8 @@ func RasterizeDisplayList(dl: []u8, fb: &mut Framebuffer, w: usize, h: usize) ->
             fillRect(fb, c.x, c.y, c.w, c.h, c.color)
         } else if c.kind == protocol.CMD_STROKE_RECT {
             strokeRect(fb, c.x, c.y, c.w, c.h, c.color)
+        } else if c.kind == protocol.CMD_IMAGE_RECT {
+            drawImage(fb, c, pool[c.text_off as usize..(c.text_off + c.text_len) as usize])
         } else if c.kind == protocol.CMD_TEXT_RUN {
             let s = c.text_off as usize
             let e = s + (c.text_len as usize)
@@ -312,21 +314,6 @@ func putBeU32(mut dst: []mut u8, off: usize, v: u32) {
     dst[off + 3] = (v & 255u32) as u8
 }
 
-func crc32Ieee(data: []u8) -> u32 {
-    var crc: u32 = 0xffffffffu32
-    for i in 0..data.len {
-        crc ^= data[i] as u32
-        for _b in 0..8 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1u32) ^ 0xedb88320u32
-            } else {
-                crc = crc >> 1u32
-            }
-        }
-    }
-    return crc ^ 0xffffffffu32
-}
-
 func writeChunk(mut out: []mut u8, at: usize, kind: []u8, body: []u8) -> usize {
     if at + 12 + body.len > out.len {
         return 0
@@ -334,7 +321,7 @@ func writeChunk(mut out: []mut u8, at: usize, kind: []u8, body: []u8) -> usize {
     putBeU32(out, at, body.len as u32)
     let _k = text.Put(out, at + 4, kind)
     let _b = text.Put(out, at + 8, body)
-    let crc = crc32Ieee(out[at + 4..at + 8 + body.len])
+    let crc = protocol.Crc32(out[at + 4..at + 8 + body.len])
     putBeU32(out, at + 8 + body.len, crc)
     return at + 12 + body.len
 }
@@ -379,7 +366,7 @@ func EncodePng(fb: &Framebuffer, mut out: []mut u8) -> usize {
     if compressed > 0 {
         q += compressed
         putBeU32(out, idatStart, (compressed + 2) as u32)
-        putBeU32(out, q, crc32Ieee(out[idatStart + 4..q]))
+        putBeU32(out, q, protocol.Crc32(out[idatStart + 4..q]))
         return writeChunk(out, q + 4, b"IEND", b"")
     }
     if p + 24 + idatLen > out.len {
@@ -453,7 +440,7 @@ func EncodePng(fb: &Framebuffer, mut out: []mut u8) -> usize {
     let adler = (s2 << 16u32) | s1
     putBeU32(out, q, adler)
     q += 4
-    let idatCrc = crc32Ieee(out[idatStart + 4..q])
+    let idatCrc = protocol.Crc32(out[idatStart + 4..q])
     putBeU32(out, q, idatCrc)
     p = q + 4
     p = writeChunk(out, p, b"IEND", b"")

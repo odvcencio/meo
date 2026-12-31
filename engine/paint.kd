@@ -10,8 +10,9 @@ struct PaintState {
     scroll: i32,
     cmd_count: usize,
     pool_len: usize,
+    imageArea: usize,
     cmds: [2048]protocol.DrawCmd,
-    pool: [65536]u8,
+    pool: [196608]u8,
 }
 
 func emitCmd(ps: &mut PaintState, cmd: protocol.DrawCmd) {
@@ -102,6 +103,25 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             }
             emitClippedRect(ps, protocol.CMD_STROKE_RECT, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, bc)
         }
+        if text.Equal(tag, b"img") {
+            if nd.lx >= vw || nd.lx + nd.lw <= 0 || nd.ly >= vh || nd.ly + nd.lh <= 0 {
+                return
+            }
+            let size = ((nd.samples & 65535u32) * (nd.samples >> 16u32) * 4) as usize
+            let off = ps.pool_len
+            let area = (nd.lw * nd.lh) as usize
+            if size > 0 && off + size <= ps.pool.len && area <= protocol.IMAGE_AREA - ps.imageArea {
+                ps.imageArea += area
+                ps.pool_len = text.Put(ps.pool[..], off, doc.rgba[nd.imageOffset..nd.imageOffset + size])
+                emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_IMAGE_RECT, x: nd.lx, y: nd.ly, w: nd.lw, h: nd.lh, color: nd.samples, text_off: off as u32, text_len: size as u32 })
+            } else {
+                let fallback = GetAttr(doc, idx, b"alt")
+                if fallback.is_some() {
+                    emitText(ps, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, 1u8, false, false, nd.fg, fallback.val)
+                }
+            }
+            return
+        }
         if text.Equal(tag, b"svg") {
             paintSvg(doc, idx, vw, vh, ps)
             return
@@ -185,6 +205,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
 
 func Paint(doc: &Document, viewport_w: i32, viewport_h: i32, ps: &mut PaintState, mut out: []mut u8) -> usize {
     ps.cmd_count = 0
+    ps.imageArea = 0
     ps.pool_len = 0
     // Clear viewport background.
     emitClippedRect(ps, protocol.CMD_FILL_RECT, viewport_w, viewport_h, 0i32, 0i32, viewport_w, viewport_h, 0x000b1120u32)

@@ -143,6 +143,45 @@ func web() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
+func checkApp() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let capture = fs.mmap_ro("app.png")
+    guard capture.err == 0 else {
+        return false
+    }
+    defer fs.munmap(capture.val)
+    guard decode(capture.val, nativeRgb[..]) else {
+        return false
+    }
+    var sky: usize
+    var water: usize
+    var theme: usize
+    var ready: usize
+    for y in 0..height {
+        for x in 0..1264 {
+            let i = y * rowBytes + 1 + x * 3
+            let color = ((nativeRgb[i] as u32) << 16u32) | ((nativeRgb[i + 1] as u32) << 8u32) | nativeRgb[i + 2] as u32
+            if color == 0xfe9671u32 {
+                sky += 1
+            }
+            if color == 0x248790u32 {
+                water += 1
+            }
+            if color == 0x102c40u32 {
+                theme += 1
+            }
+            if color == 0x11675bu32 {
+                ready += 1
+            }
+        }
+    }
+    guard sky > 8000 && water > 3000 && theme > 40000 && ready > 3000 else {
+        eprintln("Unexpected app pixel counts for sky {}, water {}, theme {}, click {}", sky, water, theme, ready)
+        return false
+    }
+    println("PASS external CSS, PNG and click-driven style in the GPU window")
+    return true
+}
+
 func main() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if os.argc() > 1 {
         if os.argv(1) == "--web" {
@@ -168,7 +207,7 @@ func main() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let journey = ["--window", "--headless"]
     let live = ["--window", "--beside"]
     let identity = ["--beside"]
-    guard run("journey", journey[..], b"", "MEO_JOURNEY_OK") && run("live", live[..], b"", "MEO_LIVE_OK window=true") && run("identity", identity[..], b"", "PASS Factotum") else {
+    guard run("journey", journey[..], b"", "MEO_JOURNEY_OK") && run("live", live[..], b"", "MEO_LIVE_OK window=true") && run("identity", identity[..], b"", "PASS Factotum") && checkApp() else {
         return 1
     }
     println("MEO_E2E_OK")

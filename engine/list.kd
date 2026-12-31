@@ -1,0 +1,118 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+// Dynamic elements start detached. Only passive tags can be constructed.
+// No script URL, markup parser or resource request is reachable via append.
+func createElement(doc: &mut Document, st: &mut ScriptState, s: &mut Scanner, name: []u8) -> bool {
+    var buf: [16]u8
+    let size = quoted(s, buf[..])
+    guard size.is_some() && take(s, b")") && doc.node_count < doc.nodes.len else {
+        return false
+    }
+    let tag = buf[..size.val]
+    let allowed = ["li", "p", "span", "div", "strong", "button", "h2", "h3", "ul", "ol"]
+    for i in 0..allowed.len {
+        if !text.Equal(tag, allowed[i].bytes()) {
+            continue
+        }
+        let idx = doc.node_count
+        var off: u32
+        var n: u32
+        if !poolAdd(doc, tag, &mut off, &mut n) || !bind(st, name, ELEMENT, idx as i64, b"") {
+            return false
+        }
+        doc.nodes[idx] = DomNode.{ kind: NODE_ELEM, parent: -1, first_attr: -1, first_child: -1, last_child: -1, next_sibling: -1, tag_off: off, tag_len: n, display: DISP_BLOCK, font_scale: 1 }
+        doc.node_count += 1
+        return true
+    }
+    return false
+}
+
+func appendElement(doc: &mut Document, st: &ScriptState, s: &mut Scanner, parent: i32) -> bool {
+    let slot = lookup(st, identifier(s))
+    guard slot < st.vars.len && st.vars[slot].used && st.vars[slot].kind == ELEMENT && take(s, b")") else {
+        return false
+    }
+    let child = st.vars[slot].int_val as i32
+    if doc.nodes[child as usize].parent != -1 || doc.nodes[child as usize].kind != NODE_ELEM {
+        return false
+    }
+    // Require an attached parent and reserve depth for the child's text.
+    var node = parent
+    var depth = 2usize
+    while node != 0 {
+        if node < 0 || depth >= protocol.MAX_DOM_DEPTH || doc.nodes[node as usize].kind != NODE_ELEM {
+            return false
+        }
+        node = doc.nodes[node as usize].parent
+        depth += 1
+    }
+    let prev = doc.nodes[parent as usize].last_child
+    if prev < 0 {
+        doc.nodes[parent as usize].first_child = child
+    } else {
+        doc.nodes[prev as usize].next_sibling = child
+    }
+    doc.nodes[parent as usize].last_child = child
+    doc.nodes[child as usize].parent = parent
+    return true
+}
+
+func forOf(doc: &mut Document, st: &mut ScriptState, s: &mut Scanner) -> bool {
+    if !take(s, b"(") || !(take(s, b"const ") || take(s, b"let ")) {
+        return false
+    }
+    let item = identifier(s)
+    if !take(s, b"of ") {
+        return false
+    }
+    let slot = lookup(st, identifier(s))
+    guard slot < st.vars.len && st.vars[slot].used && st.vars[slot].kind == OBJECT && take(s, b".") else {
+        return false
+    }
+    var input: [4096]u8
+    let n = text.Put(input[..], 0, st.vars[slot].data[..st.vars[slot].length])
+    let arr = json.Field(input[..n], identifier(s))
+    if arr.err != 0 || !take(s, b")") {
+        return false
+    }
+    let body = functionBody(s, false)
+    if body.is_none() {
+        return false
+    }
+    var items = json.NewArrIter(input[arr.val.start..arr.val.end])
+    if items.err != 0 {
+        return false
+    }
+    while tick(st) {
+        let entry = items.val.Next()
+        if entry.err != 0 {
+            return false
+        }
+        if entry.val.len == 0 {
+            return true
+        }
+        if entry.val[0] == 123 {
+            if !bind(st, item, OBJECT, 0, entry.val) {
+                return false
+            }
+        } else if entry.val[0] == 34 {
+            var buf: [4096]u8
+            let value = json.UnescapeString(entry.val, buf[..])
+            if value.err != 0 || !bind(st, item, STRING, 0, value.val) {
+                return false
+            }
+        } else {
+            return false
+        }
+        if !EvalScript(st, doc, body.val) {
+            return false
+        }
+    }
+    return false
+}

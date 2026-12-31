@@ -137,3 +137,40 @@ test "local client authentication needs a policy-approved exact loopback identit
     let n = GetRequest(target, &parts.val, req[..])
     assert(req[..n].as_str().starts_with("GET /?limit=1 HTTP/1.1\r\nHost: localhost:8944\r\n"))
 }
+
+test "page resources resolve relative paths but cannot change scheme, host or port" {
+    let base = b"https://example.com:8443/app/index.html"
+    var out: [2048]u8
+    let n = ResourceUrl(base, b"../site.css?v=1", out[..])
+    assert(out[..n].as_str() == "https://example.com:8443/site.css?v=1")
+    assert(ResourceUrl(base, b"//other.example:8443/code.js", out[..]) == 0)
+    assert(ResourceUrl(base, b"http://example.com:8443/app", out[..]) == 0)
+    assert(ResourceUrl(base, b"https://example.com/img", out[..]) == 0)
+    assert(ResourceUrl(base, b"data:image/png,value", out[..]) == 0)
+    assert(ResourceUrl(base, b"#only", out[..]) == 0)
+}
+
+test "display list validates dimensions and each RGBA byte range" {
+    var commands: [1]DrawCmd
+    commands[0] = DrawCmd.{ kind: CMD_IMAGE_RECT, w: 80, h: 40, color: 0x00010002u32, text_len: 8 }
+    var wire: [80]u8
+    let n = EncodeDisplayList(commands[..], b"abcdefgh", wire[..])
+    var count: usize
+    var off: usize
+    var size: usize
+    assert(ValidateDisplayList(wire[..n], &mut count, &mut off, &mut size))
+    PutU32Le(wire[..], 36, 1)
+    assert(!ValidateDisplayList(wire[..n], &mut count, &mut off, &mut size))
+    PutU32Le(wire[..], 36, 0)
+    PutU32Le(wire[..], 32, 0)
+    assert(!ValidateDisplayList(wire[..n], &mut count, &mut off, &mut size))
+    PutU32Le(wire[..], 32, 0x00020002u32)
+    assert(!ValidateDisplayList(wire[..n], &mut count, &mut off, &mut size))
+}
+
+test "Vietnamese tone marks use the same metric slots in the renderer and supervisor" {
+    for column in 0..FONT_COLUMNS {
+        assert(fontColumn(FontCodepoint(column)) == column)
+    }
+    assert(fontColumn(0x1ea1u32) < FONT_COLUMNS && fontColumn(0x1f600u32) == FONT_COLUMNS)
+}

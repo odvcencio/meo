@@ -11,6 +11,7 @@ import (
 // The supervisor supplies public trust anchors and resolver addresses at
 // startup. Neither lookup nor the handshake needs a filesystem in this cell.
 struct Transport {
+    resource: u8,
     roots: []u8,
     resolvers: []u8,
 }

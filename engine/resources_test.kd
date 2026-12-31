@@ -1,0 +1,69 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "linked and embedded styles cascade in page order when an image fails" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>p{color:#000001}</style><link rel='stylesheet' href='a.css'><img alt='Sun' src='bad.png'><style>p{background:#ffffff}</style><p id='p'>Card</p>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load = PageLoad.{ cursor: 1 }
+    var out: [2049]u8
+    let css = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
+    assert(css == 6 && out[0] == protocol.STYLE && out[1..css].as_str() == "a.css")
+    let image = Advance(&mut load, &mut doc, &mut st, b"/* theme */ p{color:#125678;background:#124567}", false, out[..])
+    assert(image == 8 && out[0] == protocol.IMAGE)
+    assert(Advance(&mut load, &mut doc, &mut st, b"not a PNG", false, out[..]) == 0)
+    ApplyStyles(&mut doc)
+    let node = doc.nodes[FindById(&doc, b"p") as usize]
+    assert(node.fg == 0x125678u32 && node.bg == 0xffffffu32 && doc.usedPixels == 0)
+}
+
+test "module resumes from JSON, builds a list and clears callbacks on navigation" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<ul id='items'></ul><button id='action'>Go</button><script type='application/json' src='ignored'></script><script type='module' src='app.js'></script>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load = PageLoad.{ cursor: 1 }
+    var out: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 7 && out[0] == protocol.SCRIPT)
+    let source = b"const r = await fetch('/api'); const data = await r.json(); const list = document.querySelector('#items'); for (const item of data.rows) { const li = document.createElement('li'); li.textContent = item; list.append(li); } const action = document.querySelector('button'); let n = data.count; action.addEventListener('click', () => { n += 2; action.textContent = 'Count ' + n; });"
+    assert(Advance(&mut load, &mut doc, &mut st, source, false, out[..]) == 5 && out[0] == protocol.JSON_DATA)
+    assert(Advance(&mut load, &mut doc, &mut st, b"{\"count\":2,\"rows\":[\"North\",\"South\"]}", false, out[..]) == 0)
+    let button = FindById(&doc, b"action")
+    assert(st.count == 1 && Dispatch(&mut st, &mut doc, button, true))
+    let n = CollectText(&doc, 0, out[..], 0)
+    assert(str.contains(out[..n].as_str(), "North") && str.contains(out[..n].as_str(), "South") && str.contains(out[..n].as_str(), "Count 4"))
+    InitScript(&mut st)
+    assert(st.count == 0 && !EvalScript(&mut st, &mut doc, b"const r = await fetch('/api');"))
+    assert(!EvalScript(&mut st, &mut doc, b"function loop() { loop(); } loop()"))
+    assert(!EvalScript(&mut st, &mut doc, b"const e = document.createElement('script');"))
+}
+
+test "page code cannot read credentials or turn invalid JSON into a response" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<input id='secret' type='password' value='hidden'><script>const password = document.querySelector('#secret'); console.log(password.value); const r = await fetch('/api'); const data = await r.json(); console.log(data.value);</script>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load = PageLoad.{ cursor: 1 }
+    var out: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 5)
+    assert(Advance(&mut load, &mut doc, &mut st, b"{\"value\":\"bad\"}trailer", false, out[..]) == 0)
+    assert(st.console_len == 1 && st.console_buf[0] == 10)
+}
+
+test "PNG decodes a gray alpha sample and rejects corrupt chunks" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<img src='a.png'>")
+    let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0bIDAT\x78\xda\x63\x64\xf8\x0f\x00\x01\x05\x01\x01\x27\x18\xe3\x66\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+    assert(DecodePng(&mut doc, 1, bytes))
+    assert(doc.usedPixels == 4 && doc.rgba[0] == 0 && doc.rgba[3] == 255)
+    var bad: [128]u8
+    let size = text.Put(bad[..], 0, bytes)
+    bad[43] ^= 1u8
+    assert(!DecodePng(&mut doc, 1, bad[..size]) && !DecodePng(&mut doc, 1, bytes[..size - 2]))
+    assert(doc.usedPixels == 4)
+}

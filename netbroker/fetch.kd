@@ -216,7 +216,36 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
             break
         }
     }
+    guard accepts(config.resource, raw[..total]) else {
+        fail protocol.PolicyErr.BadUrl
+    }
     return DecodeResponse(url, raw[..total], sawEof, max_body, body_out, next_url_out, next_url_len, body_len)?
+}
+
+// Only successful, explicitly typed subresources may enter the page.
+// Reject redirects here, before Fetch can open a second connection.
+func accepts(kind: u8, raw: []u8) -> bool {
+    if kind == 0 {
+        return true
+    }
+    let end = text.Find(raw, b"\r\n\r\n")
+    guard end.is_some() && parseStatusCode(raw[..end.val]) == 200 else {
+        return false
+    }
+    let headers = raw[..end.val]
+    let value = ExtractHeader(headers, b"content-type") ?? b""
+    let mime = text.TrimAscii(value[..text.FindByte(value, 59) ?? value.len])
+    let encoding = ExtractHeader(headers, b"content-encoding") ?? b"identity"
+    guard protocol.eqAsciiCI(encoding, b"identity") else {
+        return false
+    }
+    return match kind {
+        protocol.STYLE => protocol.eqAsciiCI(mime, b"text/css"),
+        protocol.IMAGE => protocol.eqAsciiCI(mime, b"image/png"),
+        protocol.SCRIPT => protocol.eqAsciiCI(mime, b"application/javascript") || protocol.eqAsciiCI(mime, b"text/javascript"),
+        protocol.JSON_DATA => protocol.eqAsciiCI(mime, b"application/json"),
+        _ => false,
+    }
 }
 
 func DecodeLocalResponse(raw: []u8, eof: bool, mut body: []mut u8) -> ?[]u8 {

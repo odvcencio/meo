@@ -202,6 +202,46 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
     if text.Equal(tag, b"table") || text.Equal(tag, b"thead") || text.Equal(tag, b"tbody") || text.Equal(tag, b"tfoot") {
         columns(doc, idx, innerW)
     }
+    if text.Equal(tag, b"img") {
+        var w = if nd.req_w > 0 {
+            nd.req_w
+        } else {
+            svgLength(doc, idx, b"width")
+        }
+        var h = if nd.req_h > 0 {
+            nd.req_h
+        } else {
+            svgLength(doc, idx, b"height")
+        }
+        if w <= 0 {
+            w = if nd.imageWidth > 0 {
+                nd.imageWidth
+            } else {
+                boxW
+            }
+        }
+        if w > boxW {
+            w = boxW
+        }
+        if w > 1024 {
+            w = 1024
+        }
+        if h <= 0 {
+            h = if nd.imageWidth > 0 {
+                (w * nd.imageHeight + nd.imageWidth - 1) / nd.imageWidth
+            } else {
+                lineHeight(1u8)
+            }
+        }
+        if h > 1024 {
+            h = 1024
+        }
+        doc.nodes[idx as usize].lx = boxX
+        doc.nodes[idx as usize].ly = boxY
+        doc.nodes[idx as usize].lw = w
+        doc.nodes[idx as usize].lh = h
+        return h + m * 2
+    }
     // Void interactive element: <input>.
     if text.Equal(tag, b"input") {
         let h = if nd.req_h > 0i32 {

@@ -1,11 +1,9 @@
 // meo.engine — bounded W^X-safe pure-Kuda script interpreter (zero RWX/JIT).
-// Supports gas-bounded variable state, integer arithmetic, console.log, and
-// safe DOM mutations: document.getElementById(id).textContent = expr,
-// .value = expr, and simple click counter expressions.
 pkg meo.engine
 
 import (
     meo.protocol
+    std.json
     std.text
 )
 
@@ -14,10 +12,22 @@ struct ScriptVar {
     name_buf: [32]u8,
     name_len: usize,
     int_val: i64,
+    kind: u8,
+    data: [4096]u8,
+    length: usize,
 }
 
 struct ScriptState {
     vars: [32]ScriptVar,
+    handlers: [16]Handler,
+    count: usize,
+    depth: usize,
+    pending: usize,
+    fetch: [2048]u8,
+    fetchLen: usize,
+    rest: [32768]u8,
+    restLen: usize,
+    loading: bool,
     steps: usize,
     aborted: bool,
     console_buf: [4096]u8,
@@ -25,6 +35,10 @@ struct ScriptState {
 }
 
 func InitScript(st: &mut ScriptState) {
+    st.count = 0
+    st.depth = 0
+    st.loading = false
+    st.fetchLen = 0
     st.steps = 0
     st.aborted = false
     st.console_len = 0
@@ -33,32 +47,43 @@ func InitScript(st: &mut ScriptState) {
     }
 }
 
-func setVarInt(st: &mut ScriptState, name: []u8, val: i64) {
-    var slot: usize = 32
-    for i in 0..32 {
-        if st.vars[i].used && text.Equal(st.vars[i].name_buf[0..st.vars[i].name_len], name) {
-            slot = i
-            break
-        }
-        if !st.vars[i].used && slot == 32 {
-            slot = i
-        }
-    }
-    if slot >= 32 || name.len == 0 || name.len > 32 {
-        return
-    }
-    st.vars[slot].used = true
-    st.vars[slot].name_len = text.Put(st.vars[slot].name_buf[..], 0, name)
-    st.vars[slot].int_val = val
+const (
+    NUMBER: u8 = 0
+    STRING: u8 = 1
+    ELEMENT: u8 = 2
+    FUNCTION: u8 = 3
+    RESPONSE: u8 = 4
+    OBJECT: u8 = 5
+)
+
+struct Handler {
+    target: i32,
+    click: bool,
+    body: [4096]u8,
+    length: usize,
 }
 
-func getVarInt(st: &ScriptState, name: []u8) -> ?i64 {
-    for i in 0..32 {
-        if st.vars[i].used && text.Equal(st.vars[i].name_buf[0..st.vars[i].name_len], name) {
-            return some(st.vars[i].int_val)
+func lookup(st: &ScriptState, name: []u8) -> usize {
+    for i in 0..st.vars.len {
+        if !st.vars[i].used || text.Equal(st.vars[i].name_buf[..st.vars[i].name_len], name) {
+            return i
         }
     }
-    return none
+    return st.vars.len
+}
+
+func bind(st: &mut ScriptState, name: []u8, kind: u8, number: i64, data: []u8) -> bool {
+    let i = lookup(st, name)
+    if i == st.vars.len || name.len == 0 || name.len > 32 || data.len > 4096 {
+        return false
+    }
+    let v = &mut st.vars[i]
+    v.used = true
+    v.name_len = text.Put(v.name_buf[..], 0, name)
+    v.kind = kind
+    v.int_val = number
+    v.length = text.Put(v.data[..], 0, data)
+    return true
 }
 
 func formatI64(mut dst: []mut u8, v: i64) -> usize {
@@ -157,12 +182,21 @@ func quoted(s: &mut Scanner, mut buf: []mut u8) -> ?usize {
 }
 
 func domTarget(s: &mut Scanner, doc: &Document) -> i32 {
-    if !take(s, b"document.getElementById(") {
+    let query = take(s, b"document.querySelector(")
+    if !query && !take(s, b"document.getElementById(") {
         return -1i32
     }
     var id: [256]u8
     let n = quoted(s, id[..])
     if n.is_none() || !take(s, b")") {
+        return -1i32
+    }
+    if query {
+        for i in 1..doc.node_count {
+            if doc.nodes[i].kind == NODE_ELEM && doc.nodes[i].parent >= 0 && selectorMatches(doc, i as i32, id[..n.val]) {
+                return i as i32
+            }
+        }
         return -1i32
     }
     return FindById(doc, id[0..n.val])
@@ -177,7 +211,7 @@ func tick(st: &mut ScriptState) -> bool {
     return true
 }
 
-// Evaluate a flat sequence of + and - expressions without recursion. Numeric
+// Evaluate a flat sequence of + and - expressions. Numeric
 // operands add until the first string, after which + concatenates.
 func expression(s: &mut Scanner, st: &mut ScriptState, doc: &Document, mut out: []mut u8, integer: &mut i64, numeric: &mut bool) -> ?usize {
     var n: usize
@@ -195,7 +229,19 @@ func expression(s: &mut Scanner, st: &mut ScriptState, doc: &Document, mut out: 
         var string = false
         var buf: [2048]u8
         var part: []u8 = b""
-        if c == 39u8 || c == 34u8 {
+        if c == 96u8 {
+            if st.depth >= 10 {
+                return none
+            }
+            st.depth += 1
+            let size = templateText(s, st, doc, buf[..])
+            st.depth -= 1
+            if size.is_none() {
+                return none
+            }
+            part = buf[..size.val]
+            string = true
+        } else if c == 39u8 || c == 34u8 {
             let len = quoted(s, buf[..])
             if len.is_none() {
                 return none
@@ -217,11 +263,50 @@ func expression(s: &mut Scanner, st: &mut ScriptState, doc: &Document, mut out: 
                 s.pos += 1
             }
             if s.pos == start {
-                let v = getVarInt(st, identifier(s))
-                if v.is_none() {
+                let slot = lookup(st, identifier(s))
+                if slot == st.vars.len || !st.vars[slot].used {
                     return none
                 }
-                val = v.val
+                let v = &st.vars[slot]
+                if v.kind == ELEMENT {
+                    let node = v.int_val as i32
+                    if take(s, b".value") {
+                        part = GetAttr(doc, node, b"value") ?? b""
+                    } else if take(s, b".textContent") {
+                        let size = CollectText(doc, node, buf[..], 0)
+                        part = buf[..size]
+                    } else {
+                        return none
+                    }
+                    string = true
+                } else if v.kind == STRING {
+                    part = v.data[..v.length]
+                    string = true
+                } else if v.kind == OBJECT && take(s, b".") {
+                    let field = json.Field(v.data[..v.length], identifier(s))
+                    if field.err != 0 {
+                        return none
+                    }
+                    let raw = v.data[field.val.start..field.val.end]
+                    if raw[0] == 34 {
+                        let unescaped = json.UnescapeString(raw, buf[..])
+                        if unescaped.err != 0 {
+                            return none
+                        }
+                        part = unescaped.val
+                        string = true
+                    } else {
+                        let number = json.ReadI64(raw, 0)
+                        if number.err != 0 || number.val.end != raw.len {
+                            return none
+                        }
+                        val = number.val.val
+                    }
+                } else if v.kind == NUMBER {
+                    val = v.int_val
+                } else {
+                    return none
+                }
             }
             if neg {
                 val = 0i64 - val
@@ -260,80 +345,4 @@ func expression(s: &mut Scanner, st: &mut ScriptState, doc: &Document, mut out: 
         }
     }
     return none
-}
-
-func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
-    var s = Scanner.{ src: src, pos: 0 }
-    while s.pos < src.len {
-        spaces(&mut s)
-        if s.pos == src.len || take(&mut s, b";") || take(&mut s, b"\n") {
-            continue
-        }
-        if take(&mut s, b"//") {
-            while s.pos < src.len && src[s.pos] != 10u8 {
-                s.pos += 1
-            }
-            continue
-        }
-        if !tick(st) {
-            return false
-        }
-        var target = -1i32
-        var value = false
-        var name: []u8 = b""
-        let log = take(&mut s, b"console.log(")
-        if !log {
-            if str.starts_with(src[s.pos..src.len].as_str(), "document.") {
-                target = domTarget(&mut s, doc)
-                value = take(&mut s, b".value")
-                if target < 0i32 || (!value && !take(&mut s, b".textContent")) {
-                    return false
-                }
-            } else {
-                let _declaration = take(&mut s, b"let ") || take(&mut s, b"var ") || take(&mut s, b"const ")
-                name = identifier(&mut s)
-                if name.len == 0 || name.len > 32 {
-                    return false
-                }
-            }
-            if !take(&mut s, b"=") {
-                return false
-            }
-        }
-        var tmp: [2304]u8
-        var iv: i64
-        var numeric = false
-        let n = expression(&mut s, st, doc, tmp[..], &mut iv, &mut numeric)
-        if n.is_none() || (log && !take(&mut s, b")")) {
-            return false
-        }
-        spaces(&mut s)
-        if s.pos < src.len && src[s.pos] != 59u8 && src[s.pos] != 10u8 {
-            return false
-        }
-        let result = tmp[0..n.val]
-        if log {
-            if st.console_len + result.len + 1 > st.console_buf.len {
-                return false
-            }
-            st.console_len = text.Put(st.console_buf[..], st.console_len, result)
-            st.console_len = text.Put(st.console_buf[..], st.console_len, b"\n")
-        } else if target >= 0i32 {
-            if value {
-                if !SetAttr(doc, target, b"value", result) {
-                    return false
-                }
-            } else if !SetNodeText(doc, target, result) {
-                return false
-            }
-        } else if numeric {
-            setVarInt(st, name, iv)
-            if getVarInt(st, name).is_none() {
-                return false
-            }
-        } else {
-            return false
-        }
-    }
-    return true
 }

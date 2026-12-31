@@ -103,6 +103,8 @@ func ValidateDisplayList(data: []u8, cmd_count_out: &mut usize, pool_off_out: &m
     if poolOff > data.len || poolLen > data.len - poolOff {
         return false
     }
+    var area: usize
+    var imagePixels: usize
     var clipDepth: u32
     var off: usize = 12
     for i in 0..count {
@@ -122,6 +124,22 @@ func ValidateDisplayList(data: []u8, cmd_count_out: &mut usize, pool_off_out: &m
                 return false
             }
             if tOff > poolLen || (tLen as usize) > poolLen - tOff {
+                return false
+            }
+        } else if kind == CMD_IMAGE_RECT {
+            // The color slot carries the dimensions of the RGBA sample grid.
+            let grid = GetU32Le(data, off + 20)
+            let sw = (grid & 65535u32) as usize
+            let sh = (grid >> 16u32) as usize
+            if sw == 0 || sh == 0 || sw > 1024 || sh > 1024 || w <= 0 || h <= 0 || w > 1024 || h > 1024 {
+                return false
+            }
+            area += (w * h) as usize
+            if area > IMAGE_AREA {
+                return false
+            }
+            imagePixels += sw * sh
+            if imagePixels > IMAGE_PIXELS || tLen as usize != sw * sh * 4 || tOff > poolLen || (tLen as usize) > poolLen - tOff {
                 return false
             }
         } else if kind == CMD_CLIP_PUSH {

@@ -29,7 +29,7 @@ func savePng(frame: &compositor.Framebuffer, path: str) -> bool uses /fs:rw, /io
     return true
 }
 
-func main() -> i32 uses /factotum:ctl, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var policy = protocol.DefaultPolicy()
     var url: str = "about:meo"
     var ca: str = "/etc/ssl/certs/ca-certificates.crt"
@@ -191,7 +191,7 @@ func main() -> i32 uses /factotum:ctl, /gpu:rw, /fs:rw, /net:rw, /window:rw, /pr
         return 2
     }
     if windowMode && !openDesktop(!hidden && smokeFrames == 0) {
-        eprintln("Mèo: could not open native display. Linux requires a foreground virtual console or --headless.")
+        eprintln("Mèo: could not open native display. Linux needs a foreground console and a readable mouse if KUDA_MOUSE_DEVICE is set. Use --headless for hidden output.")
         return 1
     }
     defer closeDesktop()

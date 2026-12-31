@@ -17,7 +17,7 @@ var rpcOutput: [3145728]u8
 
 var p9Png: [2000000]u8
 
-func serveStdio(policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> i32 uses /factotum:ctl, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec, /io/stdin:ro, /io/stdout:wo {
+func serveStdio(policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> i32 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec, /io/stdin:ro, /io/stdout:wo {
     var chunk: [4096]u8
     var line: [32768]u8
     var have: usize
@@ -98,7 +98,7 @@ func receive(c: &mut Client, wait: i32, isHttp: bool) -> bool uses /net:rw, /clo
     return true
 }
 
-func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, shm: &cell.ShmRegion, hasShm: bool, fb: &mut compositor.Framebuffer, mut scratch: []mut u8) -> bool uses /factotum:ctl, /gpu:rw, /fs:ro, /net:rw, /proc:exec, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, shm: &cell.ShmRegion, hasShm: bool, fb: &mut compositor.Framebuffer, mut scratch: []mut u8) -> bool uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:ro, /net:rw, /proc:exec, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var mcp: Client
     var p9: Client
     mcp.fd = -1
@@ -248,7 +248,7 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
 
 // Resolve the fid on each read. A PNG is a snapshot from offset zero so a
 // repaint between two small reads cannot splice different frames together.
-func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: &mut [2048]u8, urlLen: &mut usize, fb: &compositor.Framebuffer, mut png: []mut u8, pngLen: &mut usize, mut scratch: []mut u8, dirty: &mut bool) uses /factotum:ctl, /clock:ro, /net:rw, /proc:exec {
+func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: &mut [2048]u8, urlLen: &mut usize, fb: &compositor.Framebuffer, mut png: []mut u8, pngLen: &mut usize, mut scratch: []mut u8, dirty: &mut bool) uses /factotum:ctl, /rand:ro, /clock:ro, /net:rw, /proc:exec {
     var tx: [8192]u8
     var pos: usize
     while client.have - pos >= 4 {

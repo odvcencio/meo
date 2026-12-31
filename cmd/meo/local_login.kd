@@ -1,0 +1,61 @@
+// Windows AppContainer workers have no loopback grant. The supervisor
+// can authenticate to the one local HTTPS origin chosen at startup.
+// Only bounded HTTP bytes go to the worker for decoding.
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.tls
+)
+
+var localRoots: [524272]u8
+
+var localSize: usize
+
+func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlParts, mut out: []mut u8) -> ?[]u8 uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /factotum:ctl {
+    guard localSize != 0 && publicSize != 0 else {
+        return none
+    }
+    var address: [32]u8
+    let peer = format(address[..], "127.0.0.1:{}", parts.port) ?? ""
+    let socket = net.dial_timeout(peer, 4000)
+    guard socket.err == 0 else {
+        return none
+    }
+    defer net.close(socket.val)
+    var conn: tls.Conn
+    defer tls.Clear(&mut conn)
+    var digest: [32]u8
+    let host = url[parts.host_off..parts.host_off + parts.host_len]
+    let challenge = tls.ConnectMtlsBegin(&mut conn, socket.val, host, localRoots[..localSize], publicCert[..publicSize], digest[..], true, 6000)
+    guard challenge.err == 0 && challenge.val else {
+        return none
+    }
+    var signature: [80]u8
+    let n = signProof(digest[..], signature[..])
+    guard n != 0 && tls.ConnectMtlsComplete(&mut conn, socket.val, signature[..n], 6000).err == 0 && tls.IsOpen(&conn) else {
+        return none
+    }
+    var request: [4096]u8
+    let size = protocol.GetRequest(url, parts, request[..])
+    guard size > 0 && tls.Write(&mut conn, socket.val, request[..size]).err == 0 else {
+        return none
+    }
+    var response: [262144]u8
+    var used: usize
+    let deadline = clock.mono_ns() + 10000000000u64
+    while used < response.len && clock.mono_ns() < deadline {
+        let read = tls.Read(&mut conn, socket.val, response[used..])
+        if read.err != 0 || read.val == 0 {
+            let eof = if read.err == 0 {
+                1u8
+            } else {
+                0u8
+            }
+            return ipcCall(broker, protocol.OP_NET_DECODE, eof, response[..used], out)
+        }
+        used += read.val
+    }
+    return none
+}

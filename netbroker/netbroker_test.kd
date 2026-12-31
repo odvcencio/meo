@@ -41,3 +41,14 @@ test "dot segments are removed only in paths, preserving query, trailing slash a
     let z = ResolveRedirect(base, b"//cdn.test/a/../b/%2e", out[..])
     assert(text.Equal(out[0..z], b"http://cdn.test/b/%2e"))
 }
+
+test "local TLS decoding drops headers, denies redirects and rejects incomplete bodies" {
+    var out: [32]u8
+    let reply = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=private\r\nContent-Length: 6\r\n\r\npublic"
+    let body = DecodeLocalResponse(reply, false, out[..])
+    assert(body.is_some() && text.Equal(body.val, b"public"))
+    assert(DecodeLocalResponse(reply[..reply.len - 1], true, out[..]).is_none())
+    assert(DecodeLocalResponse(b"HTTP/1.1 200 OK\r\n\r\npartial", false, out[..]).is_none())
+    assert(DecodeLocalResponse(b"HTTP/1.1 302 Found\r\nLocation: https://other.example\r\n\r\n", true, out[..]).is_none())
+    assert(DecodeLocalResponse(b"invalid\r\n\r\n", true, out[..]).is_none())
+}

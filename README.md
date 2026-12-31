@@ -6,7 +6,7 @@ Mèo is a native browser for macOS, Windows and Linux written in [Kuda](https://
 
 ## Run Mèo
 
-[Download the archive for your computer](https://github.com/odvcencio/meo/releases/tag/v0.1.0-alpha.2). Check its SHA-256 against `SHA256SUMS`, then extract the executables together in a directory only you can change. Open a terminal in the extracted folder. Start with the built-in pages, which work offline.
+[Download the archive for your computer](https://github.com/odvcencio/meo/releases/tag/v0.1.0-alpha.3). Check its SHA-256 against `SHA256SUMS`, then extract the executables together in a directory only you can change. Open a terminal in the extracted folder. Start with the built-in pages, which work offline.
 
 | Archive | Launch | Graphics |
 | --- | --- | --- |
@@ -16,7 +16,15 @@ Mèo is a native browser for macOS, Windows and Linux written in [Kuda](https://
 
 Mèo draws the page and browser controls with the native graphics API. Interactive windows require that API. To compare a capture against the software renderer, run `./meo --renderer software --window-shot reference.png` without `--window`.
 
-On **Linux**, run `./meo --window` from a foreground virtual console with the keyboard connected to standard input. Press **Ctrl+Q** to quit. Mèo uses Vulkan directly, without X11 or Wayland. The driver must expose a usable `VK_KHR_display` plane and a mode at least 1264 × 768. This mode supports keyboard input only. For a display-free test, run `./meo --window --headless --smoke-frames 3` with a driver that supports `VK_EXT_headless_surface`.
+On **Linux**, run `./meo --window` from a foreground virtual console with the keyboard connected to standard input. Press **Ctrl+Q** to quit. Mèo uses Vulkan directly, without X11 or Wayland. The driver must expose a usable `VK_KHR_display` plane and a mode at least 1264 × 768. For a display-free test, run `./meo --window --headless --smoke-frames 3` with a driver that supports `VK_EXT_headless_surface`.
+
+To use a mouse, replace `event7` with a readable evdev node for your relative mouse. Run this from the foreground console.
+
+```sh
+KUDA_MOUSE_DEVICE=/dev/input/event7 ./meo --window
+```
+
+Left-click to activate a control or tab. Drag the scrollbar or use the wheel over the page or side panel. Mèo draws the pointer in the window. Page captures sent to agents omit it. An invalid mouse device prevents startup. Leave the variable unset for keyboard-only input. Headless mode never opens the device.
 
 Install the Vulkan loader, a Vulkan driver and DejaVu Sans regular and bold. Set `KUDA_VULKAN_DEVICE=gpu` to require a hardware device. Linux cells require user and network namespaces and Landlock ABI 3 or newer. Mèo exits with code 71 if it cannot start an isolated renderer.
 
@@ -26,12 +34,12 @@ On **macOS and Windows**, web navigation requires `--desktop-web`. Use trusted t
 
 ### Build from source
 
-Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/805024c1c6bb657659b327b416dcfd9f9f13af8e) for direct display and desktop cells. The build driver passes `--direct-display` when compiling the Linux browser.
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/2d42be73b6a2adc463ed0c7ef0bedcfffbfbdd43) for direct display and desktop cells. The build driver passes `--direct-display` when compiling the Linux browser.
 
 ```sh
 git clone https://github.com/odvcencio/kuda.git
 cd kuda
-git checkout 805024c1c6bb657659b327b416dcfd9f9f13af8e
+git checkout 2d42be73b6a2adc463ed0c7ef0bedcfffbfbdd43
 mkdir -p dist
 kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
 export KUDA_BIN="$PWD/dist/kuda"
@@ -105,9 +113,15 @@ For a site that requests a TLS client certificate, keep the P-256 private key in
   --allow-origin account.example --dump https://account.example/
 ```
 
-On Windows, give `--factotum` an absolute path on a local drive and use a Windows version with Unix socket support. The Windows network cell requests only `internetClient`. A local test site may be unreachable even with `--allow-local`.
+On Windows, give `--factotum` an absolute path on a local drive and use a Windows version with Unix socket support. For a Windows test service bound to IPv4 loopback, opt in to both web and local access. Replace the example paths and port with those of your service.
 
-The supervisor asks Factotum to sign the network worker's TLS handshake for that host and port. The private key stays in Factotum. Agent tools cannot choose a key or submit a digest. Authentication fails if the server skips the certificate request or the signing service is unavailable. Mèo stops at redirects on authenticated requests.
+```powershell
+.\meo.exe --desktop-web --allow-local --allow-origin localhost --client-origin https://localhost:8443 --factotum C:\meo-test\service.sock --client-key meo-login --client-cert client.der --ca-file roots.pem --dump https://localhost:8443/
+```
+
+The Windows supervisor connects directly to 127.0.0.1 only for an approved client origin named `localhost` or `127.0.0.1` with the configured port. It handles mutual TLS for that connection. The network cell decodes the HTTP response and rejects redirects. Its AppContainer retains the `internetClient` grant. Other sites use the network cell for the connection and TLS.
+
+The supervisor asks Factotum to sign the TLS handshake for the configured host and port. The private key stays in Factotum. Agent tools cannot choose a key or submit a digest. Authentication fails if the server skips the certificate request or the signing service is unavailable. Mèo stops at redirects on authenticated requests.
 
 An agent can still navigate as this identity and read the returned page. Limit access with `--allow-origin` and use a test account. Mèo rejects credentials in URL authorities and discards values from password and hidden inputs. It also blocks inputs marked for passwords, one-time codes, card numbers or card security codes with `autocomplete`. This does not protect secrets displayed in page text, ordinary fields or URLs. Keep passwords out of agent prompts and browser arguments.
 
@@ -143,6 +157,18 @@ For the optional live check, allow loopback sockets. The Kuda client starts Mèo
 "$KUDA_BIN" run tests/identity
 ```
 
+To run the same identity check on Windows, cross-compile the test after building the desktop apps. Put `login.exe` next to the three Windows executables in a short, private path on a local drive. Start `.\login.exe` from that directory. It checks that Mèo refuses local navigation without permission, then authenticates to a disposable test site and checks what the agent sees.
+
+```sh
+"$KUDA_BIN" build --platform=windows/amd64 -o dist/login.exe tests/identity
+```
+
 Run `"$KUDA_BIN" run build.kd -- test-gpu` after a Linux build to compare Vulkan page and window captures with software captures of three built-in pages. A Vulkan software driver such as llvmpipe can run this check on a CPU-only host.
+
+To require a specific GPU, use its exact Vulkan device name. The hardware test compares three pages and workspaces with the reference renderer, checks cursor pixels using synthetic events and presents 64 frames on a hidden surface. It requires `VK_EXT_headless_surface`. Physical scanout and mouse hardware need a foreground console.
+
+```sh
+KUDA_VULKAN_DEVICE='gpu:Microsoft Direct3D12 (NVIDIA GeForce RTX 5070 Ti)' "$KUDA_BIN" run build.kd -- test-hardware
+```
 
 Run `"$KUDA_BIN" run build.kd -- package` for the Linux checks, graphics comparisons and all three archives. The Kuda packager reads each archive back with `std.tar`, compares every executable with the build output and prints a SHA-256 checksum. Cross-compilation alone does not exercise the target computer's graphics driver.

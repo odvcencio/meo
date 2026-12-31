@@ -1,7 +1,7 @@
 pkg main
 
 // Pure-Kuda build & verification driver for Mèo.
-// Usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-demo|test-isolation|test-workspace>
+// Usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-hardware|test-demo|test-isolation|test-workspace>
 import (
     std.base64
     std.cell
@@ -147,6 +147,21 @@ func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/st
         }
         return 0
     }
+    if cmd == "test-hardware" {
+        let adapter = os.env("KUDA_VULKAN_DEVICE") ?? ""
+        guard adapter.starts_with("gpu:") && adapter.len > 4 else {
+            eprintln("Set KUDA_VULKAN_DEVICE to gpu: followed by the exact Vulkan device name.")
+            return 2
+        }
+        let pointer = ["build", "--direct-display", "-o", "dist/test-pointer", "tests/pointer"]
+        var empty: [0]str
+        let frames = ["--renderer", "gpu", "--window", "--headless", "--smoke-frames", "64"]
+        guard graphicsCheck() && runBuild("build pointer check", kuda, pointer[..]) && runBuild("pointer", "./dist/test-pointer", empty[..]) && runBuild("64 headless frames", "./dist/meo", frames[..]) else {
+            return 1
+        }
+        println("MEO_HARDWARE_OK {}", adapter)
+        return 0
+    }
     if cmd == "test-gpu" {
         if !graphicsCheck() {
             eprintln("MEO_GPU_FAILED")
@@ -205,7 +220,7 @@ func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/st
     if cmd == "test-isolation" {
         return testIsolation()
     }
-    eprintln("usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-demo|test-isolation|test-workspace>")
+    eprintln("usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-hardware|test-demo|test-isolation|test-workspace>")
     return 2
 }
 

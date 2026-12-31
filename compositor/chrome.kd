@@ -420,4 +420,35 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
     } else {
         b"Built in Kuda   /   Linux"
     })
+    if b.drawCursor {
+        pointer(f, b.mx, b.my, b.input.pressed)
+    }
+}
+
+// A direct display has no system cursor. Draw the arrow last in the
+// trusted controls pass so the page, MCP and 9P pixels stay unchanged.
+func pointer(f: &mut Framebuffer, x: i32, y: i32, down: bool) {
+    let color = if down {
+        MINT
+    } else {
+        INK
+    }
+    let rows = ["#", "##", "#o#", "#oo#", "#ooo#", "#oooo#", "#ooooo#", "#oooooo#", "#ooooooo#", "#oooooooo#", "#ooooooooo#", "#oooooooooo#", "#ooooooooooo#", "#oooooooooooo#", "#oooooo#######", "#ooo#oo#", "#oo##ooo#", "#o# #ooo#", "##   #ooo#", "#    #ooo#", "      #oo#", "       ##"]
+    for i, row in rows {
+        var j: usize
+        while j < row.len {
+            let start = j
+            let c = row[j]
+            while j < row.len && row[j] == c {
+                j += 1
+            }
+            if c != 32 {
+                fillRect(f, x + start as i32, y + i as i32, (j - start) as i32, 1, if c == 35 {
+                    BASE
+                } else {
+                    color
+                })
+            }
+        }
+    }
 }

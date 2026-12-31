@@ -130,7 +130,7 @@ func readLens(origin: &mut cell.CellHandle) -> bool uses /proc:exec {
     return true
 }
 
-func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /clock:ro, /fs:ro, /proc:exec {
+func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var payload: [8]u8
     if action == compositor.ADD {
         return newTab(origin, url, urlLen)
@@ -211,7 +211,7 @@ func listTabs(mut out: []mut u8) -> usize {
 
 // Window and agent share the same lifecycle, history and renderer handles.
 // The tool's ID is stable even when the tab strip compacts after a close.
-func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /clock:ro, /fs:ro, /proc:exec {
+func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     let action = match act.kind {
         agent.ACT_NEW_TAB => compositor.ADD,
         agent.ACT_SWITCH_TAB => compositor.SELECT,

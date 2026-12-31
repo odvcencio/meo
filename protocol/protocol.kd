@@ -36,6 +36,7 @@ const (
     OP_PAGE_INFO: u8 = 20u8
     OP_BUILTIN: u8 = 21u8
     OP_TLS_PROOF: u8 = 22u8
+    OP_NET_DECODE: u8 = 23u8
     OP_NET_INIT: u8 = 17u8
     OP_RESP_OK: u8 = 128u8
     OP_RESP_ERR: u8 = 129u8

@@ -116,3 +116,24 @@ test "only exact HTTPS origin selects a client identity" {
     assert(!ClientOrigin(host, b"https://user@account.example/"))
     assert(!ClientOrigin(b"https://account.example/inbox", host))
 }
+
+test "local client authentication needs a policy-approved exact loopback identity" {
+    var policy = DefaultPolicy()
+    let origin = b"https://localhost:8944"
+    let target = b"https://localhost:8944?limit=1#top"
+    assert(LocalClient(&policy, origin, target).is_none())
+    policy.allow_local = true
+    let parts = LocalClient(&policy, origin, target)
+    assert(parts.is_some())
+    assert(LocalClient(&policy, origin, b"https://localhost:8945/").is_none())
+    assert(LocalClient(&policy, origin, b"https://127.0.0.1:8944/").is_none())
+    assert(LocalClient(&policy, b"https://localhost.example", b"https://localhost.example/").is_none())
+    assert(LocalClient(&policy, b"https://10.0.0.1", b"https://10.0.0.1/").is_none())
+    assert(LocalClient(&policy, origin, b"http://localhost:8944/").is_none())
+    policy.allow_origins[0] = "another.example"
+    policy.allow_origin_count = 1
+    assert(LocalClient(&policy, origin, target).is_none())
+    var req: [4096]u8
+    let n = GetRequest(target, &parts.val, req[..])
+    assert(req[..n].as_str().starts_with("GET /?limit=1 HTTP/1.1\r\nHost: localhost:8944\r\n"))
+}

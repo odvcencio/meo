@@ -1,0 +1,62 @@
+// Exercise the actual compositor and GPU with synthetic window events.
+// The cursor belongs to the controls pass. Page-only readback never sees it.
+pkg main
+
+import (
+    meo.compositor
+    meo.device
+    std.window
+)
+
+var desk: compositor.Browser
+
+var page: compositor.Framebuffer
+
+var surface: compositor.Framebuffer
+
+func check(x: i32, y: i32, pressed: bool) uses /gpu:rw, /window:rw {
+    var event: window.WindowEvent
+    event.draw_cursor = true
+    event.pointer_x = x
+    event.pointer_y = y
+    if pressed {
+        event.buttons = 1
+    }
+    let action = compositor.WindowAction(&mut desk, &event)
+    if pressed {
+        assert(action == compositor.CLICK)
+    } else {
+        assert(action == compositor.REDRAW)
+    }
+    compositor.BeginControls()
+    compositor.Compose(&mut surface, &page, &desk)
+    compositor.scene.recording = false
+    assert(device.Draw(&mut surface, true) == 0)
+    let tip = (y as usize) * surface.w + x as usize
+    assert(surface.pixels[tip] == compositor.BASE)
+    if x < compositor.PAGE_W {
+        let color = if pressed {
+            compositor.MINT
+        } else {
+            compositor.INK
+        }
+        assert(surface.pixels[tip + 2 * surface.w + 1] == color)
+    }
+    assert(device.Draw(&mut page, false) == 0)
+    for i in 0..page.w * page.h {
+        assert(page.pixels[i] == 0x223344u32)
+    }
+}
+
+func main() -> i32 uses /gpu:rw, /window:rw, /io/stdout:wo {
+    desk.count = 1
+    compositor.BeginPage()
+    compositor.Clear(&mut page, 960, 640, 0x223344u32)
+    assert(compositor.EndPage())
+    check(400, 300, false)
+    check(400, 300, true)
+    check(400, 300, false)
+    check(1263, 767, false)
+    println("PASS GPU cursor motion, press, release, clipping and clean page readback")
+    return 0
+}

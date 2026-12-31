@@ -66,6 +66,7 @@ struct Browser {
     key: u8,
     mx: i32,
     my: i32,
+    drawCursor: bool,
     scrollTo: i32,
     dragging: bool,
     lens: protocol.Lens,
@@ -456,7 +457,9 @@ func edge(b: &Browser, ev: &window.WindowEvent, code: usize) -> bool {
 }
 
 func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
-    let moved = b.mx != ev.pointer_x || b.my != ev.pointer_y
+    let moved = b.mx != ev.pointer_x || b.my != ev.pointer_y || b.drawCursor != ev.draw_cursor
+    let released = b.drawCursor && b.input.pressed && (ev.buttons & 1) == 0
+    b.drawCursor = ev.draw_cursor
     b.mx = ev.pointer_x
     b.my = ev.pointer_y
     let click = PointerDown(&mut b.input, ev)
@@ -469,6 +472,19 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
     }
     if b.dragging && moved {
         return dragScroll(b)
+    }
+    if ev.wheel_y != 0 && !b.dragging && b.my >= TOP && b.my < TOP + PAGE_H {
+        if b.mx < PAGE_W {
+            b.scrollTo = b.lens.scroll - ev.wheel_y * 54
+            return SCROLL
+        }
+        let step = pageRows(b)
+        if ev.wheel_y < 0 && b.first + step < panelCount(b) {
+            b.first += step
+        } else if ev.wheel_y > 0 && b.first >= step {
+            b.first -= step
+        }
+        return REDRAW
     }
     let ctrl = ev.keys[37] || ev.keys[105]
     let altDown = ev.keys[64]
@@ -607,7 +623,7 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
         b.highlight = 0u32
         return TYPE
     }
-    if moved {
+    if moved || released {
         return REDRAW
     }
     return STAY

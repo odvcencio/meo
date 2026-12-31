@@ -10,4 +10,4 @@ meo = { path = "../.." }
 enabled = ["bin"]
 
 [capabilities]
-allow = ["/factotum:ctl", "/gpu:rw", "/fs:rw", "/net:rw", "/window:rw", "/proc:exec", "/clock:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo"]
+allow = ["/factotum:ctl", "/rand:ro", "/gpu:rw", "/fs:rw", "/net:rw", "/window:rw", "/proc:exec", "/clock:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo"]

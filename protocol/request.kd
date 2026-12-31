@@ -1,0 +1,80 @@
+pkg meo.protocol
+
+import std.text
+
+// Only the configured, policy-approved HTTPS loopback authority can
+// use the local client transport. No DNS, forwarding or fallback.
+func LocalClient(policy: &PolicyEnvelope, origin: []u8, url: []u8) -> ?UrlParts {
+    guard policy.allow_local && ClientOrigin(origin, url) else {
+        return none
+    }
+    let checked = CheckNavigation(policy, url)
+    guard checked.err == 0 else {
+        return none
+    }
+    let part = checked.val
+    let host = url[part.host_off..part.host_off + part.host_len]
+    if !eqAsciiCI(host, b"localhost") && !eqAsciiCI(host, b"127.0.0.1") {
+        return none
+    }
+    return some(part)
+}
+
+func formatUint(mut dst: []mut u8, at: usize, v: usize) -> usize {
+    var digs: [16]u8
+    var n: usize
+    var x = v
+    while true {
+        digs[n] = (48 + (x % 10)) as u8
+        n += 1
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    var p = at
+    while n > 0 && p < dst.len {
+        n -= 1
+        dst[p] = digs[n]
+        p += 1
+    }
+    return p
+}
+
+func GetRequest(url: []u8, parts: &UrlParts, mut req: []mut u8) -> usize {
+    guard url.len <= 2048 && parts.host_len <= 253 && req.len >= 4096 else {
+        return 0
+    }
+    let encrypted = eqAsciiCI(url[..parts.scheme_len], b"https")
+    let host = url[parts.host_off..parts.host_off + parts.host_len]
+    var rawPath = if parts.path_len > 0 {
+        url[parts.path_off..parts.path_off + parts.path_len]
+    } else {
+        b"/"
+    }
+    // Strip #fragment from HTTP request target.
+    for fi in 0..rawPath.len {
+        if rawPath[fi] == 35u8 {
+            rawPath = rawPath[0..fi]
+            break
+        }
+    }
+    var rp = text.Put(req[..], 0, b"GET ")
+    if rawPath.len == 0 {
+        rp = text.Put(req[..], rp, b"/")
+    } else if rawPath[0] == 63u8 {
+        rp = text.Put(req[..], rp, b"/")
+        rp = text.Put(req[..], rp, rawPath)
+    } else {
+        rp = text.Put(req[..], rp, rawPath)
+    }
+    rp = text.Put(req[..], rp, b" HTTP/1.1\r\nHost: ")
+    rp = text.Put(req[..], rp, host)
+    if (encrypted && parts.port != 443u16) || (!encrypted && parts.port != 80u16) {
+        rp = text.Put(req[..], rp, b":")
+        rp = formatUint(req[..], rp, parts.port as usize)
+    }
+    rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: text/html,text/plain,*/*\r\nConnection: close\r\n")
+    rp = text.Put(req[..], rp, b"\r\n")
+    return rp
+}

@@ -88,6 +88,7 @@ func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
     for i in 0..calls.len {
         let reply = post(addr, b"/mcp", calls[i].bytes())
         if !str.contains(reply.as_str(), "\"ok\":true") {
+            println("MCP step {} failed ({} bytes returned)", i + 1, reply.len)
             fail 5
         }
         if i != 2 && i != 6 {
@@ -136,14 +137,15 @@ func main() -> i32 uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/std
     } else {
         5usize
     }
-    var device: [256]u8
+    var device: [512]u8
     var driver: [4096]u8
-    let env = [format(device[..], "KUDA_VULKAN_DEVICE={}", os.env("KUDA_VULKAN_DEVICE") ?? "") ?? "", format(driver[..], "VK_ICD_FILENAMES={}", os.env("VK_ICD_FILENAMES") ?? "") ?? ""]
+    let files = os.env("VK_DRIVER_FILES") ?? os.env("VK_ICD_FILENAMES") ?? ""
+    let env = [format(device[..], "KUDA_VULKAN_DEVICE={}", os.env("KUDA_VULKAN_DEVICE") ?? "") ?? "", format(driver[..], "VK_DRIVER_FILES={}", files) ?? ""]
     var n: usize
     if (os.env("KUDA_VULKAN_DEVICE") ?? "").len > 0 {
         n = 1
     }
-    if (os.env("VK_ICD_FILENAMES") ?? "").len > 0 {
+    if files.len > 0 {
         n = 2
     }
     var input: i32

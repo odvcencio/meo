@@ -7,10 +7,11 @@ import (
     std.factotum
     std.fs as files
     std.tls
+    std.text
     std.x509
 )
 
-var socketPath: [96]u8
+var socketPath: [128]u8
 
 var certificatePath: [96]u8
 
@@ -63,14 +64,23 @@ func site() uses /net:rw, /clock:ro, /rand:ro {
     var request: [4096]u8
     let n = tls.Read(&mut connection, fd.val, request[..])
     assert(n.err == 0 && n.val > 0)
+    assert(request[..n.val].as_str().starts_with("GET / HTTP/1.1\r\nHost: localhost:"))
     let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nSet-Cookie: test=private-canary\r\n\r\n<p>Signed in with Factotum</p><input type='password' value='private-canary'>"
     assert(tls.Write(&mut connection, fd.val, reply).err == 0)
     tls.Close(&mut connection, fd.val)
 }
 
 func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
-    let args = ["--desktop-web", "--allow-local", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", origin]
+    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", origin]
     let input = b"{\"name\":\"get_page_text\"}\n{\"name\":\"get_a11y_tree\"}\n{\"name\":\"get_policy\"}\n"
+    if os.windows() {
+        par {
+            site()
+            signOnce()
+            windowsClient(args[..], input)
+        }
+        return
+    }
     var writer: i32
     var reader: i32
     var env: [0]str
@@ -104,11 +114,28 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
         clock.sleep_ms(2)
     }
     assert(done && code == 0)
-    let response = output[..n].as_str()
-    assert(str.contains(response, "Signed in with Factotum"))
-    assert(!str.contains(response, "private-canary") && !str.contains(response, "test-leaf") && !str.contains(response, socketName))
+    verify(n)
 }
 
+func windowsClient(args: []str, input: []u8) uses /proc:exec {
+    var n: usize
+    // Withhold --allow-local. Neither service should see a connection.
+    let denied = proc.run(".\\meo.exe", args[1..], input, output[..], &mut n, 5000)
+    assert(denied.err == 0 && denied.val == 1)
+    assert(str.contains(output[..n].as_str(), "navigation refused"))
+    n = 0
+    let result = proc.run(".\\meo.exe", args[..], input, output[..], &mut n, 12000)
+    assert(result.err == 0 && result.val == 0)
+    verify(n)
+}
+
+func verify(n: usize) {
+    let response = output[..n].as_str()
+    assert(str.contains(response, "Signed in with Factotum"))
+    assert(!str.contains(response, "private-canary") && !str.contains(response, "test-leaf") && !str.contains(response, ".sock"))
+}
+
+@budget(threads = 3)
 func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/stdout:wo {
     var ca: [32]u8
     var client: [32]u8
@@ -137,13 +164,32 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     socketName = format(socketPath[..], "dist/ft-{}.sock", id) ?? ""
     certName = format(certificatePath[..], "dist/ft-{}.der", id) ?? ""
     rootsName = format(rootsPath[..], "dist/ft-{}.pem", id) ?? ""
+    var localName: [32]u8
+    var socketFile = socketName
+    if os.windows() {
+        // Run alongside meo.exe. Winsock binds the short relative path,
+        // while Factotum requires the matching absolute Windows path.
+        var exe: [1024]u8
+        let self = os.self_exe(exe[..])
+        var end = self.len
+        while end > 0 && exe[end - 1] != 92u8 {
+            end -= 1
+        }
+        socketFile = format(localName[..], "ft-{}.sock", id % 1000000000) ?? ""
+        assert(end > 0 && end + socketFile.len < 108)
+        let length = text.Put(socketPath[..], 0, exe[..end])
+        let full = text.Put(socketPath[..], length, socketFile.bytes())
+        socketName = socketPath[..full].as_str()
+        certName = format(certificatePath[..], "ft-{}.der", id) ?? ""
+        rootsName = format(rootsPath[..], "ft-{}.pem", id) ?? ""
+    }
     assert(files.WriteFileAtomic(certName, certificate[..issued.val]).err == 0)
     defer fs.unlink(certName)
     assert(files.WriteFileAtomic(rootsName, pem[..pemLen]).err == 0)
     defer fs.unlink(rootsName)
-    let service = net.listen(format(d[..], "unix:{}", socketName) ?? "")
+    let service = net.listen(format(d[..], "unix:{}", socketFile) ?? "")
     assert(service.err == 0)
-    defer fs.unlink(socketName)
+    defer fs.unlink(socketFile)
     proofListener = service.val
     defer net.close(proofListener)
     let web = net.listen("127.0.0.1:0")
@@ -154,6 +200,6 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     assert(port.err == 0)
     origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
     browser()
-    println("PASS Factotum authenticated the sealed broker and MCP omitted credential values")
+    println("PASS Factotum authenticated Mèo and MCP omitted credential values")
     return 0
 }

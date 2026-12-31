@@ -8,7 +8,7 @@ import (
     std.text
 )
 
-func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
     var req: agent.Request
     let code = agent.ParseRequest(body, &mut req)
     if code != 0 {
@@ -49,7 +49,7 @@ func toolLabel(kind: u8) -> str {
     }
 }
 
-func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
     var result: [196608]u8
     let resp_out = result[..]
     var act: agent.ToolAction
@@ -95,7 +95,7 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
     return agent.RpcResult(req, result[..n], out)
 }
 
-func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /clock:ro, /fs:ro, /proc:exec {
+func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var scratch: [131072]u8
     if act.kind >= agent.ACT_VIEWPORT && act.kind <= agent.ACT_SCROLL {
         return workspaceTool(act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)

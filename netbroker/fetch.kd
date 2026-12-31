@@ -35,27 +35,6 @@ func parseStatusCode(raw: []u8) -> u16 {
     return ((a - 48u8) as u16) * 100u16 + ((b - 48u8) as u16) * 10u16 + ((c - 48u8) as u16)
 }
 
-func formatUint(mut dst: []mut u8, at: usize, v: usize) -> usize {
-    var digs: [16]u8
-    var n: usize
-    var x = v
-    while true {
-        digs[n] = (48 + (x % 10)) as u8
-        n += 1
-        x /= 10
-        if x == 0 {
-            break
-        }
-    }
-    var p = at
-    while n > 0 && p < dst.len {
-        n -= 1
-        dst[p] = digs[n]
-        p += 1
-    }
-    return p
-}
-
 func parseDecUsize(raw: []u8) -> ?usize {
     if raw.len == 0 {
         return none
@@ -156,18 +135,6 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
         fail protocol.PolicyErr.BadScheme
     }
     let host = url[parts.host_off..parts.host_off + parts.host_len]
-    var rawPath = if parts.path_len > 0 {
-        url[parts.path_off..parts.path_off + parts.path_len]
-    } else {
-        b"/"
-    }
-    // Strip #fragment from HTTP request target.
-    for fi in 0..rawPath.len {
-        if rawPath[fi] == 35u8 {
-            rawPath = rawPath[0..fi]
-            break
-        }
-    }
     if host.len > 253 {
         fail protocol.PolicyErr.BadUrl
     }
@@ -186,23 +153,10 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
         fail protocol.PolicyErr.BadUrl
     }
     var req: [4096]u8
-    var rp = text.Put(req[..], 0, b"GET ")
-    if rawPath.len == 0 {
-        rp = text.Put(req[..], rp, b"/")
-    } else if rawPath[0] == 63u8 {
-        rp = text.Put(req[..], rp, b"/")
-        rp = text.Put(req[..], rp, rawPath)
-    } else {
-        rp = text.Put(req[..], rp, rawPath)
+    let rp = protocol.GetRequest(url, &parts, req[..])
+    if rp == 0 {
+        fail protocol.PolicyErr.BadUrl
     }
-    rp = text.Put(req[..], rp, b" HTTP/1.1\r\nHost: ")
-    rp = text.Put(req[..], rp, host)
-    if (encrypted && parts.port != 443u16) || (!encrypted && parts.port != 80u16) {
-        rp = text.Put(req[..], rp, b":")
-        rp = formatUint(req[..], rp, parts.port as usize)
-    }
-    rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: text/html,text/plain,*/*\r\nConnection: close\r\n")
-    rp = text.Put(req[..], rp, b"\r\n")
     if encrypted && tls.Write(&mut conn, fd, req[..rp]).err != 0 {
         fail protocol.PolicyErr.BadUrl
     }
@@ -262,6 +216,24 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
             break
         }
     }
+    return DecodeResponse(url, raw[..total], sawEof, max_body, body_out, next_url_out, next_url_len, body_len)?
+}
+
+func DecodeLocalResponse(raw: []u8, eof: bool, mut body: []mut u8) -> ?[]u8 {
+    var empty: [0]u8
+    var unused: usize
+    var length: usize
+    let status = DecodeResponse(b"", raw, eof, body.len, body, empty[..], &mut unused, &mut length)
+    if status.err != 0 || status.val < 200 || (status.val >= 300 && status.val < 400) || status.val > 599 {
+        return none
+    }
+    return some(body[..length])
+}
+
+func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr {
+    *next_url_len = 0
+    * body_len = 0
+    let total = raw.len
     if total == 0 {
         fail protocol.PolicyErr.BadUrl
     }
@@ -275,7 +247,7 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
     let status = parseStatusCode(hdrs)
     if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
         let loc = ExtractHeader(hdrs, b"location")
-        if loc.is_some() {
+        if url.len > 0 && loc.is_some() {
             *next_url_len = ResolveRedirect(url, loc.val, next_url_out)
         }
         return status

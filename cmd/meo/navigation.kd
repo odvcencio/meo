@@ -44,6 +44,9 @@ func initBroker(h: &mut cell.CellHandle, ca: str) -> bool uses /fs:ro, /proc:exe
     if roots.err == 0 {
         defer fs.munmap(roots.val)
         n = protocol.PutField(buf[..], 0, roots.val)
+        if os.windows() && publicSize > 0 && n > 0 {
+            localSize = text.Put(localRoots[..], 0, roots.val)
+        }
     } else if ca == "/etc/ssl/certs/ca-certificates.crt" || ca == "/etc/ssl/cert.pem" {
         n = protocol.PutField(buf[..], 0, b"")
     }
@@ -68,10 +71,20 @@ func initBroker(h: &mut cell.CellHandle, ca: str) -> bool uses /fs:ro, /proc:exe
     return n != 0 && ipcCall(h, protocol.OP_NET_INIT, 0u8, buf[..n], result[..]).is_some()
 }
 
-func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /clock:ro, /proc:exec {
+func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     *final_url_len = 0
     if protocol.CheckNavigation(policy, url).err != 0 {
         return none
+    }
+    if os.windows() && desktopWeb && publicSize > 0 {
+        let local = protocol.LocalClient(policy, identityOrigin.bytes(), url)
+        if local.is_some() {
+            let result = localLogin(netCell, url, &local.val, body_out)
+            if result.is_some() {
+                *final_url_len = text.Put(final_url_out, 0, url)
+            }
+            return result
+        }
     }
     var req: [16384]u8
     var rp = protocol.PutField(req[..], 0, url)
@@ -121,7 +134,7 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     return some(body_out[0..bodyOpt.val.len])
 }
 
-func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /clock:ro, /proc:exec {
+func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     if !loadTarget(target, policy, origin, broker, url, urlLen) {
         return false
     }
@@ -130,7 +143,7 @@ func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
     return true
 }
 
-func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /clock:ro, /proc:exec {
+func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     var status: [256]u8
     if str.starts_with(target.as_str(), "about:") {
         if ipcCall(origin, protocol.OP_BUILTIN, 0u8, target, status[..]).is_none() {
@@ -153,7 +166,7 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
     return true
 }
 
-func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /clock:ro, /proc:exec {
+func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     var href: [2048]u8
     let reply = ipcCall(origin, op, 0u8, payload, href[..])
     if reply.is_none() {
@@ -170,7 +183,7 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
     return n > 0 && navigate(target[0..n], policy, origin, broker, url, urlLen)
 }
 
-func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /clock:ro, /proc:exec {
+func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     if !policy.allow_mutate {
         return false
     }

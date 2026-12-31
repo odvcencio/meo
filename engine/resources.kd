@@ -8,6 +8,11 @@ import (
 // Each reply describes at most one GET. Only the supervisor has the final
 // document URL, the navigation policy and a channel to the network broker.
 struct PageLoad {
+    base: [2048]u8,
+    baseLen: usize,
+    modules: [8]Module,
+    count: usize,
+    active: usize,
     cursor: usize,
     pending: u8,
     node: i32,
@@ -39,9 +44,22 @@ func resourceKind(doc: &Document, node: i32) -> u8 {
     return 0
 }
 
-func install(load: &PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8) {
+func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8) {
     if load.pending == protocol.JSON_DATA {
-        resumeFetch(st, doc, data)
+        let ok = resumeFetch(st, doc, data)
+        if st.fetchLen == 0 {
+            let jobs = drainJobs(st, doc)
+            if load.active != 0 {
+                finishModule(load, st, ok && jobs)
+            }
+        }
+    } else if load.pending == protocol.SCRIPT && load.active > 0 {
+        let m = &mut load.modules[load.active - 1]
+        if data.len == 0 || data.len > m.source.len {
+            finishModule(load, st, false)
+        } else {
+            m.length = text.Put(m.source[..], 0, data)
+        }
     } else if data.len == 0 {
         return
     } else if load.pending == protocol.STYLE && data.len <= 65536 {
@@ -52,14 +70,19 @@ func install(load: &PageLoad, doc: &mut Document, st: &mut ScriptState, data: []
             doc.nodes[load.node as usize].text_len = length
         }
     } else if load.pending == protocol.IMAGE {
-        let _decoded = DecodePng(doc, load.node, data)
+        let _decoded = DecodePng(doc, load.node, data) || DecodeJpeg(doc, load.node, data) || DecodeWebP(doc, load.node, data)
     } else if load.pending == protocol.SCRIPT {
         let _ran = EvalScript(st, doc, data)
+        if st.fetchLen == 0 {
+            let _jobs = drainJobs(st, doc)
+        }
     }
 }
 
 func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8, finish: bool, mut out: []mut u8) -> usize {
     if finish || out.len < 2049 {
+        st.scope = 0
+        load.active = 0
         st.loading = false
         st.fetchLen = 0
         load.pending = 0
@@ -68,7 +91,14 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
     st.loading = true
     install(load, doc, st, data)
     load.pending = 0
-    while load.cursor < doc.node_count || st.fetchLen != 0 {
+    while load.cursor < doc.node_count || st.fetchLen != 0 || load.active != 0 {
+        if load.active > 0 && st.fetchLen == 0 {
+            let size = runModules(load, st, doc, out)
+            if size > 0 {
+                return size
+            }
+            continue
+        }
         if st.fetchLen != 0 {
             load.pending = protocol.JSON_DATA
             out[0] = load.pending
@@ -90,11 +120,28 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             b"src"
         }
         let path = GetAttr(doc, node, key)
+        if kind == protocol.SCRIPT && load.baseLen != 0 && protocol.eqAsciiCI(GetAttr(doc, node, b"type") ?? b"", b"module") {
+            let first = doc.nodes[i].first_child
+            var url: [2048]u8
+            if path.is_some() {
+                let n = protocol.ResourceUrl(load.base[..load.baseLen], path.val, url[..])
+                if n > 0 && moduleIndex(load, url[..n]) == 0 {
+                    let _opened = pushModule(load, url[..n], b"", false)
+                }
+            } else if first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
+                let n = text.Put(url[..], 0, load.base[..load.baseLen])
+                let _opened = pushModule(load, url[..n], NodeText(doc, first), true)
+            }
+            continue
+        }
         if path.is_none() {
             let first = doc.nodes[i].first_child
             if kind == protocol.SCRIPT && first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
                 let source = NodeText(doc, first)
                 let _ran = EvalScript(st, doc, source)
+                if st.fetchLen == 0 {
+                    let _jobs = drainJobs(st, doc)
+                }
             }
             continue
         }
@@ -106,7 +153,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             // Leave room for later styles and scripts on image-heavy pages.
             let pathEnd = text.FindByte(ref, 63) ?? ref.len
             let file = ref[..pathEnd].as_str()
-            if file.ends_with(".gif") || file.ends_with(".jpg") || file.ends_with(".jpeg") || file.ends_with(".svg") || file.ends_with(".webp") || file.ends_with(".avif") {
+            if file.ends_with(".gif") || file.ends_with(".svg") || file.ends_with(".avif") {
                 continue
             }
         }

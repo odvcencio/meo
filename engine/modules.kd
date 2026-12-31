@@ -1,0 +1,281 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+// Each graph belongs to one navigation. Parent links form a bounded
+// evaluation stack. A URL is evaluated once, even in a diamond graph.
+struct Module {
+    url: [2048]u8,
+    urlLen: usize,
+    source: [32768]u8,
+    length: usize,
+    pos: usize,
+    parent: usize,
+    inlineCode: bool,
+    done: bool,
+    failed: bool,
+}
+
+func BeginLoad(load: &mut PageLoad, base: []u8) {
+    load.cursor = 1
+    load.pending = 0
+    load.active = 0
+    load.count = 0
+    load.baseLen = text.Put(load.base[..], 0, base)
+}
+
+func callIn(st: &mut ScriptState, doc: &mut Document, scope: usize, source: []u8) -> bool {
+    let saved = st.scope
+    st.scope = scope
+    let ok = EvalScript(st, doc, source)
+    st.scope = saved
+    return ok
+}
+
+func enqueue(st: &mut ScriptState, s: &mut Scanner) -> bool {
+    if st.jobCount >= st.jobs.len {
+        return false
+    }
+    let slot = st.jobCount
+    let job = &mut st.jobs[slot]
+    if take(s, b"()") {
+        if !take(s, b"=>") {
+            return false
+        }
+        let body = functionBody(s, true)
+        if body.is_none() || body.val.len > job.body.len {
+            return false
+        }
+        job.scope = st.scope
+        job.length = text.Put(job.body[..], 0, body.val)
+    } else {
+        let i = lookup(st, identifier(s))
+        if i == st.vars.len || !st.vars[i].used || st.vars[i].kind != FUNCTION {
+            return false
+        }
+        job.scope = st.vars[i].scope
+        job.length = text.Put(job.body[..], 0, st.vars[i].data[..st.vars[i].length])
+    }
+    if !take(s, b")") {
+        return false
+    }
+    st.jobCount += 1
+    return true
+}
+
+func drainJobs(st: &mut ScriptState, doc: &mut Document) -> bool {
+    var pos: usize
+    var ok = true
+    let loading = st.loading
+    st.loading = false
+    while pos < st.jobCount {
+        let scope = st.jobs[pos].scope
+        var copy: [4096]u8
+        let n = text.Put(copy[..], 0, st.jobs[pos].body[..st.jobs[pos].length])
+        if !callIn(st, doc, scope, copy[..n]) {
+            ok = false
+        }
+        pos += 1
+    }
+    st.jobCount = 0
+    st.loading = loading
+    return ok
+}
+
+func moduleIndex(load: &PageLoad, url: []u8) -> usize {
+    for i in 0..load.count {
+        let m = &load.modules[i]
+        if !m.inlineCode && text.Equal(m.url[..m.urlLen], url) {
+            return i + 1
+        }
+    }
+    return 0
+}
+
+func pushModule(load: &mut PageLoad, url: []u8, source: []u8, inlineCode: bool) -> bool {
+    if load.count == load.modules.len || url.len == 0 || url.len > 2048 || source.len > 32768 {
+        return false
+    }
+    let m = &mut load.modules[load.count]
+    m.urlLen = text.Put(m.url[..], 0, url)
+    m.length = text.Put(m.source[..], 0, source)
+    m.pos = 0
+    m.parent = load.active
+    m.inlineCode = inlineCode
+    m.failed = false
+    m.done = false
+    load.count += 1
+    load.active = load.count
+    return true
+}
+
+func finishModule(load: &mut PageLoad, st: &mut ScriptState, ok: bool) {
+    let m = &mut load.modules[load.active - 1]
+    m.done = true
+    m.failed = !ok
+    load.active = m.parent
+    st.scope = 0
+    st.exporting = false
+    st.primary = false
+}
+
+func importBinding(st: &mut ScriptState, dep: usize, remote: []u8, local: []u8) -> bool {
+    if local.len == 0 || local.len > 32 {
+        return false
+    }
+    if dep == 0 {
+        return true
+    }
+    let slot = localSlot(st, local)
+    if slot == st.vars.len || st.vars[slot].used {
+        return false
+    }
+    if dep >= ReactPackage {
+        let kind = componentApi(dep, remote.as_str())
+        return kind != 0 && bind(st, local, kind, 0, b"")
+    }
+    for i in 0..st.vars.len {
+        let v = &st.vars[i]
+        if !v.used || !v.exported || v.scope != dep {
+            continue
+        }
+        let matches = if remote.len == 0 {
+            v.primary
+        } else {
+            !v.primary && text.Equal(v.name_buf[..v.name_len], remote)
+        }
+        if matches {
+            if !bind(st, local, NUMBER, 0, b"") {
+                return false
+            }
+            st.vars[slot].link = i + 1
+            return true
+        }
+    }
+    return false
+}
+
+// Parse once to locate the dependency and again to bind its exports after
+// evaluation. Bindings refer to slots so updates stay visible to importers.
+func readImport(s: &mut Scanner, st: &mut ScriptState, dep: usize, mut path: []mut u8) -> usize {
+    spaces(s)
+    if s.pos == s.src.len {
+        return 0
+    }
+    if take(s, b"{") {
+        while !take(s, b"}") {
+            let remote = identifier(s)
+            let local = if take(s, b"as ") {
+                identifier(s)
+            } else {
+                remote
+            }
+            if remote.len == 0 || !importBinding(st, dep, remote, local) {
+                return 0
+            }
+            if !take(s, b",") {
+                if !take(s, b"}") {
+                    return 0
+                }
+                break
+            }
+        }
+        if !take(s, b"from") {
+            return 0
+        }
+    } else if s.src[s.pos] != 34 && s.src[s.pos] != 39 {
+        let local = identifier(s)
+        if !importBinding(st, dep, b"", local) || !take(s, b"from") {
+            return 0
+        }
+    }
+    let n = quoted(s, path)
+    if n.is_none() || n.val == 0 {
+        return 0
+    }
+    let _semi = take(s, b";")
+    return n.val
+}
+
+func moduleTrivia(s: &mut Scanner) {
+    while s.pos < s.src.len {
+        if s.src[s.pos] <= 32 || s.src[s.pos] == 59 {
+            s.pos += 1
+            continue
+        }
+        if take(s, b"//") {
+            while s.pos < s.src.len && s.src[s.pos] != 10 {
+                s.pos += 1
+            }
+            continue
+        }
+        if take(s, b"/*") {
+            let end = text.Find(s.src[s.pos..], b"*/")
+            if end.is_none() {
+                return
+            }
+            s.pos += end.val + 2
+            continue
+        }
+        break
+    }
+}
+
+func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, mut out: []mut u8) -> usize {
+    while load.active > 0 {
+        st.scope = load.active
+        let m = &mut load.modules[load.active - 1]
+        if m.length == 0 && !m.inlineCode {
+            load.pending = protocol.SCRIPT
+            out[0] = load.pending
+            return text.Put(out, 1, m.url[..m.urlLen])
+        }
+        var s = Scanner.{ src: m.source[..m.length], pos: m.pos }
+        moduleTrivia(&mut s)
+        if !take(&mut s, b"import ") {
+            let ok = EvalScript(st, doc, s.src[s.pos..])
+            if st.fetchLen > 0 {
+                return 0
+            }
+            finishModule(load, st, drainJobs(st, doc) && ok)
+            continue
+        }
+        let start = s.pos
+        var path: [2048]u8
+        let len = readImport(&mut s, st, 0, path[..])
+        let ref = path[..len].as_str()
+        let package = packageId(ref)
+        if package != 0 {
+            s.pos = start
+            if readImport(&mut s, st, package, path[..]) == 0 {
+                finishModule(load, st, false)
+            } else {
+                m.pos = s.pos
+            }
+            continue
+        }
+        var url: [2048]u8
+        let n = protocol.ResourceUrl(m.url[..m.urlLen], path[..len], url[..])
+        if n == 0 || !(ref.starts_with("/") || ref.starts_with("./") || ref.starts_with("../") || ref.starts_with("https://") || ref.starts_with("http://")) {
+            finishModule(load, st, false)
+            continue
+        }
+        let dep = moduleIndex(load, url[..n])
+        if dep == 0 {
+            if !pushModule(load, url[..n], b"", false) {
+                finishModule(load, st, false)
+            }
+            continue
+        }
+        s.pos = start
+        if !load.modules[dep - 1].done || load.modules[dep - 1].failed || readImport(&mut s, st, dep, path[..]) == 0 {
+            finishModule(load, st, false)
+            continue
+        }
+        m.pos = s.pos
+    }
+    return 0
+}

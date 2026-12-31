@@ -1,0 +1,109 @@
+pkg main
+
+import (
+    meo.compositor
+    meo.device
+    meo.protocol
+    std.cell
+    std.window
+)
+
+// The sealed virtual seat and the foreground driver must produce the
+// same transitions. Track edges so a held press cannot stand for a drag.
+struct MouseCheck {
+    step: usize,
+    x: i32,
+    y: i32,
+}
+
+func observe(check: &mut MouseCheck, ev: &window.WindowEvent, action: u8) {
+    if !ev.draw_cursor {
+        return
+    }
+    let down = (ev.buttons & 1) != 0
+    let moved = check.x != ev.pointer_x || check.y != ev.pointer_y
+    if check.step == 0 && moved && !down {
+        check.step = 1
+    } else if check.step == 1 && down && desk.panel == 1 && action == compositor.REDRAW {
+        check.step = 2
+    } else if check.step == 2 && !down && desk.panel == 1 {
+        check.step = 3
+    } else if check.step == 3 && ev.wheel_y < 0 && action == compositor.SCROLL && desk.lens.scroll > 0 {
+        check.step = 4
+    } else if check.step == 4 && desk.dragging && down {
+        check.step = 5
+    } else if check.step == 5 && !down {
+        check.step = 4
+    } else if check.step == 5 && moved && desk.dragging && action == compositor.SCROLL && desk.lens.scroll == desk.lens.height - 640 {
+        check.step = 6
+    } else if check.step == 6 && !down && !desk.dragging {
+        check.step = 7
+    }
+    check.x = ev.pointer_x
+    check.y = ev.pointer_y
+}
+
+// This branch never creates the packet generator or a hidden surface.
+func direct() -> i32 uses /env:ro, /proc:exec, /fs:ro, /gpu:rw, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let mouse = os.env("KUDA_MOUSE_DEVICE") ?? ""
+    if !mouse.starts_with("/dev/input/event") {
+        eprintln("Set KUDA_MOUSE_DEVICE to a readable relative mouse event node on the active virtual console.")
+        return 2
+    }
+    var origin = worker("meo-origin", -1)
+    if origin.err != 0 {
+        eprintln("Run from the extracted Linux test directory with the sealed renderer.")
+        return 1
+    }
+    defer cell.Close(&mut origin.val)
+    var opened = window.Open("Mèo direct display", 1264, 768, true)
+    if opened.err != 0 {
+        eprintln("Cannot open foreground display and mouse.")
+        return 1
+    }
+    var display = opened.val
+    defer {
+        display.Close()
+    }
+    compositor.LoadFonts()
+    defer compositor.CloseFonts()
+    prepare(&origin.val)
+    let tips = ["Move the mouse", "Click Reader in the right panel", "Release the mouse button", "Scroll down one notch over the page", "Press the page scrollbar thumb", "Drag the thumb to the bottom", "Release the mouse button", "Input complete"]
+    let start = clock.mono_ns()
+    var check = MouseCheck.{ x: 632, y: 384 }
+    var frames: usize
+    while clock.mono_ns() - start < 90000000000u64 {
+        var ev: window.WindowEvent
+        if !display.Poll(&mut ev) || !ev.draw_cursor {
+            eprintln("No console mouse or display closed.")
+            return 1
+        }
+        let action = compositor.WindowAction(&mut desk, &ev)
+        if action == compositor.QUIT {
+            return 1
+        }
+        if action == compositor.SCROLL {
+            var pos: [4]u8
+            protocol.PutI32Le(pos[..], 0, desk.scrollTo)
+            let _reply = request(&origin.val, protocol.OP_SCROLL, pos[..], wire[..])
+            render(&origin.val)
+        }
+        observe(&mut check, &ev, action)
+        desk.note = tips[check.step]
+        compositor.BeginControls()
+        compositor.Compose(&mut surface, &page, &desk)
+        compositor.scene.recording = false
+        if device.Present(&mut surface) != 0 {
+            eprintln("Direct Vulkan presentation failed.")
+            return 1
+        }
+        frames += 1
+        if check.step == 7 {
+            println("MEO_DIRECT_INPUT_OK frames={} mouse={} scroll={}", frames, mouse, desk.lens.scroll)
+            return 0
+        }
+        display.Wait(16)
+    }
+    eprintln("Timed out at step {}. {}", check.step, tips[check.step])
+    return 1
+}

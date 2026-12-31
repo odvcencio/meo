@@ -1,0 +1,42 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "modules resolve from their importer, share live exports and run queued callbacks in order" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<button>Click</button><script type='module' src='js/main.js'></script>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.com/app/")
+    var out: [2049]u8
+    let first = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
+    assert(out[0] == protocol.SCRIPT && out[1..first].as_str() == "https://example.com/app/js/main.js")
+    let main = b"import { count as value, inc } from './state.js'; import report from '../report.js'; const count = 22; report(); console.log(count); const btn = document.querySelector('button'); btn.addEventListener('click', () => { inc(); queueMicrotask(() => { console.log(value); }); console.log('click'); });"
+    let second = Advance(&mut load, &mut doc, &mut st, main, false, out[..])
+    assert(out[1..second].as_str() == "https://example.com/app/js/state.js")
+    let third = Advance(&mut load, &mut doc, &mut st, b"export let count = 3; export function inc() { count++; }", false, out[..])
+    assert(out[1..third].as_str() == "https://example.com/app/report.js")
+    let done = Advance(&mut load, &mut doc, &mut st, b"import { count } from './js/state.js'; export default function emit() { console.log(count); }", false, out[..])
+    assert(done == 0 && st.count == 1 && load.count == 3 && !load.modules[0].failed)
+    assert(Dispatch(&mut st, &mut doc, 1, true))
+    assert(st.console_buf[..st.console_len].as_str() == "3\n22\nclick\n4\n")
+}
+
+test "unavailable, cyclic and cross-origin imports stop their module only" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<script type='module' src='a.js'></script><script type='module'>import './missing.js'; console.log('unreachable');</script><script type='module'>import '//elsewhere.com/code.js'; console.log('cross');</script><script>console.log('last')</script>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.com/")
+    var out: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) > 0)
+    let n = Advance(&mut load, &mut doc, &mut st, b"import './a.js'; console.log('cycle');", false, out[..])
+    assert(n > 1 && text.Equal(out[1..n], b"https://example.com/missing.js"))
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
+    assert(st.console_buf[..st.console_len].as_str() == "last\n")
+}

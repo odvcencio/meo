@@ -1,0 +1,368 @@
+// ITU T.81 baseline sequential JPEG. Decode one interleaved MCU at a
+// time, retaining at most four luma blocks and one of each chroma block.
+pkg meo.engine
+
+import std.text
+
+const (
+    Zigzag: [64]usize = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+    // Half cosine basis in Q12, with the DC normalization included.
+    Basis: [64]i64 = [1448, 2009, 1892, 1703, 1448, 1138, 784, 400, 1448, 1703, 784, -400, -1448, -2009, -1892, -1138, 1448, 1138, -784, -2009, -1448, 400, 1892, 1703, 1448, 400, -1892, -1138, 1448, 1703, -784, -2009, 1448, -400, -1892, 1138, 1448, -1703, -784, 2009, 1448, -1138, -784, 2009, -1448, -400, 1892, -1703, 1448, -1703, 784, 400, -1448, 2009, -1892, 1138, 1448, -2009, 1892, -1703, 1448, -1138, 784, -400]
+)
+
+struct JpegCodes {
+    count: [16]u8,
+    values: [256]u8,
+    ready: bool,
+}
+
+struct JpegPlane {
+    id: u8,
+    quant: usize,
+    dc: usize,
+    ac: usize,
+    previous: i32,
+    samples: [256]i32,
+}
+
+struct Jpeg {
+    tables: [8]JpegCodes,
+    quant: [256]u8,
+    planes: [3]JpegPlane,
+    channels: usize,
+    width: usize,
+    height: usize,
+    horizontal: usize,
+    vertical: usize,
+    restart: usize,
+}
+
+struct JpegBits {
+    bytes: []u8,
+    index: usize,
+    bits: u8,
+    left: u8,
+    bad: bool,
+}
+
+func jpegBit(b: &mut JpegBits) -> i32 {
+    if b.left == 0 {
+        if b.index >= b.bytes.len {
+            b.bad = true
+            return 0
+        }
+        b.bits = b.bytes[b.index]
+        b.index += 1
+        if b.bits == 255 {
+            if b.index >= b.bytes.len || b.bytes[b.index] != 0 {
+                b.bad = true
+                return 0
+            }
+            b.index += 1
+        }
+        b.left = 8
+    }
+    b.left -= 1
+    return ((b.bits >> b.left) & 1u8) as i32
+}
+
+func jpegSymbol(b: &mut JpegBits, codes: &JpegCodes) -> i32 {
+    var value = 0i32
+    var offset: usize
+    for i in 0..16 {
+        value = value * 2 + jpegBit(b)
+        let count = codes.count[i] as i32
+        if value < count {
+            return codes.values[offset + value as usize] as i32
+        }
+        value -= count
+        offset += count as usize
+    }
+    b.bad = true
+    return 0
+}
+
+func jpegAmplitude(b: &mut JpegBits, n: i32) -> i32 {
+    if n == 0 {
+        return 0
+    }
+    var value = 0i32
+    var scale = 1i32
+    for i in 0..n as usize {
+        value = value * 2 + jpegBit(b)
+        scale *= 2
+    }
+    return if value < scale / 2 {
+        value + 1 - scale
+    } else {
+        value
+    }
+}
+
+func jpegBlock(b: &mut JpegBits, j: &mut Jpeg, plane: usize, block: usize) -> bool {
+    let channel = &mut j.planes[plane]
+    let n = jpegSymbol(b, &j.tables[channel.dc])
+    if b.bad || n > 11 {
+        return false
+    }
+    channel.previous += jpegAmplitude(b, n)
+    if channel.previous < -2048 || channel.previous > 2047 {
+        return false
+    }
+    var coeff: [64]i64
+    coeff[0] = (channel.previous * j.quant[channel.quant] as i32) as i64
+    var cursor = 1usize
+    while cursor < 64 {
+        let token = jpegSymbol(b, &j.tables[channel.ac])
+        if token == 0 {
+            break
+        }
+        if token == 240 {
+            cursor += 16
+            if cursor > 64 {
+                return false
+            }
+            continue
+        }
+        cursor += (token / 16) as usize
+        let size = token % 16
+        if b.bad || size == 0 || size > 10 || cursor >= 64 {
+            return false
+        }
+        coeff[Zigzag[cursor]] = (jpegAmplitude(b, size) * j.quant[channel.quant + cursor] as i32) as i64
+        cursor += 1
+    }
+    if b.bad {
+        return false
+    }
+    if cursor == 1 {
+        let dc = ((coeff[0] + 4) >> 3i64) as i32
+        for i in 0..64 {
+            channel.samples[block * 64 + i] = dc
+        }
+        return true
+    }
+    var tmp: [64]i64
+    for y in 0..8 {
+        for x in 0..8 {
+            var sum: i64
+            for k in 0..8 {
+                sum += coeff[y * 8 + k] * Basis[x * 8 + k]
+            }
+            tmp[y * 8 + x] = sum
+        }
+    }
+    for y in 0..8 {
+        for x in 0..8 {
+            var sum: i64
+            for k in 0..8 {
+                sum += tmp[k * 8 + x] * Basis[y * 8 + k]
+            }
+            channel.samples[block * 64 + y * 8 + x] = ((sum + 8388608) >> 24i64) as i32
+        }
+    }
+    return true
+}
+
+func jpegPixel(j: &Jpeg, x: usize, y: usize) -> u32 {
+    let block = y / 8 * j.horizontal + x / 8
+    let luma = j.planes[0].samples[block * 64 + y % 8 * 8 + x % 8] + 128
+    var cb: i32
+    var cr: i32
+    if j.channels == 3 {
+        let pos = y / j.vertical * 8 + x / j.horizontal
+        cb = j.planes[1].samples[pos]
+        cr = j.planes[2].samples[pos]
+    }
+    let r = clampChannel(luma + ((cr * 1436 + 512) >> 10i32))
+    let g = clampChannel(luma - ((cb * 352 + cr * 731 + 512) >> 10i32))
+    let blue = clampChannel(luma + ((cb * 1815 + 512) >> 10i32))
+    return 0xff000000u32 | (r << 16u32) | (g << 8u32) | blue
+}
+
+func jpegScan(j: &mut Jpeg, header: []u8, data: []u8) -> bool {
+    let count = j.channels
+    if count == 0 || header.len != 4 + 2 * count || header[0] as usize != count || !text.Equal(header[1 + 2 * count..], b"\x00\x3f\x00") {
+        return false
+    }
+    for i in 0..count {
+        let p = &mut j.planes[i]
+        let table = header[2 + i * 2] as usize
+        p.dc = table / 16
+        p.ac = 4 + table % 16
+        if p.id != header[1 + i * 2] || p.dc >= 4 || p.ac >= 8 || !j.tables[p.dc].ready || !j.tables[p.ac].ready || j.quant[p.quant] == 0 {
+            return false
+        }
+    }
+    var b = JpegBits.{ bytes: data }
+    let w = j.horizontal * 8
+    let h = j.vertical * 8
+    var mcu: usize
+    var marker = 208u8
+    for my in 0..(j.height + h - 1) / h {
+        for mx in 0..(j.width + w - 1) / w {
+            if j.restart != 0 && mcu > 0 && mcu % j.restart == 0 {
+                if b.index + 2 > data.len || data[b.index] != 255 || data[b.index + 1] != marker {
+                    return false
+                }
+                b.index += 2
+                b.left = 0
+                marker = if marker == 215 {
+                    208u8
+                } else {
+                    marker + 1
+                }
+                for i in 0..count {
+                    j.planes[i].previous = 0
+                }
+            }
+            mcu += 1
+            for i in 0..count {
+                let blocks = if i == 0 {
+                    j.vertical * j.horizontal
+                } else {
+                    1usize
+                }
+                for k in 0..blocks {
+                    if !jpegBlock(&mut b, j, i, k) {
+                        return false
+                    }
+                }
+            }
+            for y in 0..h {
+                let py = my * h + y
+                if py >= j.height {
+                    break
+                }
+                for x in 0..w {
+                    let px = mx * w + x
+                    if px >= j.width {
+                        break
+                    }
+                    canvas[py * j.width + px] = jpegPixel(j, x, y)
+                }
+            }
+        }
+    }
+    return b.index + 2 <= data.len && data[b.index] == 255 && data[b.index + 1] == 217
+}
+
+func jpegSize(data: []u8, i: usize) -> usize {
+    return data[i] as usize * 256 + data[i + 1] as usize
+}
+
+func jpegFrame(j: &mut Jpeg, data: []u8) -> bool {
+    if data.len < 9 || data[0] != 8 || j.channels != 0 {
+        return false
+    }
+    j.height = jpegSize(data, 1)
+    j.width = jpegSize(data, 3)
+    j.channels = data[5] as usize
+    if j.height == 0 || j.width == 0 || j.height > MaxSide || j.width > MaxSide || (j.channels != 1 && j.channels != 3) || data.len != 6 + j.channels * 3 {
+        return false
+    }
+    j.horizontal = data[7] as usize / 16
+    j.vertical = data[7] as usize % 16
+    if j.horizontal < 1 || j.horizontal > 2 || j.vertical < 1 || j.vertical > 2 {
+        return false
+    }
+    if j.channels == 1 {
+        j.horizontal = 1
+        j.vertical = 1
+    }
+    for i in 0..j.channels {
+        let pos = 6 + i * 3
+        if data[pos + 2] >= 4 || (i != 0 && data[pos + 1] != 17) {
+            return false
+        }
+        j.planes[i].id = data[pos]
+        j.planes[i].quant = data[pos + 2] as usize * 64
+    }
+    return true
+}
+
+func jpegTables(j: &mut Jpeg, data: []u8, quant: bool) -> bool {
+    var pos: usize
+    while pos < data.len {
+        let info = data[pos] as usize
+        pos += 1
+        if quant {
+            if info >= 4 || pos + 64 > data.len {
+                return false
+            }
+            for i in 0..64 {
+                if data[pos + i] == 0 {
+                    return false
+                }
+                j.quant[info * 64 + i] = data[pos + i]
+            }
+            pos += 64
+        } else {
+            if info / 16 > 1 || info % 16 >= 4 || pos + 16 > data.len {
+                return false
+            }
+            let codes = &mut j.tables[info / 16 * 4 + info % 16]
+            var size: usize
+            var left = 1i32
+            for i in 0..16 {
+                codes.count[i] = data[pos + i]
+                left = left * 2 - data[pos + i] as i32
+                if left <= 0 {
+                    return false
+                }
+                size += data[pos + i] as usize
+            }
+            pos += 16
+            if size == 0 || size > 256 || pos + size > data.len {
+                return false
+            }
+            let _copied = text.Put(codes.values[..], 0, data[pos..pos + size])
+            pos += size
+            codes.ready = true
+        }
+    }
+    return true
+}
+
+func DecodeJpeg(doc: &mut Document, node: i32, data: []u8) -> bool {
+    if data.len < 4 || data[0] != 255 || data[1] != 216 {
+        return false
+    }
+    var j: Jpeg
+    var pos = 2usize
+    while pos + 4 <= data.len {
+        if data[pos] != 255 {
+            return false
+        }
+        pos += 1
+        while pos < data.len && data[pos] == 255 {
+            pos += 1
+        }
+        if pos + 3 > data.len {
+            return false
+        }
+        let marker = data[pos]
+        let size = jpegSize(data, pos + 1)
+        if size < 2 || pos + 1 + size > data.len {
+            return false
+        }
+        let segment = data[pos + 3..pos + 1 + size]
+        pos += 1 + size
+        if marker == 192 {
+            if !jpegFrame(&mut j, segment) {
+                return false
+            }
+        } else if marker == 219 || marker == 196 {
+            if !jpegTables(&mut j, segment, marker == 219) {
+                return false
+            }
+        } else if marker == 221 && segment.len == 2 {
+            j.restart = jpegSize(segment, 0)
+        } else if marker == 218 {
+            return jpegScan(&mut j, segment, data[pos..]) && retainImage(doc, node, j.width, j.height)
+        } else if marker != 254 && (marker < 224 || marker > 239) {
+            return false
+        }
+    }
+    return false
+}

@@ -123,13 +123,24 @@ The default policy lets agents inspect the page and call `navigate`. Use `--allo
 
 ## Load styles, images and scripts
 
-Open an HTML page normally. Mèo resolves linked stylesheets, PNG images, external scripts and startup JSON requests against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. The network worker requires a 200 response with the matching media type and no content compression. It rejects redirects for these resources. A page can request up to 16 resources with a combined body limit of 1 MiB. Mèo stops starting requests after 15 seconds.
+Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and startup JSON requests against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. The network worker requires a 200 response with the matching media type and no content compression. It rejects redirects for these resources. A page can request up to 16 resources with a combined body limit of 1 MiB. Mèo stops starting requests after 15 seconds.
 
 - Linked stylesheets up to 64 KiB participate in the cascade alongside embedded styles. Use simple tag, class and ID selectors.
-- Use non-interlaced PNGs up to 1024 × 1024. The renderer keeps at most 16,384 samples per image and 32,768 per document. Large images lose detail. Provide `alt` text for failed or unsupported images, including JPEG and WebP.
-- Inline, classic and module scripts share a bounded Kuda interpreter. It handles selectors, text and class changes, input and click listeners, template strings, simple functions, and list construction with `for…of` and `createElement`. Top-level `await fetch` can read a same-origin JSON object up to 4 KiB during startup. It lacks module imports, a general promise queue, and the APIs required by most framework bundles.
+- Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
+- The Kuda interpreter supports selectors, text and class changes, input and click listeners, template strings, simple functions, and list construction with `for…of` and `createElement`. Top-level `await fetch` reads a same-origin JSON object up to 4 KiB during startup.
+- Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules of 32 KiB each. Cycles, dynamic imports and general promise chains are unsupported.
 
-See [the example app](tests/identity/app.kd) for the supported syntax and the five responses served by the test site.
+### Try component APIs
+
+The [example travel app](tests/identity/app.kd) uses [two small components](tests/identity/components.kd). Mèo provides a limited set of named exports for bare package imports inside its renderer cell.
+
+| Import | Supported calls |
+| --- | --- |
+| `react` | `createElement` and numeric `useState` in a function component |
+| `react-dom/client` | `createRoot(element).render(h(Component))` |
+| `vue` | `createApp`, `h`, numeric `ref` and mounting by ID |
+
+Mount into an empty container. These APIs build a fixed tree of elements with text expressions, classes, IDs and click handlers. State changes update text while keeping accessibility references stable. The renderer can queue a bounded number of callbacks with `queueMicrotask` or `Promise.resolve().then`. It does not run the upstream framework bundles or support JSX, template compilation, effects, routing or general reconciliation. A URL import always goes through the usual network policy.
 
 ## Use Factotum with a test site
 
@@ -216,7 +227,17 @@ The runner checks terminal output, permission defaults, script evaluation and th
 
 A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
-The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates five HTTPS requests for a local travel app. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the itinerary from JSON, both counter states and the external theme, PNG and confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates eleven HTTPS requests for a local travel app. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independently updated component counters and the change in party size. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+
+### Verify a physical Linux console
+
+The Linux test archive includes a separate interactive check. Extract it on a machine with a supported Vulkan display, switch to a foreground virtual console and choose the event node for a relative mouse with a wheel.
+
+```sh
+KUDA_VULKAN_DEVICE=gpu KUDA_MOUSE_DEVICE=/dev/input/event7 ./console --physical
+```
+
+Follow the instructions in the bottom bar within 90 seconds. Move the pointer, click Reader, scroll down over the page, then drag the page scrollbar to the bottom and release. This mode opens a visible display and uses the configured input device. It never starts the simulated mouse. `MEO_DIRECT_INPUT_OK` means the program observed the input sequence and Vulkan accepted the frames. Confirm the image on the monitor as well. The automated tests do not establish physical scanout.
 
 ### Test live HTTPS browsing
 

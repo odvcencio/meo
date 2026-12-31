@@ -10,15 +10,18 @@ import (
 const page = """
 <link rel="stylesheet" href="./assets/site.css">
 <body>
-<img src="assets/dawn.png" alt="Sunrise over the bay" width="576">
+<img src="assets/dawn.png" alt="Sunrise over the bay" width="480">
 <h1 id="title">Loading</h1>
 <div id="stops"></div>
 <input id="name" placeholder="Your name">
 <button id="join">Join trip</button>
 <p id="status">Waiting</p>
+<div id="options"><div id="kayaks"></div><div id="meals"></div><img src="orchid.jpg" width="32" alt="Orchid"><img src="mint.webp" width="32" alt="Mint"><img src="gold.webp" width="32" alt="Gold"></div>
 <p>Signed in with Factotum</p>
 <input type="password" value="private-canary">
-<script type="module" src="/app.js"></script>
+<script type="module" src="/ui/app.js"></script>
+<script type="module" src="/ui/kayaks.js"></script>
+<script type="module" src="/ui/meals.js"></script>
 </body>
 """
 
@@ -27,18 +30,20 @@ const style = """
 body { background: #102c40; color: #f1f6f5; padding: 24px; }
 h1 { color: #ffe4bb; }
 .stop { background: #164559; color: #ffdfaf; padding: 8px; margin: 4px; }
-#stops { display: flex; gap: 8px; }
+.extra { background: #164559; color: #ffffff; width: 150px; }
+#stops, #options { display: flex; gap: 8px; }
 button { background: #fcb379; color: #112c40; width: 180px; padding: 10px; }
 .ready { background: #11675b; color: #ffffff; padding: 12px; }
 """
 
 const app = """
+import { suffix as region } from './region.js';
 const response = await fetch('./trip.json');
 const trip = await response.json();
 const guest = document.querySelector('#name');
 const status = document.getElementById('status');
 let count = trip.booked;
-document.querySelector('#title').textContent = trip.title;
+document.querySelector('#title').textContent = trip.title + region;
 const list = document.querySelector('#stops');
 for (const stop of trip.stops) {
     const card = document.createElement('div');
@@ -53,7 +58,7 @@ guest.addEventListener('input', render);
 document.querySelector('#join').addEventListener('click', () => {
     count++;
     status.className = 'ready';
-    render();
+    queueMicrotask(render);
 });
 """
 
@@ -90,8 +95,8 @@ func sunrise() -> []u8 {
 }
 
 func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
-    let paths = ["/", "/assets/site.css", "/assets/dawn.png", "/app.js", "/trip.json"]
-    let types = ["text/html", "text/css; charset=utf-8", "image/png", "text/javascript", "application/json"]
+    let paths = ["/", "/assets/site.css", "/assets/dawn.png", "/orchid.jpg", "/mint.webp", "/gold.webp", "/ui/app.js", "/ui/region.js", "/trip.json", "/ui/kayaks.js", "/ui/meals.js"]
+    let types = ["text/html", "text/css; charset=utf-8", "image/png", "image/jpeg", "image/webp", "image/webp", "text/javascript", "text/javascript", "application/json", "text/javascript", "text/javascript"]
     var line: [128]u8
     let prefix = format(line[..], "GET {} HTTP/1.1\r\nHost: localhost:", paths[index]) ?? ""
     assert(prefix.len > 0 && request.as_str().starts_with(prefix))
@@ -99,7 +104,13 @@ func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
         0 => page.bytes(),
         1 => style.bytes(),
         2 => sunrise(),
-        3 => app.bytes(),
+        3 => orchid,
+        4 => mint,
+        5 => gold,
+        6 => app.bytes(),
+        7 => b"export const suffix = ' / Việt Nam';",
+        9 => reactApp.bytes(),
+        10 => vueApp.bytes(),
         _ => b"{\"title\":\"Hạ Long Bay\",\"booked\":2,\"stops\":[{\"time\":\"07:00\",\"name\":\"Marina\"},{\"time\":\"09:30\",\"name\":\"Pearl Farm\"},{\"time\":\"11:00\",\"name\":\"Lan Ha Bay\"}]}",
     }
     let head = format(out, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\nSet-Cookie: test=private-canary\r\n\r\n", types[index], body.len) ?? ""
@@ -133,7 +144,17 @@ func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
     }
     let field = control(output[..n], "\",\"role\":\"textbox\",\"name\":\"Your name\"")
     let button = control(output[..n], "\",\"role\":\"button\",\"name\":\"Join trip\"")
+    let kayaks = control(output[..n], "\",\"role\":\"button\",\"name\":\"Kayaks 0\"")
+    let meals = control(output[..n], "\",\"role\":\"button\",\"name\":\"Meals 0\"")
     assert(field.len > 1 && button.len > 1)
+    assert(kayaks.len > 1)
+    assert(meals.len > 1)
+    let refs = [kayaks, meals, kayaks]
+    for i in 0..refs.len {
+        var msg: [192]u8
+        let action = format(msg[..], "{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}\n{{\"name\":\"get_page_text\"}}\n", refs[i]) ?? ""
+        assert(action.len > 0 && proc.cell_pipe_write(writer, action.bytes()).err == 0)
+    }
     var buffer: [512]u8
     let commands = format(buffer[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"{}\",\"text\":\"Minh\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"get_policy\"}}\n", field, button) ?? ""
     assert(commands.len > 0 && proc.cell_pipe_write(writer, commands.bytes()).err == 0)

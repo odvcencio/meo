@@ -1,0 +1,328 @@
+pkg meo.engine
+
+struct VpContext {
+    modes: [4]usize,
+    nonzero: [9]usize,
+}
+
+func vpMode(b: &mut BoolStream, left: usize, above: usize) -> usize {
+    let i = (10 * above + left) * 9
+    for k in 0..3 {
+        if !decision(b, VpModes[i + k]) {
+            return k
+        }
+    }
+    if !decision(b, VpModes[i + 3]) {
+        if !decision(b, VpModes[i + 4]) {
+            return 3
+        }
+        return if decision(b, VpModes[i + 5]) {
+            5usize
+        } else {
+            4usize
+        }
+    }
+    for k in 6..9 {
+        if !decision(b, VpModes[i + k]) {
+            return k
+        }
+    }
+    return 9
+}
+
+func vpLarge(b: &mut BoolStream, chroma: bool) -> usize {
+    if chroma {
+        if !decision(b, 142) {
+            return 0
+        }
+        if !decision(b, 114) {
+            return 2
+        }
+        return if decision(b, 183) {
+            1usize
+        } else {
+            3usize
+        }
+    }
+    if !decision(b, 156) {
+        return if decision(b, 163) {
+            2usize
+        } else {
+            0usize
+        }
+    }
+    return if decision(b, 128) {
+        1usize
+    } else {
+        3usize
+    }
+}
+
+func vpSmooth(edge: &[33]i32, i: usize) -> i32 {
+    return (edge[i - 1] + 2 * edge[i] + edge[i + 1] + 2) / 4
+}
+
+// The corner is edge[16]. Increasing indices go right, decreasing indices go down.
+func vpDirectional(edge: &[33]i32, mode: usize, x: usize, y: usize) -> i32 {
+    if mode == 2 {
+        return vpSmooth(edge, 17 + x)
+    }
+    if mode == 3 {
+        return vpSmooth(edge, 15 - y)
+    }
+    if mode == 4 {
+        return vpSmooth(edge, 16 + x - y)
+    }
+    if mode == 6 {
+        return vpSmooth(edge, 18 + x + y)
+    }
+    if mode == 5 || mode == 8 {
+        let a = if mode == 5 {
+            x
+        } else {
+            y
+        }
+        let b = if mode == 5 {
+            y
+        } else {
+            x
+        }
+        let flip = mode == 8
+        if a * 2 >= b && b % 2 == 0 {
+            let k = a - b / 2
+            let i: usize = if flip {
+                15 - k
+            } else {
+                16 + k
+            }
+            return (edge[i] + edge[i + 1] + 1) / 2
+        }
+        var i: usize = 17 + 2 * a - b
+        if a * 2 >= b {
+            i = 16 + a - b / 2
+        }
+        return vpSmooth(edge, if flip {
+            32 - i
+        } else {
+            i
+        })
+    }
+    if mode == 7 {
+        let i: usize = 17 + x + y / 2
+        if x == 3 && y >= 2 {
+            return vpSmooth(edge, 20 + y)
+        }
+        if y % 2 == 0 {
+            return (edge[i] + edge[i + 1] + 1) / 2
+        }
+        return vpSmooth(edge, i + 1)
+    }
+    let i: usize = 15 - y - x / 2
+    if x % 2 == 0 {
+        return (edge[i] + edge[i - 1] + 1) / 2
+    }
+    return vpSmooth(edge, i - 1)
+}
+
+// Reuse the PNG byte workspace for padded Y, U and V planes.
+func vpPredict(base: usize, stride: usize, px: usize, py: usize, side: usize, mode: usize) {
+    let start = base + py * stride + px
+    var edge: [33]i32
+    edge[16] = if py == 0 {
+        127i32
+    } else if px == 0 {
+        129i32
+    } else {
+        scan[start - stride - 1] as i32
+    }
+    var sum: i32
+    var count: i32
+    for i in 0..side {
+        let left = if px == 0 {
+            129i32
+        } else {
+            scan[start + i * stride - 1] as i32
+        }
+        let above = if py == 0 {
+            127i32
+        } else {
+            scan[start - stride + i] as i32
+        }
+        edge[15 - i] = left
+        edge[17 + i] = above
+        if px > 0 || side == 4 {
+            sum += left
+            count += 1
+        }
+        if py > 0 || side == 4 {
+            sum += above
+            count += 1
+        }
+    }
+    let dc = if count == 0 {
+        128i32
+    } else {
+        (sum + count / 2) / count
+    }
+    if side == 4 {
+        for i in 0..4 {
+            edge[11 - i] = edge[12]
+            var top = py
+            if px % 16 == 12 {
+                top -= py % 16
+            }
+            var x = px + 4 + i
+            if x >= stride {
+                x = stride - 1
+            }
+            edge[21 + i] = if top == 0 {
+                127i32
+            } else {
+                scan[base + (top - 1) * stride + x] as i32
+            }
+        }
+        edge[25] = edge[24]
+    }
+    for y in 0..side {
+        for x in 0..side {
+            var value = dc
+            if mode == 1 {
+                value = bound(edge[17 + x] + edge[15 - y] - edge[16], 0, 255)
+            } else if mode != 0 && side == 4 {
+                value = vpDirectional(&edge, mode, x, y)
+            } else if mode == 2 {
+                value = edge[17 + x]
+            } else if mode == 3 {
+                value = edge[15 - y]
+            }
+            scan[start + y * stride + x] = value as u8
+        }
+    }
+}
+
+func vpBlock(head: &mut BoolStream, b: &mut BoolStream, f: &mut VpFrame, mx: usize, my: usize, left: &mut VpContext, above: &mut VpContext) {
+    var seg: usize
+    if f.map {
+        let high = decision(head, f.segment[0])
+        if high {
+            seg = 2
+        }
+        if decision(head, f.segment[1 + seg / 2]) {
+            seg += 1
+        }
+    }
+    let skip = f.skip && decision(head, f.skipChance)
+    let large = decision(head, 145)
+    var modes: [16]usize
+    var mode: usize
+    if large {
+        mode = vpLarge(head, false)
+    }
+    for k in 0..16 {
+        if !large {
+            mode = vpMode(head, left.modes[k / 4], above.modes[k % 4])
+        }
+        modes[k] = mode
+        left.modes[k / 4] = mode
+        above.modes[k % 4] = mode
+    }
+    let chroma = vpLarge(head, true)
+    var dc: [16]i32
+    var any = !large
+    if large {
+        var nz: usize
+        if !skip {
+            nz = vpTokens(b, f, seg, 1, left.nonzero[8] + above.nonzero[8], dc[..])
+            if nz != 0 {
+                vpInverse(dc[..], true)
+                any = true
+            }
+        }
+        left.nonzero[8] = nz
+        above.nonzero[8] = nz
+    }
+    var base: usize
+    for component in 0..3 {
+        let side = if component == 0 {
+            16usize
+        } else {
+            8usize
+        }
+        let stride = side * f.cols
+        let plane = if component != 0 {
+            2usize
+        } else if large {
+            0usize
+        } else {
+            3usize
+        }
+        let axis = side / 4
+        let offset = if component == 0 {
+            0usize
+        } else {
+            component * 2 + 2
+        }
+        if component != 0 || large {
+            vpPredict(base, stride, mx * side, my * side, side, if component == 0 {
+                mode
+            } else {
+                chroma
+            })
+        }
+        for k in 0..axis * axis {
+            let x = k % axis
+            let y = k / axis
+            let px = mx * side + x * 4
+            let py = my * side + y * 4
+            if plane == 3 {
+                vpPredict(base, stride, px, py, 4, modes[k])
+            }
+            var coeff: [16]i32
+            var nz: usize
+            if !skip {
+                if plane == 0 {
+                    coeff[0] = dc[k]
+                }
+                nz = vpTokens(b, f, seg, plane, left.nonzero[offset + y] + above.nonzero[offset + x], coeff[..])
+                if nz != 0 || coeff[0] != 0 {
+                    any = true
+                    vpInverse(coeff[..], false)
+                    for i in 0..16 {
+                        let dest = base + (py + i / 4) * stride + px + i % 4
+                        scan[dest] = clampChannel(scan[dest] as i32 + coeff[i]) as u8
+                    }
+                }
+            }
+            left.nonzero[offset + y] = nz
+            above.nonzero[offset + x] = nz
+        }
+        base += stride * f.rows * side
+    }
+    var level = f.settings[seg].level
+    if !large {
+        level += f.smallDelta
+    }
+    let strength = bound(level, 0, 63) as u8
+    f.filters[my * f.cols + mx] = if any {
+        strength + 64
+    } else {
+        strength
+    }
+}
+
+func vpFinish(f: &VpFrame, w: usize, h: usize) {
+    let stride = f.cols * 16
+    let size = stride * f.rows * 16
+    for y in 0..h {
+        for x in 0..w {
+            let slot = (y / 2) * (stride / 2) + x / 2
+            let l = (scan[y * stride + x] as i32 - 16) * 298 + 128
+            let u = scan[size + slot] as i32 - 128
+            let v = scan[size + size / 4 + slot] as i32 - 128
+            let red = clampChannel((l + 409 * v) >> 8i32)
+            let green = clampChannel((l - 100 * u - 208 * v) >> 8i32)
+            let blue = clampChannel((l + 516 * u) >> 8i32)
+            canvas[y * w + x] = 0xff000000u32 | (red << 16u32) | (green << 8u32) | blue
+        }
+    }
+}

@@ -73,13 +73,13 @@ func site(index: usize) uses /net:rw, /clock:ro, /rand:ro {
 }
 
 func serveSite() uses /net:rw, /clock:ro, /rand:ro {
-    for i in 0..5 {
+    for i in 0..11 {
         site(i)
     }
 }
 
 func authenticate() uses /net:rw, /clock:ro {
-    for i in 0..5 {
+    for i in 0..11 {
         signOnce()
     }
 }
@@ -140,7 +140,9 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     let response = output[..n].as_str()
     assert(n < output.len && str.contains(response, "Signed in with Factotum"))
     assert(str.contains(response, "Marina") && str.contains(response, "Pearl Farm") && str.contains(response, "Lan Ha Bay"))
-    assert(str.contains(response, "Hạ Long Bay") && str.contains(response, "Sunrise over the bay"))
+    assert(str.contains(response, "Kayaks 1") && str.contains(response, "Meals 0"))
+    assert(str.contains(response, "Kayaks 2") && str.contains(response, "Meals 1"))
+    assert(str.contains(response, "Hạ Long Bay / Việt Nam") && str.contains(response, "Sunrise over the bay"))
     assert(str.contains(response, "Welcome Minh | Party of 2") && str.contains(response, "Welcome Minh | Party of 3"))
     assert(str.contains(response, "\"clicked\":true"))
     assert(str.contains(response, "\"ok\":true,\"text\":"))
@@ -220,7 +222,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     assert(port.err == 0)
     origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
     browser()
-    println("PASS module startup, JSON fetch, input and click events in the renderer cell")
+    println("PASS nested modules, JSON, microtasks, input, React and Vue API state updates")
     println("PASS Factotum authenticated Mèo and MCP omitted credential values")
     return 0
 }

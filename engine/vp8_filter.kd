@@ -1,0 +1,113 @@
+pkg meo.engine
+
+// Apply the VP8 loop filter only after prediction has consumed the
+// unfiltered neighbors. A boundary may affect up to three pixels per side.
+func vpEdge(i: usize, step: usize, level: i32, inner: i32, outer: bool, simple: bool) {
+    let p = scan[i - step] as i32
+    let q = scan[i] as i32
+    let a = scan[i - 2 * step] as i32
+    let b = scan[i + step] as i32
+    var limit = level * 2 + inner
+    if outer {
+        limit += 4
+    }
+    if distance(p - q) * 2 + distance(a - b) / 2 > limit {
+        return
+    }
+    if !simple {
+        for k in 0..3 {
+            let l = i - (k + 1) * step
+            let r = i + k * step
+            if distance(scan[l] as i32 - scan[l - step] as i32) > inner || distance(scan[r] as i32 - scan[r + step] as i32) > inner {
+                return
+            }
+        }
+    }
+    let threshold = if level >= 40 {
+        2i32
+    } else if level >= 15 {
+        1i32
+    } else {
+        0i32
+    }
+    let narrow = simple || distance(a - p) > threshold || distance(b - q) > threshold
+    var delta = 3 * (q - p)
+    if narrow || outer {
+        delta += bound(a - b, -128, 127)
+    }
+    if outer && !narrow {
+        for k in 0..3 {
+            let change = ((27 - k as i32 * 9) * bound(delta, -128, 127) + 63) >> 7i32
+            let l = i - (k + 1) * step
+            let r = i + k * step
+            scan[l] = clampChannel(scan[l] as i32 + change) as u8
+            scan[r] = clampChannel(scan[r] as i32 - change) as u8
+        }
+        return
+    }
+    let change = bound((delta + 4) >> 3i32, -16, 15)
+    scan[i] = clampChannel(q - change) as u8
+    scan[i - step] = clampChannel(p + bound((delta + 3) >> 3i32, -16, 15)) as u8
+    if !narrow {
+        let half = (change + 1) >> 1i32
+        scan[i - 2 * step] = clampChannel(a + half) as u8
+        scan[i + step] = clampChannel(b - half) as u8
+    }
+}
+
+func vpFilter(f: &VpFrame) {
+    for y in 0..f.rows {
+        for x in 0..f.cols {
+            let flags = f.filters[y * f.cols + x]
+            let level = (flags & 63u8) as i32
+            if level == 0 {
+                continue
+            }
+            var inner = level
+            if f.sharp > 0 {
+                inner = bound(if f.sharp > 4 {
+                    level / 4
+                } else {
+                    level / 2
+                }, 1, 9 - f.sharp)
+            }
+            var base: usize
+            for plane in 0..3 {
+                if f.simple && plane > 0 {
+                    break
+                }
+                let side = if plane == 0 {
+                    16usize
+                } else {
+                    8usize
+                }
+                let stride = side * f.cols
+                let pos = base + y * side * stride + x * side
+                for dir in 0..2 {
+                    let step = if dir == 0 {
+                        1usize
+                    } else {
+                        stride
+                    }
+                    let along = if dir == 0 {
+                        stride
+                    } else {
+                        1usize
+                    }
+                    for edge in 0..side / 4 {
+                        if edge == 0 && ((dir == 0 && x == 0) || (dir == 1 && y == 0)) {
+                            continue
+                        }
+                        if edge != 0 && flags < 64 {
+                            break
+                        }
+                        for i in 0..side {
+                            vpEdge(pos + edge * 4 * step + i * along, step, level, inner, edge == 0, f.simple)
+                        }
+                    }
+                }
+                base += stride * f.rows * side
+            }
+        }
+    }
+}

@@ -62,7 +62,7 @@ func functionBody(s: &mut Scanner, arrow: bool) -> ?[]u8 {
                 let end = s.pos
                 if block && c == 125 {
                     s.pos += 1
-                } else if block || c != 41 {
+                } else if block {
                     return none
                 }
                 return some(s.src[start..end])
@@ -90,6 +90,7 @@ func listen(st: &mut ScriptState, s: &mut Scanner, target: i32) -> bool {
         return false
     }
     let classic = take(s, b"function")
+    var scope = st.scope
     var body: []u8 = b""
     if take(s, b"(") {
         if !take(s, b")") || (!classic && !take(s, b"=>")) {
@@ -105,12 +106,14 @@ func listen(st: &mut ScriptState, s: &mut Scanner, target: i32) -> bool {
         if slot == st.vars.len || !st.vars[slot].used || st.vars[slot].kind != FUNCTION {
             return false
         }
+        scope = st.vars[slot].scope
         body = st.vars[slot].data[..st.vars[slot].length]
     }
     if body.len > 4096 || !take(s, b")") {
         return false
     }
     let h = &mut st.handlers[st.count]
+    h.scope = scope
     h.target = target
     h.click = click
     h.length = text.Put(h.body[..], 0, body)
@@ -125,12 +128,13 @@ func Dispatch(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool) 
         if h.target == node && h.click == click {
             var copy: [4096]u8
             let n = text.Put(copy[..], 0, h.body[..h.length])
-            if !EvalScript(st, doc, copy[..n]) {
+            let scope = h.scope
+            if !callIn(st, doc, scope, copy[..n]) {
                 return false
             }
         }
     }
-    return true
+    return drainJobs(st, doc) && refresh(st, doc)
 }
 
 // Only the page loader can suspend a top-level script for a JSON GET.
@@ -151,20 +155,20 @@ func suspendFetch(st: &mut ScriptState, s: &mut Scanner, name: []u8) -> bool {
     return true
 }
 
-func resumeFetch(st: &mut ScriptState, doc: &mut Document, data: []u8) {
+func resumeFetch(st: &mut ScriptState, doc: &mut Document, data: []u8) -> bool {
     st.fetchLen = 0
     let response = &mut st.vars[st.pending]
     if data.len > response.data.len {
-        return
+        return false
     }
     let span = json.ReadValue(data, 0)
     if span.err != 0 || json.SkipWs(data, span.val.end) != data.len || data[span.val.start] != 123 {
-        return
+        return false
     }
     response.length = text.Put(response.data[..], 0, data)
     var copy: [32768]u8
     let n = text.Put(copy[..], 0, st.rest[..st.restLen])
-    let _resumed = EvalScript(st, doc, copy[..n])
+    return EvalScript(st, doc, copy[..n])
 }
 
 func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
@@ -189,6 +193,32 @@ func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
         }
         if !tick(st) {
             return false
+        }
+        if st.mount > 0 && take(&mut s, b"return ") {
+            if take(&mut s, b"()") && !take(&mut s, b"=>") {
+                return false
+            }
+            return componentElement(&mut s, st, doc, st.mount, 0)
+        }
+        if st.mount > 0 && take(&mut s, b"const [") {
+            if !stateHook(st, doc, &mut s) {
+                return false
+            }
+            continue
+        }
+        if take(&mut s, b"export ") {
+            if st.scope == 0 || st.depth != 1 {
+                return false
+            }
+            st.exporting = true
+            st.primary = take(&mut s, b"default ")
+            continue
+        }
+        if take(&mut s, b"queueMicrotask(") || take(&mut s, b"Promise.resolve().then(") {
+            if !enqueue(st, &mut s) {
+                return false
+            }
+            continue
         }
         if src[s.pos..].as_str().starts_with("for ") || src[s.pos..].as_str().starts_with("for(") {
             s.pos += 3
@@ -229,6 +259,46 @@ func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
                 if slot == st.vars.len {
                     return false
                 }
+                if !decl && st.vars[slot].used {
+                    let kind = st.vars[slot].kind
+                    if kind == Root || kind == App {
+                        if !mount(st, doc, &mut s, kind) {
+                            return false
+                        }
+                        continue
+                    }
+                    if kind == Setter {
+                        let state = st.vars[slot].int_val as usize
+                        if !take(&mut s, b"(") {
+                            return false
+                        }
+                        let value = numberArg(&mut s, st, doc)
+                        if value.is_none() {
+                            return false
+                        }
+                        st.vars[state].int_val = value.val
+                        st.dirty = true
+                        continue
+                    }
+                    if kind == REACTIVE_VALUE {
+                        if !take(&mut s, b".value") {
+                            return false
+                        }
+                        if take(&mut s, b"++") {
+                            st.vars[slot].int_val += 1
+                        } else if take(&mut s, b"--") {
+                            st.vars[slot].int_val -= 1
+                        } else {
+                            return false
+                        }
+                        st.dirty = true
+                        continue
+                    }
+                }
+                let local = localSlot(st, name)
+                if local != slot && st.vars[slot].kind != FUNCTION && st.vars[slot].kind != ELEMENT {
+                    return false
+                }
                 let v = &mut st.vars[slot]
                 if !decl && v.used && v.kind == ELEMENT {
                     target = v.int_val as i32
@@ -236,7 +306,8 @@ func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
                     // A call may rebind its own name.
                     var copy: [4096]u8
                     let size = text.Put(copy[..], 0, v.data[..v.length])
-                    if !EvalScript(st, doc, copy[..size]) {
+                    let scope = v.scope
+                    if !callIn(st, doc, scope, copy[..size]) {
                         return false
                     }
                     continue
@@ -272,6 +343,13 @@ func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
             }
             spaces(&mut s)
             if target < 0 && !add {
+                if intrinsic(st, &mut s, Reference) {
+                    let value = numberArg(&mut s, st, doc)
+                    if value.is_none() || !bind(st, name, REACTIVE_VALUE, value.val, b"") {
+                        return false
+                    }
+                    continue
+                }
                 if take(&mut s, b"document.createElement(") {
                     if !createElement(doc, st, &mut s, name) {
                         return false

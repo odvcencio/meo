@@ -1,0 +1,54 @@
+pkg meo.engine
+
+// Reuse the decoded canvas across requests. Only the downsampled RGBA
+// rectangle is committed to a document, after the entire stream succeeds.
+const (
+    MaxSide: usize = 1024
+    MaxSamples: usize = 16384
+)
+
+var canvas: [MaxSide * MaxSide]u32
+
+func retainImage(doc: &mut Document, node: i32, width: usize, height: usize) -> bool {
+    guard node > 0 && (node as usize) < doc.node_count && width > 0 && height > 0 && width <= MaxSide && height <= MaxSide else {
+        return false
+    }
+    var w = width
+    var h = height
+    while w * h > MaxSamples {
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+    }
+    var pos = doc.usedPixels
+    if w * h * 4 > doc.rgba.len - pos {
+        return false
+    }
+    for y in 0..h {
+        let row = y * height / h * width
+        for x in 0..w {
+            let pixel = canvas[row + x * width / w]
+            doc.rgba[pos] = (pixel >> 16u32) as u8
+            doc.rgba[pos + 1] = (pixel >> 8u32) as u8
+            doc.rgba[pos + 2] = pixel as u8
+            doc.rgba[pos + 3] = (pixel >> 24u32) as u8
+            pos += 4
+        }
+    }
+    let nd = &mut doc.nodes[node as usize]
+    nd.imageOffset = doc.usedPixels
+    nd.imageWidth = width as i32
+    nd.imageHeight = height as i32
+    nd.samples = ((h as u32) << 16u32) | w as u32
+    doc.usedPixels = pos
+    return true
+}
+
+func clampChannel(value: i32) -> u32 {
+    if value < 0 {
+        return 0
+    }
+    if value > 255 {
+        return 255
+    }
+    return value as u32
+}

@@ -15,19 +15,26 @@ func createElement(doc: &mut Document, st: &mut ScriptState, s: &mut Scanner, na
         return false
     }
     let tag = buf[..size.val]
+    if !passiveTag(tag) {
+        return false
+    }
+    let idx = doc.node_count
+    var off: u32
+    var n: u32
+    if !poolAdd(doc, tag, &mut off, &mut n) || !bind(st, name, ELEMENT, idx as i64, b"") {
+        return false
+    }
+    doc.nodes[idx] = DomNode.{ kind: NODE_ELEM, parent: -1, first_attr: -1, first_child: -1, last_child: -1, next_sibling: -1, tag_off: off, tag_len: n, display: DISP_BLOCK, font_scale: 1 }
+    doc.node_count += 1
+    return true
+}
+
+func passiveTag(tag: []u8) -> bool {
     let allowed = ["li", "p", "span", "div", "strong", "button", "h2", "h3", "ul", "ol"]
     for i in 0..allowed.len {
         if !text.Equal(tag, allowed[i].bytes()) {
             continue
         }
-        let idx = doc.node_count
-        var off: u32
-        var n: u32
-        if !poolAdd(doc, tag, &mut off, &mut n) || !bind(st, name, ELEMENT, idx as i64, b"") {
-            return false
-        }
-        doc.nodes[idx] = DomNode.{ kind: NODE_ELEM, parent: -1, first_attr: -1, first_child: -1, last_child: -1, next_sibling: -1, tag_off: off, tag_len: n, display: DISP_BLOCK, font_scale: 1 }
-        doc.node_count += 1
         return true
     }
     return false

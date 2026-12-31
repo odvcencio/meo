@@ -1,0 +1,251 @@
+// WebP lossless (VP8L). Undo transforms in reverse order, expanding
+// packed palette indices backwards so the canvas can grow in place.
+pkg meo.engine
+
+import meo.protocol
+
+struct Transform {
+    kind: usize,
+    width: usize,
+    bits: usize,
+    stride: usize,
+    colors: usize,
+}
+
+var transformMap: [2][65536]u32
+
+var paletteMap: [256]u32
+
+func webAdd(a: u32, b: u32) -> u32 {
+    let mask = 0x00ff00ffu32
+    let low = ((a & mask) + (b & mask)) & mask
+    let high = (((a >> 8u32) & mask) + ((b >> 8u32) & mask)) & mask
+    return low | (high << 8u32)
+}
+
+func webAverage(a: u32, b: u32) -> u32 {
+    return (a & b) + (((a ^ b) & 0xfefefefeu32) >> 1u32)
+}
+
+func webPredict(mode: usize, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
+    if mode == 0 {
+        return 0xff000000u32
+    }
+    if mode == 1 {
+        return l
+    }
+    if mode == 2 {
+        return t
+    }
+    if mode == 3 {
+        return tr
+    }
+    if mode == 4 {
+        return tl
+    }
+    if mode == 5 {
+        return webAverage(webAverage(l, tr), t)
+    }
+    if mode == 6 {
+        return webAverage(l, tl)
+    }
+    if mode == 7 {
+        return webAverage(l, t)
+    }
+    if mode == 8 {
+        return webAverage(tl, t)
+    }
+    if mode == 9 {
+        return webAverage(t, tr)
+    }
+    if mode == 10 {
+        return webAverage(webAverage(l, tl), webAverage(t, tr))
+    }
+    var d: i32
+    var result: u32
+    for i in 0..4 {
+        let shift = (i * 8) as u32
+        let left = ((l >> shift) as u8) as i32
+        let top = ((t >> shift) as u8) as i32
+        let corner = ((tl >> shift) as u8) as i32
+        if mode == 11 {
+            d += distance(top - corner) - distance(left - corner)
+        } else {
+            let mean = (left + top) / 2
+            let predicted = if mode == 12 {
+                left + top - corner
+            } else {
+                mean + (mean - corner) / 2
+            }
+            result |= clampChannel(predicted) << shift
+        }
+    }
+    if mode == 11 {
+        return if d < 0 {
+            l
+        } else {
+            t
+        }
+    }
+    return result
+}
+
+func colorDelta(factor: u32, value: u32) -> i32 {
+    return ((factor as i8 as i32) * (value as i8 as i32)) >> 5i32
+}
+
+func invertWeb(t: &Transform, h: usize) -> bool {
+    let w = t.width
+    if t.kind == 3 {
+        let perByte = 1usize << t.bits
+        let size = 8usize / perByte
+        let mask = (1usize << size) - 1
+        for k in 0..w * h {
+            let i = w * h - 1 - k
+            let x = i % w
+            let packed = canvas[i / w * t.stride + x / perByte]
+            let index = (packed as usize >> (8 + (x % perByte) * size)) & mask
+            canvas[i] = if index < t.colors {
+                paletteMap[index]
+            } else {
+                0u32
+            }
+        }
+        return true
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let p = canvas[i]
+            let green = (p >> 8u32) & 255u32
+            if t.kind == 2 {
+                canvas[i] = webAdd(p, green | (green << 16u32))
+                continue
+            }
+            let map = transformMap[t.kind][(y >> t.bits) * t.stride + (x >> t.bits)]
+            if t.kind == 1 {
+                let red = (((p >> 16u32) as u8 as i32) + colorDelta(map, green)) as u8 as u32
+                let blue = ((p as u8 as i32) + colorDelta(map >> 8u32, green) + colorDelta(map >> 16u32, red)) as u8 as u32
+                canvas[i] = (p & 0xff00ff00u32) | (red << 16u32) | blue
+            } else {
+                let mode = ((map >> 8u32) & 255u32) as usize
+                if mode > 13 {
+                    return false
+                }
+                var add = 0xff000000u32
+                if x > 0 && y > 0 {
+                    add = webPredict(mode, canvas[i - 1], canvas[i - w], canvas[i - w - 1], canvas[i - w + 1])
+                } else if x > 0 {
+                    add = canvas[i - 1]
+                } else if y > 0 {
+                    add = canvas[i - w]
+                }
+                canvas[i] = webAdd(p, add)
+            }
+        }
+    }
+    return true
+}
+
+func lossless(doc: &mut Document, node: i32, data: []u8) -> bool {
+    if data.len < 6 || data[0] != 47 {
+        return false
+    }
+    var b = WebBits.{ data: data, bit: 8 }
+    let width = webBits(&mut b, 14) + 1
+    let height = webBits(&mut b, 14) + 1
+    let _alpha = webBits(&mut b, 1)
+    if width > MaxSide || height > MaxSide || webBits(&mut b, 3) != 0 {
+        return false
+    }
+    return webStream(&mut b, width, height) && retainImage(doc, node, width, height)
+}
+
+func webStream(stream: &mut WebBits, width: usize, height: usize) -> bool {
+    var b = *stream
+    var seen: [4]bool
+    var transforms: [4]Transform
+    var count: usize
+    var w = width
+    while webBits(&mut b, 1) != 0 {
+        let kind = webBits(&mut b, 2)
+        if seen[kind] {
+            return false
+        }
+        seen[kind] = true
+        let t = &mut transforms[count]
+        count += 1
+        t.kind = kind
+        t.width = w
+        if kind == 3 {
+            t.colors = webBits(&mut b, 8) + 1
+            if !webPixels(&mut b, t.colors, 1, false, paletteMap[..]) {
+                return false
+            }
+            for i in 1..t.colors {
+                paletteMap[i] = webAdd(paletteMap[i], paletteMap[i - 1])
+            }
+            t.bits = if t.colors <= 2 {
+                3usize
+            } else if t.colors <= 4 {
+                2usize
+            } else if t.colors <= 16 {
+                1usize
+            } else {
+                0usize
+            }
+            w = ((w - 1) >> t.bits) + 1
+            t.stride = w
+        } else if kind < 2 {
+            t.bits = webBits(&mut b, 3) + 2
+            t.stride = ((w - 1) >> t.bits) + 1
+            let rows = ((height - 1) >> t.bits) + 1
+            if !webPixels(&mut b, t.stride, rows, false, transformMap[kind][..]) {
+                return false
+            }
+        }
+    }
+    if !webPixels(&mut b, w, height, true, canvas[..]) {
+        return false
+    }
+    while count > 0 {
+        count -= 1
+        if !invertWeb(&transforms[count], height) {
+            return false
+        }
+    }
+    return true
+}
+
+func DecodeWebP(doc: &mut Document, node: i32, data: []u8) -> bool {
+    if data.len < 20 || data[..4].as_str() != "RIFF" || data[8..12].as_str() != "WEBP" || protocol.GetU32Le(data, 4) as usize != data.len - 8 {
+        return false
+    }
+    var alpha: []u8 = b""
+    var pos = 12usize
+    while pos + 8 <= data.len {
+        let kind = data[pos..pos + 4].as_str()
+        let n = protocol.GetU32Le(data, pos + 4) as usize
+        pos += 8
+        if n + n % 2 > data.len - pos {
+            return false
+        }
+        if kind == "VP8L" {
+            return lossless(doc, node, data[pos..pos + n])
+        }
+        if kind == "VP8 " {
+            return vpDecode(doc, node, data[pos..pos + n], alpha)
+        }
+        if kind == "ANIM" || kind == "ANMF" {
+            return false
+        }
+        if kind == "ALPH" {
+            if n < 2 || alpha.len > 0 {
+                return false
+            }
+            alpha = data[pos..pos + n]
+        }
+        pos += n + n % 2
+    }
+    return false
+}

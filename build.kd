@@ -450,6 +450,12 @@ func buildSuite(target: str, dir: str, platform: str, desktop: str, suffix: str)
     let names = ["actor", "live", "identity", "e2e"]
     let sources = ["tests/actor", "tests/live.kd", "tests/identity", "tests/suite"]
     let linux = target == "linux-amd64"
+    if linux {
+        let console = ["build", platform, "--direct-display", "-o", "dist/console", "tests/console"]
+        if !runBuild("Linux console check", kuda, console[..]) {
+            return false
+        }
+    }
     for i, name in names {
         var buf: [128]u8
         let dest = format(buf[..], "{}/{}{}", dir, name, suffix) ?? ""

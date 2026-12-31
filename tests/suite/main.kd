@@ -152,6 +152,9 @@ func checkApp() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     guard decode(capture.val, nativeRgb[..]) else {
         return false
     }
+    var orchid: usize
+    var mint: usize
+    var gold: usize
     var sky: usize
     var water: usize
     var theme: usize
@@ -160,6 +163,18 @@ func checkApp() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
         for x in 0..1264 {
             let i = y * rowBytes + 1 + x * 3
             let color = ((nativeRgb[i] as u32) << 16u32) | ((nativeRgb[i + 1] as u32) << 8u32) | nativeRgb[i + 2] as u32
+            let red = (color >> 16u32) as u8
+            let green = (color >> 8u32) as u8
+            let blue = color as u8
+            if red >= 211 && red <= 217 && green >= 49 && green <= 55 && blue >= 171 && blue <= 177 {
+                orchid += 1
+            }
+            if color == 0x04fcd3u32 {
+                mint += 1
+            }
+            if red >= 221 && red <= 227 && green >= 170 && green <= 176 && blue >= 60 && blue <= 66 {
+                gold += 1
+            }
             if color == 0xfe9671u32 {
                 sky += 1
             }
@@ -174,11 +189,15 @@ func checkApp() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
             }
         }
     }
+    guard orchid >= 1024 && mint >= 1024 && gold >= 1024 else {
+        eprintln("Unexpected pixel counts for JPEG {}, lossless WebP {}, lossy WebP {}", orchid, mint, gold)
+        return false
+    }
     guard sky > 8000 && water > 3000 && theme > 40000 && ready > 3000 else {
         eprintln("Unexpected app pixel counts for sky {}, water {}, theme {}, click {}", sky, water, theme, ready)
         return false
     }
-    println("PASS external CSS, PNG and click-driven style in the GPU window")
+    println("PASS external CSS, PNG, JPEG, lossless and lossy WebP and click-driven style in the GPU window")
     return true
 }
 

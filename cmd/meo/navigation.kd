@@ -9,15 +9,16 @@ import (
 )
 
 func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
-    var payload: [262152]u8
-    if html.len + 8 > payload.len {
+    var payload: [264204]u8
+    if html.len > 262144 || base.len > 2048 {
         return false
     }
     protocol.PutI32Le(payload[..], 0, VIEW_W)
     protocol.PutI32Le(payload[..], 4, VIEW_H)
-    let _c = text.Put(payload[..], 8, html)
+    let startHtml = protocol.PutField(payload[..], 8, base)
+    let endHtml = text.Put(payload[..], startHtml, html)
     var request: [2049]u8
-    var reply = ipcCall(origin, protocol.OP_LOAD_DOC, 1u8, payload[..8 + html.len], request[..])
+    var reply = ipcCall(origin, protocol.OP_LOAD_DOC, 2u8, payload[..endHtml], request[..])
     var budget = 1048576usize
     let start = clock.mono_ns()
     for i in 0..protocol.RESOURCE_LIMIT {

@@ -1,0 +1,37 @@
+pkg meo.engine
+
+var opacity: [MaxSide * MaxSide]u8
+
+func webAlpha(chunk: []u8, w: usize, h: usize) -> bool {
+    let coding = chunk[0] & 3u8
+    let filter = (chunk[0] >> 2u8) & 3u8
+    if coding == 1 {
+        var b = WebBits.{ data: chunk[1..] }
+        if !webStream(&mut b, w, h) {
+            return false
+        }
+    } else if coding != 0 || chunk.len != w * h + 1 {
+        return false
+    }
+    for i in 0..w * h {
+        let sample = if coding == 0 {
+            chunk[i + 1]
+        } else {
+            (canvas[i] >> 8u32) as u8
+        }
+        var predicted: i32
+        if filter != 0 && i > 0 {
+            if i < w {
+                predicted = opacity[i - 1] as i32
+            } else if i % w == 0 || filter == 2 {
+                predicted = opacity[i - w] as i32
+            } else if filter == 1 {
+                predicted = opacity[i - 1] as i32
+            } else {
+                predicted = bound(opacity[i - 1] as i32 + opacity[i - w] as i32 - opacity[i - w - 1] as i32, 0, 255)
+            }
+        }
+        opacity[i] = (predicted + sample as i32) as u8
+    }
+    return true
+}

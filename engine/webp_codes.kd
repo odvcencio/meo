@@ -1,0 +1,285 @@
+// VP8L reads low bits first, but each canonical prefix is transmitted
+// most-significant code bit first. Bound the number of entropy groups.
+pkg meo.engine
+
+const (
+    CodeOrder: [19]usize = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    // WebP lossless distance offsets, stored as 16*y + 8 - x.
+    Neighbors: [120]usize = [24, 7, 23, 25, 40, 6, 39, 41, 22, 26, 38, 42, 56, 5, 55, 57, 21, 27, 54, 58, 37, 43, 72, 4, 71, 73, 20, 28, 53, 59, 70, 74, 36, 44, 88, 69, 75, 52, 60, 3, 87, 89, 19, 29, 86, 90, 35, 45, 68, 76, 85, 91, 51, 61, 104, 2, 103, 105, 18, 30, 102, 106, 34, 46, 84, 92, 67, 77, 101, 107, 50, 62, 120, 1, 119, 121, 83, 93, 17, 31, 100, 108, 66, 78, 118, 122, 33, 47, 117, 123, 49, 63, 99, 109, 82, 94, 0, 116, 124, 65, 79, 16, 32, 98, 110, 48, 115, 125, 81, 95, 64, 114, 126, 97, 111, 80, 113, 127, 96, 112]
+    MaxGroups: usize = 32
+    MaxSymbols: usize = 2328
+)
+
+struct WebBits {
+    data: []u8,
+    bit: usize,
+    bad: bool,
+}
+
+struct Prefix {
+    counts: [16]usize,
+    symbols: [MaxSymbols]u16,
+    single: bool,
+}
+
+struct EntropyGroup {
+    codes: [5]Prefix,
+}
+
+var groups: [MaxGroups]EntropyGroup
+
+var groupMap: [65536]u32
+
+func webBits(b: &mut WebBits, n: usize) -> usize {
+    if b.bit + n > b.data.len * 8 {
+        b.bad = true
+        return 0
+    }
+    var result: usize
+    for i in 0..n {
+        result |= ((b.data[b.bit / 8] as usize >> (b.bit % 8)) & 1usize) << i
+        b.bit += 1
+    }
+    return result
+}
+
+func buildPrefix(p: &mut Prefix, lens: []u8) -> bool {
+    for i in 0..16 {
+        p.counts[i] = 0
+    }
+    for i in 0..lens.len {
+        let k = lens[i] as usize
+        if k >= 16 {
+            return false
+        }
+        if k != 0 {
+            p.counts[k] += 1
+        }
+    }
+    var starts: [16]usize
+    var room = 1usize
+    var total: usize
+    for k in 1..16 {
+        room *= 2
+        if p.counts[k] > room {
+            return false
+        }
+        room -= p.counts[k]
+        starts[k] = total
+        total += p.counts[k]
+    }
+    if total == 0 || (total > 1 && room != 0) {
+        return false
+    }
+    for i in 0..lens.len {
+        let k = lens[i] as usize
+        if k != 0 {
+            p.symbols[starts[k]] = i as u16
+            starts[k] += 1
+        }
+    }
+    p.single = total == 1
+    return true
+}
+
+func webSymbol(b: &mut WebBits, p: &Prefix) -> usize {
+    if p.single {
+        return p.symbols[0] as usize
+    }
+    var offset: usize
+    var value: usize
+    for k in 1..16 {
+        value = value * 2 + webBits(b, 1)
+        if value < p.counts[k] {
+            return p.symbols[offset + value] as usize
+        }
+        value -= p.counts[k]
+        offset += p.counts[k]
+    }
+    b.bad = true
+    return 0
+}
+
+func webPrefix(b: &mut WebBits, p: &mut Prefix, size: usize) -> bool {
+    var lens: [MaxSymbols]u8
+    if webBits(b, 1) == 1 {
+        let pair = webBits(b, 1) == 1
+        let bits = 1 + 7 * webBits(b, 1)
+        let first = webBits(b, bits)
+        if first >= size {
+            return false
+        }
+        lens[first] = 1
+        if pair {
+            let second = webBits(b, 8)
+            if second >= size || second == first {
+                return false
+            }
+            lens[second] = 1
+        }
+    } else {
+        var header: [19]u8
+        let count = 4 + webBits(b, 4)
+        for i in 0..count {
+            header[CodeOrder[i]] = webBits(b, 3) as u8
+        }
+        var codes: Prefix
+        if !buildPrefix(&mut codes, header[..]) {
+            return false
+        }
+        var limit = size
+        if webBits(b, 1) == 1 {
+            let bits = 2 + 2 * webBits(b, 3)
+            limit = 2 + webBits(b, bits)
+            if limit > size {
+                return false
+            }
+        }
+        var last = 8u8
+        var pos: usize
+        for i in 0..limit {
+            if pos == size {
+                break
+            }
+            let sym = webSymbol(b, &codes)
+            if sym < 16 {
+                lens[pos] = sym as u8
+                if sym > 0 {
+                    last = sym as u8
+                }
+                pos += 1
+            } else {
+                let repeat = if sym == 18 {
+                    11 + webBits(b, 7)
+                } else if sym == 17 {
+                    3 + webBits(b, 3)
+                } else {
+                    3 + webBits(b, 2)
+                }
+                if pos + repeat > size {
+                    return false
+                }
+                if sym == 16 {
+                    for k in 0..repeat {
+                        lens[pos + k] = last
+                    }
+                }
+                pos += repeat
+            }
+        }
+    }
+    return !b.bad && buildPrefix(p, lens[..size])
+}
+
+func webValue(b: &mut WebBits, sym: usize) -> usize {
+    if sym < 4 {
+        return sym + 1
+    }
+    let bits = sym / 2 - 1
+    return ((2usize + sym % 2) << bits) + webBits(b, bits) + 1
+}
+
+func webDistance(code: usize, width: usize) -> usize {
+    if code > Neighbors.len {
+        return code - Neighbors.len
+    }
+    let packed = Neighbors[code - 1]
+    let d = packed / 16 * width + 8
+    if d <= packed % 16 {
+        return 1
+    }
+    return d - packed % 16
+}
+
+func webPixels(b: &mut WebBits, w: usize, h: usize, mainImage: bool, mut pixels: []mut u32) -> bool {
+    let total = w * h
+    if total == 0 || total > pixels.len {
+        return false
+    }
+    var cache: [2048]u32
+    var cacheBits: usize
+    var cacheSize: usize
+    if webBits(b, 1) == 1 {
+        cacheBits = webBits(b, 4)
+        if cacheBits == 0 || cacheBits > 11 {
+            return false
+        }
+        cacheSize = 1usize << cacheBits
+    }
+    var groupCount = 1usize
+    var shift: usize
+    var stride: usize
+    if mainImage && webBits(b, 1) == 1 {
+        shift = webBits(b, 3) + 2
+        stride = ((w - 1) >> shift) + 1
+        let rows = ((h - 1) >> shift) + 1
+        if !webPixels(b, stride, rows, false, groupMap[..]) {
+            return false
+        }
+        for i in 0..stride * rows {
+            let k = ((groupMap[i] >> 8u32) & 65535u32) as usize
+            if k >= MaxGroups {
+                return false
+            }
+            if k >= groupCount {
+                groupCount = k + 1
+            }
+        }
+    }
+    for i in 0..groupCount {
+        for channel in 0..5 {
+            let size = if channel == 0 {
+                cacheSize + 280
+            } else if channel == 4 {
+                40usize
+            } else {
+                256usize
+            }
+            if !webPrefix(b, &mut groups[i].codes[channel], size) {
+                return false
+            }
+        }
+    }
+    var pos: usize
+    while pos < total && !b.bad {
+        var group: usize
+        if shift != 0 {
+            let slot = ((pos / w) >> shift) * stride + ((pos % w) >> shift)
+            group = ((groupMap[slot] >> 8u32) & 65535u32) as usize
+        }
+        let codes = &groups[group].codes
+        let sym = webSymbol(b, &codes[0])
+        let start = pos
+        if sym < 256 {
+            let r = webSymbol(b, &codes[1]) as u32
+            let blue = webSymbol(b, &codes[2]) as u32
+            let a = webSymbol(b, &codes[3]) as u32
+            pixels[pos] = (a << 24u32) | (r << 16u32) | ((sym as u32) << 8u32) | blue
+            pos += 1
+        } else if sym < 280 {
+            let n = webValue(b, sym - 256)
+            let dist = webSymbol(b, &codes[4])
+            let back = webDistance(webValue(b, dist), w)
+            if back > pos || n > total - pos {
+                return false
+            }
+            for i in 0..n {
+                pixels[pos] = pixels[pos - back]
+                pos += 1
+            }
+        } else {
+            if sym - 280 >= cacheSize {
+                return false
+            }
+            pixels[pos] = cache[sym - 280]
+            pos += 1
+        }
+        if cacheSize != 0 {
+            for i in start..pos {
+                let key = (pixels[i] * 0x1e35a7bdu32) >> ((32 - cacheBits) as u32)
+                cache[key as usize] = pixels[i]
+            }
+        }
+    }
+    return !b.bad && pos == total
+}

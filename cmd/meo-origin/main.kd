@@ -78,6 +78,8 @@ var script: engine.ScriptState
 
 var ps: engine.PaintState
 
+var load: engine.PageLoad
+
 func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     // Optional inherited memfd shared memory on FD 3 for zero-copy DisplayList export.
     var shm = cell.ShmAttach(3, 262144)
@@ -87,7 +89,6 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             cell.ShmClose(&mut shm.val)
         }
     }
-    var load: engine.PageLoad
     engine.NewDocument(&mut doc)
     var ax: engine.AXGraph
     engine.InitScript(&mut script)
@@ -152,9 +153,19 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 }
                 ps.scroll = 0i32
                 engine.InitScript(&mut script)
-                engine.ParseHtml(&mut doc, pay[8..pay.len])
-                load = engine.PageLoad.{ cursor: 1 }
-                if hdr.flags == 1 {
+                var start = 8usize
+                if hdr.flags == 2 {
+                    let base = protocol.ReadField(pay, 8, &mut start)
+                    if base.is_none() || base.val.len > load.base.len {
+                        sendResp(protocol.OP_RESP_ERR, b"invalid page base")
+                        continue
+                    }
+                    engine.BeginLoad(&mut load, base.val)
+                } else {
+                    engine.BeginLoad(&mut load, b"")
+                }
+                engine.ParseHtml(&mut doc, pay[start..])
+                if hdr.flags == 1 || hdr.flags == 2 {
                     let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
                     if size == 0 {
                         rebuild(&mut doc, &mut ax, vw)

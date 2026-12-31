@@ -1,0 +1,320 @@
+// Small, native implementations of named component APIs. Bare package
+// imports opt in. URL imports always use the regular module loader.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+const (
+    ReactPackage: usize = 9
+    ClientPackage: usize = 10
+    VuePackage: usize = 11
+    ViewBase: usize = 16
+    Factory: u8 = 6
+    Root: u8 = 7
+    Hook: u8 = 8
+    App: u8 = 9
+    Reference: u8 = 10
+    Setter: u8 = 11
+    REACTIVE_VALUE: u8 = 12
+)
+
+struct Binding {
+    scope: usize,
+    node: i32,
+    expr: [1024]u8,
+    size: usize,
+}
+
+func packageId(path: str) -> usize {
+    if path == "react" {
+        return ReactPackage
+    }
+    if path == "react-dom/client" {
+        return ClientPackage
+    }
+    if path == "vue" {
+        return VuePackage
+    }
+    return 0
+}
+
+func componentApi(dep: usize, name: str) -> u8 {
+    if dep == ReactPackage {
+        if name == "createElement" {
+            return Factory
+        }
+        if name == "useState" {
+            return Hook
+        }
+    } else if dep == ClientPackage && name == "createRoot" {
+        return Root
+    } else if dep == VuePackage {
+        if name == "createApp" {
+            return App
+        }
+        if name == "h" {
+            return Factory
+        }
+        if name == "ref" {
+            return Reference
+        }
+    }
+    return 0
+}
+
+func intrinsic(st: &ScriptState, s: &mut Scanner, kind: u8) -> bool {
+    let start = s.pos
+    let i = lookup(st, identifier(s))
+    if i < st.vars.len && st.vars[i].used && st.vars[i].kind == kind && take(s, b"(") {
+        return true
+    }
+    s.pos = start
+    return false
+}
+
+func numberArg(s: &mut Scanner, st: &mut ScriptState, doc: &Document) -> ?i64 {
+    var tmp: [4096]u8
+    var numeric: bool
+    var n: i64
+    let result = expression(s, st, doc, tmp[..], &mut n, &mut numeric)
+    if result.is_none() || !numeric || !take(s, b")") {
+        return none
+    }
+    return some(n)
+}
+
+func stateHook(st: &mut ScriptState, doc: &Document, s: &mut Scanner) -> bool {
+    let state = identifier(s)
+    if !take(s, b",") {
+        return false
+    }
+    let setter = identifier(s)
+    if !take(s, b"]") || !take(s, b"=") || !intrinsic(st, s, Hook) || text.Equal(state, setter) {
+        return false
+    }
+    let initial = numberArg(s, st, doc)
+    if initial.is_none() || !bind(st, state, NUMBER, initial.val, b"") {
+        return false
+    }
+    let slot = lookup(st, state)
+    return bind(st, setter, Setter, slot as i64, b"")
+}
+
+func componentProps(s: &mut Scanner, st: &mut ScriptState, doc: &mut Document, node: i32) -> bool {
+    if take(s, b"null") {
+        return true
+    }
+    if !take(s, b"{") {
+        return false
+    }
+    while !take(s, b"}") {
+        let name = identifier(s).as_str()
+        if !take(s, b":") {
+            return false
+        }
+        if name == "onClick" {
+            if st.count == st.handlers.len || !take(s, b"()") || !take(s, b"=>") {
+                return false
+            }
+            let body = functionBody(s, true)
+            if body.is_none() || body.val.len > 4096 {
+                return false
+            }
+            let h = &mut st.handlers[st.count]
+            h.scope = st.scope
+            h.target = node
+            h.click = true
+            h.length = text.Put(h.body[..], 0, body.val)
+            st.count += 1
+        } else if name == "className" || name == "class" || name == "id" {
+            var value: [256]u8
+            let len = quoted(s, value[..])
+            let key = if name == "id" {
+                b"id"
+            } else {
+                b"class"
+            }
+            if len.is_none() || !SetAttr(doc, node, key, value[..len.val]) {
+                return false
+            }
+        } else {
+            return false
+        }
+        if !take(s, b",") {
+            return take(s, b"}")
+        }
+    }
+    return true
+}
+
+func componentElement(s: &mut Scanner, st: &mut ScriptState, doc: &mut Document, parent: i32, depth: usize) -> bool {
+    if depth >= 8 || !tick(st) || !intrinsic(st, s, Factory) {
+        return false
+    }
+    var name: [16]u8
+    let n = quoted(s, name[..])
+    if n.is_none() || !passiveTag(name[..n.val]) || !take(s, b",") {
+        return false
+    }
+    var off: u32
+    var len: u32
+    if !poolAdd(doc, name[..n.val], &mut off, &mut len) {
+        return false
+    }
+    let node = appendNode(doc, parent, NODE_ELEM)
+    if node < 0 {
+        return false
+    }
+    doc.nodes[node as usize].tag_off = off
+    doc.nodes[node as usize].tag_len = len
+    if !componentProps(s, st, doc, node) {
+        return false
+    }
+    if take(s, b")") {
+        return true
+    }
+    if !take(s, b",") {
+        return false
+    }
+    let array = take(s, b"[")
+    while true {
+        let start = s.pos
+        if intrinsic(st, s, Factory) {
+            s.pos = start
+            if !componentElement(s, st, doc, node, depth + 1) {
+                return false
+            }
+        } else {
+            if st.bindingCount == st.bindings.len {
+                return false
+            }
+            var buf: [4096]u8
+            var number: i64
+            var numeric: bool
+            let size = expression(s, st, doc, buf[..], &mut number, &mut numeric)
+            if size.is_none() || s.pos - start > 1024 {
+                return false
+            }
+            let child = appendNode(doc, node, NODE_TEXT)
+            if child < 0 || !SetNodeText(doc, child, buf[..size.val]) {
+                return false
+            }
+            let binding = &mut st.bindings[st.bindingCount]
+            binding.node = child
+            binding.scope = st.scope
+            binding.size = text.Put(binding.expr[..], 0, s.src[start..s.pos])
+            st.bindingCount += 1
+        }
+        if !take(s, b",") {
+            break
+        }
+    }
+    if array && !take(s, b"]") {
+        return false
+    }
+    return take(s, b")")
+}
+
+// Track the text expressions of a static tree. Updating existing text
+// leaves control references and focus intact across state changes.
+func refresh(st: &mut ScriptState, doc: &mut Document) -> bool {
+    if !st.dirty {
+        return true
+    }
+    st.dirty = false
+    let saved = st.scope
+    defer {
+        st.scope = saved
+    }
+    for i in 0..st.bindingCount {
+        let binding = &st.bindings[i]
+        if doc.nodes[binding.node as usize].kind != NODE_TEXT {
+            continue
+        }
+        st.scope = binding.scope
+        var src: [1024]u8
+        let node = binding.node
+        let count = text.Put(src[..], 0, binding.expr[..binding.size])
+        var s = Scanner.{ src: src[..count] }
+        var out: [4096]u8
+        var numeric: bool
+        var number: i64
+        let n = expression(&mut s, st, doc, out[..], &mut number, &mut numeric)
+        if n.is_none() {
+            return false
+        }
+        if !text.Equal(NodeText(doc, node), out[..n.val]) && !SetNodeText(doc, node, out[..n.val]) {
+            return false
+        }
+    }
+    return true
+}
+
+func mount(st: &mut ScriptState, doc: &mut Document, s: &mut Scanner, kind: u8) -> bool {
+    if st.viewCount == st.owners.len || st.mount != 0 || !take(s, b"(") {
+        return false
+    }
+    var parent = -1i32
+    var body: [4096]u8
+    var len: usize
+    var owner = st.scope
+    if kind == Root {
+        parent = domTarget(s, doc)
+        if !take(s, b")") || !take(s, b".render(") || !intrinsic(st, s, Factory) {
+            return false
+        }
+        let fn = lookup(st, identifier(s))
+        if fn == st.vars.len || !st.vars[fn].used || st.vars[fn].kind != FUNCTION || !take(s, b")") || !take(s, b")") {
+            return false
+        }
+        owner = st.vars[fn].scope
+        len = text.Put(body[..], 0, st.vars[fn].data[..st.vars[fn].length])
+    } else {
+        if !take(s, b"{") {
+            return false
+        }
+        moduleTrivia(s)
+        if !(take(s, b"setup()") || take(s, b"render()")) {
+            return false
+        }
+        let fn = functionBody(s, false)
+        moduleTrivia(s)
+        if fn.is_none() || !take(s, b"}") || !take(s, b")") || !take(s, b".mount(") {
+            return false
+        }
+        len = text.Put(body[..], 0, fn.val)
+        var selector: [128]u8
+        let n = quoted(s, selector[..])
+        if n.is_none() || n.val < 2 || selector[0] != 35 || !take(s, b")") {
+            return false
+        }
+        parent = FindById(doc, selector[1..n.val])
+    }
+    if parent <= 0 || doc.nodes[parent as usize].first_child >= 0 {
+        return false
+    }
+    let tag = NodeTag(doc, parent).as_str()
+    if tag != "div" && tag != "section" && tag != "main" && tag != "article" {
+        return false
+    }
+    var ancestor = parent
+    var depth = 10usize
+    while ancestor > 0 {
+        if depth >= protocol.MAX_DOM_DEPTH {
+            return false
+        }
+        ancestor = doc.nodes[ancestor as usize].parent
+        depth += 1
+    }
+    let scope = ViewBase + st.viewCount
+    st.owners[st.viewCount] = owner
+    st.viewCount += 1
+    st.mount = parent
+    defer {
+        st.mount = 0
+    }
+    return callIn(st, doc, scope, body[..len])
+}

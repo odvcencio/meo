@@ -1,0 +1,391 @@
+// VP8 intra frames in WebP. The first partition carries modes and
+// probabilities. Coefficient partitions rotate by macroblock row.
+pkg meo.engine
+
+import meo.protocol
+
+struct BoolStream {
+    data: []u8,
+    pos: usize,
+    code: usize,
+    span: usize,
+    bad: bool,
+}
+
+func decision(b: &mut BoolStream, prob: u8) -> bool {
+    if b.span == 0 {
+        if b.data.len == 0 {
+            b.bad = true
+            return false
+        }
+        b.span = 255
+        b.code = b.data[0] as usize
+        b.pos = 8
+    }
+    let split = (b.span - 1) * prob as usize / 256 + 1
+    let yes = b.code >= split
+    if yes {
+        b.code -= split
+        b.span -= split
+    } else {
+        b.span = split
+    }
+    while b.span < 128 {
+        b.span *= 2
+        b.code *= 2
+        if b.pos / 8 >= b.data.len {
+            b.bad = true
+            return false
+        }
+        b.code += (b.data[b.pos / 8] as usize >> (7 - b.pos % 8)) & 1usize
+        b.pos += 1
+    }
+    return yes
+}
+
+func fixedBits(b: &mut BoolStream, n: usize) -> usize {
+    var value: usize
+    for i in 0..n {
+        value *= 2
+        if decision(b, 128) {
+            value += 1
+        }
+    }
+    return value
+}
+
+func delta(b: &mut BoolStream, n: usize) -> i32 {
+    if !decision(b, 128) {
+        return 0
+    }
+    let value = fixedBits(b, n) as i32
+    return if decision(b, 128) {
+        -value
+    } else {
+        value
+    }
+}
+
+func bound(n: i32, lo: i32, hi: i32) -> i32 {
+    if n < lo {
+        return lo
+    }
+    if n > hi {
+        return hi
+    }
+    return n
+}
+
+struct VpSegment {
+    dc: [4]i32,
+    ac: [4]i32,
+    level: i32,
+}
+
+struct VpFrame {
+    map: bool,
+    segment: [3]u8,
+    settings: [4]VpSegment,
+    skip: bool,
+    skipChance: u8,
+    probs: [1056]u8,
+    simple: bool,
+    sharp: i32,
+    smallDelta: i32,
+    parts: usize,
+    cols: usize,
+    rows: usize,
+    filters: [4096]u8,
+}
+
+func vpHeader(b: &mut BoolStream, f: &mut VpFrame) -> bool {
+    let _space = fixedBits(b, 2)
+    var absolute = false
+    var quant: [4]i32
+    if decision(b, 128) {
+        f.map = decision(b, 128)
+        if decision(b, 128) {
+            absolute = decision(b, 128)
+            for i in 0..4 {
+                quant[i] = delta(b, 7)
+            }
+            for i in 0..4 {
+                f.settings[i].level = delta(b, 6)
+            }
+        }
+        if f.map {
+            for i in 0..3 {
+                f.segment[i] = if decision(b, 128) {
+                    fixedBits(b, 8) as u8
+                } else {
+                    255u8
+                }
+            }
+        }
+    }
+    f.simple = decision(b, 128)
+    let strength = fixedBits(b, 6) as i32
+    f.sharp = fixedBits(b, 3) as i32
+    var refDelta: i32
+    if decision(b, 128) && decision(b, 128) {
+        for i in 0..8 {
+            let d = delta(b, 6)
+            if i == 0 {
+                refDelta = d
+            }
+            if i == 4 {
+                f.smallDelta = d
+            }
+        }
+    }
+    f.parts = 1usize << fixedBits(b, 2)
+    let base = fixedBits(b, 7) as i32
+    var adjust: [5]i32
+    for i in 0..5 {
+        adjust[i] = delta(b, 4)
+    }
+    for i in 0..4 {
+        let s = &mut f.settings[i]
+        var q = quant[i]
+        if !absolute {
+            q += base
+            s.level += strength
+        }
+        s.level += refDelta
+        s.dc[0] = VpDC[bound(q + adjust[0], 0, 127) as usize]
+        s.ac[0] = VpAC[bound(q, 0, 127) as usize]
+        s.dc[1] = 2 * VpDC[bound(q + adjust[1], 0, 127) as usize]
+        s.ac[1] = bound(VpAC[bound(q + adjust[2], 0, 127) as usize] * 155 / 100, 8, 1024)
+        s.dc[2] = VpDC[bound(q + adjust[3], 0, 117) as usize]
+        s.ac[2] = VpAC[bound(q + adjust[4], 0, 127) as usize]
+        s.dc[3] = s.dc[0]
+        s.ac[3] = s.ac[0]
+    }
+    let _refresh = decision(b, 128)
+    for i in 0..1056 {
+        f.probs[i] = if decision(b, VpUpdates[i]) {
+            fixedBits(b, 8) as u8
+        } else {
+            VpDefaults[i]
+        }
+    }
+    f.skip = decision(b, 128)
+    if f.skip {
+        f.skipChance = fixedBits(b, 8) as u8
+    }
+    return !b.bad
+}
+
+const (
+    VpBand: [16]usize = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7]
+    VpOrder: [16]usize = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+    VpExtra: [23]u8 = [173, 148, 140, 176, 155, 140, 135, 180, 157, 141, 134, 130, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+    ExtraStart: [5]usize = [0, 3, 7, 12, 23]
+)
+
+func vpLevel(b: &mut BoolStream, p: []u8) -> i32 {
+    if !decision(b, p[2]) {
+        return 1
+    }
+    if !decision(b, p[3]) {
+        if !decision(b, p[4]) {
+            return 2
+        }
+        return if decision(b, p[5]) {
+            4i32
+        } else {
+            3i32
+        }
+    }
+    if !decision(b, p[6]) {
+        if !decision(b, p[7]) {
+            return if decision(b, 159) {
+                6i32
+            } else {
+                5i32
+            }
+        }
+        var value = 7i32
+        if decision(b, 165) {
+            value += 2
+        }
+        if decision(b, 145) {
+            value += 1
+        }
+        return value
+    }
+    let bit = if decision(b, p[8]) {
+        1usize
+    } else {
+        0usize
+    }
+    var group = bit * 2
+    if decision(b, p[9 + bit]) {
+        group += 1
+    }
+    var n = 0i32
+    for i in ExtraStart[group]..ExtraStart[group + 1] {
+        n *= 2
+        if decision(b, VpExtra[i]) {
+            n += 1
+        }
+    }
+    return n + 3 + (8i32 << (group as i32))
+}
+
+func vpTokens(b: &mut BoolStream, f: &VpFrame, seg: usize, plane: usize, context: usize, mut coeff: []mut i32) -> usize {
+    var ctx = context
+    var mayEnd = true
+    var found: usize
+    let start = if plane == 0 {
+        1usize
+    } else {
+        0usize
+    }
+    for k in start..16 {
+        let off = ((plane * 8 + VpBand[k]) * 3 + ctx) * 11
+        let p = f.probs[off..off + 11]
+        if mayEnd && !decision(b, p[0]) {
+            break
+        }
+        mayEnd = decision(b, p[1])
+        if !mayEnd {
+            ctx = 0
+            continue
+        }
+        let level = vpLevel(b, p)
+        ctx = if level == 1 {
+            1usize
+        } else {
+            2usize
+        }
+        let factor = if k == 0 {
+            f.settings[seg].dc[plane]
+        } else {
+            f.settings[seg].ac[plane]
+        }
+        let signed = if decision(b, 128) {
+            -level
+        } else {
+            level
+        }
+        coeff[VpOrder[k]] = (factor * signed) as i16 as i32
+        found = 1
+    }
+    return found
+}
+
+// The same separable transform handles each 4x4 residual and the
+// Walsh-Hadamard block of DC values in 16x16 prediction mode.
+func vpInverse(mut c: []mut i32, walsh: bool) {
+    for pass in 0..2 {
+        let step = if pass == 0 {
+            4usize
+        } else {
+            1usize
+        }
+        for k in 0..4 {
+            let i = if pass == 0 {
+                k
+            } else {
+                k * 4
+            }
+            let x = c[i]
+            let y = c[i + step]
+            let z = c[i + step * 2]
+            let w = c[i + step * 3]
+            var a = x + z
+            var b = x - z
+            var d = y + w
+            var e = y - w
+            if walsh {
+                a = x + w
+                b = x - w
+                d = y + z
+                e = y - z
+            } else {
+                d = y + (((y as i64 * 20091) >> 16i64) as i32) + (((w as i64 * 35468) >> 16i64) as i32)
+                e = (((y as i64 * 35468) >> 16i64) as i32) - w - (((w as i64 * 20091) >> 16i64) as i32)
+            }
+            c[i] = a + d
+            c[i + step] = b + e
+            c[i + step * 2] = if walsh {
+                a - d
+            } else {
+                b - e
+            }
+            c[i + step * 3] = if walsh {
+                b - e
+            } else {
+                a - d
+            }
+        }
+    }
+    let round = if walsh {
+        3i32
+    } else {
+        4i32
+    }
+    for i in 0..16 {
+        c[i] = (c[i] + round) >> 3i32
+    }
+}
+
+func vpDecode(doc: &mut Document, node: i32, data: []u8, alpha: []u8) -> bool {
+    if data.len < 11 || (data[0] & 1u8) != 0 || data[3] != 157 || data[4] != 1 || data[5] != 42 {
+        return false
+    }
+    let w = (protocol.GetU16Le(data, 6) as usize) & 16383usize
+    let h = (protocol.GetU16Le(data, 8) as usize) & 16383usize
+    if w == 0 || h == 0 || w > MaxSide || h > MaxSide {
+        return false
+    }
+    let end = 10 + ((protocol.GetU32Le(data, 0) as usize >> 5usize) & 524287usize)
+    if end > data.len {
+        return false
+    }
+    if alpha.len > 0 && !webAlpha(alpha, w, h) {
+        return false
+    }
+    var head = BoolStream.{ data: data[10..end] }
+    var f = VpFrame.{ cols: (w + 15) / 16, rows: (h + 15) / 16 }
+    if !vpHeader(&mut head, &mut f) {
+        return false
+    }
+    var streams: [8]BoolStream
+    var offset = end + (f.parts - 1) * 3
+    if offset > data.len {
+        return false
+    }
+    for i in 0..f.parts {
+        var size = data.len - offset
+        if i + 1 < f.parts {
+            let p = end + 3 * i
+            size = (protocol.GetU16Le(data, p) as usize) + 65536 * (data[p + 2] as usize)
+            if size > data.len - offset {
+                return false
+            }
+        }
+        streams[i].data = data[offset..offset + size]
+        offset += size
+    }
+    var above: [64]VpContext
+    for y in 0..f.rows {
+        var left: VpContext
+        for x in 0..f.cols {
+            let part = y % f.parts
+            vpBlock(&mut head, &mut streams[part], &mut f, x, y, &mut left, &mut above[x])
+            if head.bad || streams[part].bad {
+                return false
+            }
+        }
+    }
+    vpFilter(&f)
+    vpFinish(&f, w, h)
+    if alpha.len > 0 {
+        for i in 0..w * h {
+            canvas[i] = (canvas[i] & 0xffffffu32) | ((opacity[i] as u32) << 24u32)
+        }
+    }
+    return retainImage(doc, node, w, h)
+}

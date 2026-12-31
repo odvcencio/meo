@@ -33,7 +33,7 @@ func worker(name: str, fd: i32) -> cell.CellHandle ! cell.CellErr uses /fs:ro, /
     var buf: [4096]u8
     let cwd = proc.cell_here(root)
     assert(cwd.len > 0)
-    let path = format(buf[..], "{}/dist/{}", cwd, name) ?? ""
+    let path = format(buf[..], "{}/{}", cwd, name) ?? ""
     let seal = cell.VerifySeal(path)?
     guard seal.io_stdin && seal.io_stdout && !seal.fs_ro && !seal.fs_rw && !seal.has_scoped_fs && !seal.net && !seal.env && !seal.proc_exec && !seal.gpu && !seal.window else {
         fail cell.CellErr.CapExceeded
@@ -113,14 +113,32 @@ func checkFrame(index: usize, frame: []u8) uses /fs:rw, /io/stderr:wo {
     assert(n > 0 && fs.write_file(path, png[..n]).err == 0)
 }
 
-func main() -> i32 uses /proc:exec, /fs:rw, /gpu:rw, /window:rw, /io/stdout:wo, /io/stderr:wo {
+func prepare(origin: &cell.CellHandle) uses /proc:exec {
+    desk.count = 1
+    compositor.Visit(&mut desk, b"about:guide")
+    let _metrics = request(origin, protocol.OP_METRICS, protocol.advances[..], wire[..])
+    let _loaded = request(origin, protocol.OP_BUILTIN, b"about:guide", wire[..])
+    let md = request(origin, protocol.OP_QUERY_MARKDOWN, b"", wire[..])
+    assert(md.len > 0 && md.len <= desk.reader.len)
+    desk.readerLen = text.Put(desk.reader[..], 0, md)
+    render(origin)
+    assert(desk.lens.height > 640)
+}
+
+func main() -> i32 uses /env:ro, /clock:ro, /proc:exec, /fs:rw, /gpu:rw, /window:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() == 2 && os.argv(1) == "--physical" {
+        return direct()
+    }
+    if os.argc() != 1 {
+        return 2
+    }
     var shm = cell.ShmCreate(1280 * 800 * 4)
     assert(shm.err == 0)
     defer cell.ShmClose(&mut shm.val)
-    var seat = worker("test-seat", shm.val.fd)
+    var seat = worker("dist/test-seat", shm.val.fd)
     assert(seat.err == 0)
     defer cell.Close(&mut seat.val)
-    var origin = worker("test-origin", -1)
+    var origin = worker("dist/test-origin", -1)
     assert(origin.err == 0)
     defer cell.Close(&mut origin.val)
     var hidden = window.Open("Mèo", 1264, 768, false)
@@ -131,15 +149,8 @@ func main() -> i32 uses /proc:exec, /fs:rw, /gpu:rw, /window:rw, /io/stdout:wo, 
     }
     compositor.LoadFonts()
     defer compositor.CloseFonts()
-    desk.count = 1
-    compositor.Visit(&mut desk, b"about:guide")
-    let _metrics = request(&origin.val, protocol.OP_METRICS, protocol.advances[..], wire[..])
-    let _loaded = request(&origin.val, protocol.OP_BUILTIN, b"about:guide", wire[..])
-    let md = request(&origin.val, protocol.OP_QUERY_MARKDOWN, b"", wire[..])
-    assert(md.len > 0 && md.len <= desk.reader.len)
-    desk.readerLen = text.Put(desk.reader[..], 0, md)
-    render(&origin.val)
-    assert(desk.lens.height > 640)
+    prepare(&origin.val)
+    var check = MouseCheck.{ x: 632, y: 384 }
     var mouse = evdev.ConsoleMouse.{ x: 632, y: 384 }
     let names = ["hover", "reader-down", "reader-up", "wheel", "thumb-down", "drag", "thumb-up", "clipped"]
     for i in 0..names.len {
@@ -169,6 +180,13 @@ func main() -> i32 uses /proc:exec, /fs:rw, /gpu:rw, /window:rw, /io/stdout:wo, 
         if i >= 5 {
             assert(desk.lens.scroll == desk.lens.height - 640)
         }
+        observe(&mut check, &event, action)
+        assert(check.step == (if i < 7 {
+            i + 1
+        } else {
+            7usize
+        }
+        ))
         compositor.BeginControls()
         compositor.Compose(&mut surface, &page, &desk)
         compositor.scene.recording = false

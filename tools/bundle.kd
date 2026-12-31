@@ -97,7 +97,7 @@ func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
         "linux-amd64"
     }
     if os.argc() == 3 && os.argv(2) == "e2e" {
-        let names = ["meo", "meo-origin", "meo-net", "actor", "journey", "live", "identity", "e2e", "meo-vault"]
+        let names = ["meo", "meo-origin", "meo-net", "actor", "journey", "live", "identity", "e2e", "meo-vault", "console"]
         if target == "linux-amd64" {
             return bundleFiles("e2e-linux-amd64", "dist", names[..])
         }

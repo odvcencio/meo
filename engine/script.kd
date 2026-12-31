@@ -9,6 +9,10 @@ import (
 
 struct ScriptVar {
     used: bool,
+    scope: usize,
+    link: usize,
+    exported: bool,
+    primary: bool,
     name_buf: [32]u8,
     name_len: usize,
     int_val: i64,
@@ -18,7 +22,18 @@ struct ScriptVar {
 }
 
 struct ScriptState {
-    vars: [32]ScriptVar,
+    vars: [64]ScriptVar,
+    scope: usize,
+    exporting: bool,
+    primary: bool,
+    jobs: [16]Handler,
+    jobCount: usize,
+    bindings: [32]Binding,
+    bindingCount: usize,
+    owners: [8]usize,
+    viewCount: usize,
+    mount: i32,
+    dirty: bool,
     handlers: [16]Handler,
     count: usize,
     depth: usize,
@@ -36,13 +51,21 @@ struct ScriptState {
 
 func InitScript(st: &mut ScriptState) {
     st.count = 0
+    st.scope = 0
+    st.exporting = false
+    st.primary = false
+    st.jobCount = 0
+    st.bindingCount = 0
+    st.viewCount = 0
+    st.mount = 0
+    st.dirty = false
     st.depth = 0
     st.loading = false
     st.fetchLen = 0
     st.steps = 0
     st.aborted = false
     st.console_len = 0
-    for i in 0..32 {
+    for i in 0..st.vars.len {
         st.vars[i].used = false
     }
 }
@@ -57,27 +80,60 @@ const (
 )
 
 struct Handler {
+    scope: usize,
     target: i32,
     click: bool,
     body: [4096]u8,
     length: usize,
 }
 
-func lookup(st: &ScriptState, name: []u8) -> usize {
+func localSlot(st: &ScriptState, name: []u8) -> usize {
     for i in 0..st.vars.len {
-        if !st.vars[i].used || text.Equal(st.vars[i].name_buf[..st.vars[i].name_len], name) {
+        if !st.vars[i].used || (st.vars[i].scope == st.scope && text.Equal(st.vars[i].name_buf[..st.vars[i].name_len], name)) {
             return i
         }
     }
     return st.vars.len
 }
 
+func lookup(st: &ScriptState, name: []u8) -> usize {
+    var i = localSlot(st, name)
+    if st.scope >= ViewBase && (i == st.vars.len || !st.vars[i].used) {
+        let parent = st.owners[st.scope - ViewBase]
+        for j in 0..st.vars.len {
+            if st.vars[j].used && st.vars[j].scope == parent && text.Equal(st.vars[j].name_buf[..st.vars[j].name_len], name) {
+                i = j
+                break
+            }
+        }
+    }
+    if i < st.vars.len && st.vars[i].used && st.vars[i].link != 0 {
+        return st.vars[i].link - 1
+    }
+    return i
+}
+
 func bind(st: &mut ScriptState, name: []u8, kind: u8, number: i64, data: []u8) -> bool {
-    let i = lookup(st, name)
+    let i = localSlot(st, name)
     if i == st.vars.len || name.len == 0 || name.len > 32 || data.len > 4096 {
         return false
     }
     let v = &mut st.vars[i]
+    if v.used && v.link != 0 {
+        return false
+    }
+    if !v.used {
+        v.exported = false
+        v.primary = false
+        v.link = 0
+        v.scope = st.scope
+    }
+    if st.exporting {
+        v.exported = true
+        v.primary = st.primary
+        st.exporting = false
+        st.primary = false
+    }
     v.used = true
     v.name_len = text.Put(v.name_buf[..], 0, name)
     v.kind = kind
@@ -302,6 +358,8 @@ func expression(s: &mut Scanner, st: &mut ScriptState, doc: &Document, mut out: 
                         }
                         val = number.val.val
                     }
+                } else if v.kind == REACTIVE_VALUE && take(s, b".value") {
+                    val = v.int_val
                 } else if v.kind == NUMBER {
                     val = v.int_val
                 } else {

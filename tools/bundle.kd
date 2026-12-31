@@ -1,0 +1,134 @@
+pkg main
+
+// Produce a reproducible Linux bundle from an explicit list. No source
+// tree traversal, host filenames, timestamps or external archive tools.
+import (
+    std.fs as files
+    std.tar
+    std.text
+)
+
+const output: str = "dist/meo-linux-amd64.tar"
+
+func octal(mut field: []mut u8, value: usize) {
+    var n = value
+    var i = field.len - 1
+    field[i] = 0u8
+    while i > 0 {
+        i -= 1
+        field[i] = 48u8 + ((n % 8) as u8)
+        n /= 8
+    }
+}
+
+func entry(mut buf: []mut u8, name: str, data: []u8) -> usize {
+    let size = 512 + (data.len + 511) / 512 * 512
+    if name.len > 100 || size > buf.len {
+        return 0
+    }
+    let _name = text.Put(buf, 0, name.bytes())
+    octal(buf[100..108], 0o755)
+    octal(buf[108..116], 0)
+    octal(buf[116..124], 0)
+    octal(buf[124..136], data.len)
+    octal(buf[136..148], 0)
+    for i in 148..156 {
+        buf[i] = 32u8
+    }
+    buf[156] = 48u8
+    let _magic = text.Put(buf, 257, b"ustar")
+    let _version = text.Put(buf, 263, b"00")
+    var checksum: usize
+    for i in 0..512 {
+        checksum += buf[i] as usize
+    }
+    octal(buf[148..155], checksum)
+    let _payload = text.Put(buf, 512, data)
+    return size
+}
+
+// Check the archive with an independent reader before publishing the file.
+func verify(bytes: []u8, names: []str) -> bool uses /fs:ro {
+    var t: tar.Reader
+    tar.Start(&mut t)
+    var pos: usize
+    var index: usize
+    var matched: usize
+    var expected: usize
+    while pos < bytes.len {
+        let step = tar.Next(&mut t, bytes[pos..bytes.len])
+        if step.err != 0 || step.val.used == 0 {
+            return false
+        }
+        if step.val.event == tar.Event.Entry {
+            if index >= names.len || !t.executable || matched != expected {
+                return false
+            }
+            var name: [128]u8
+            let path = format(name[..], "meo-linux-amd64/{}", names[index]) ?? ""
+            if !text.Equal(tar.Path(&t), path.bytes()) {
+                return false
+            }
+            expected = t.size as usize
+            matched = 0
+            index += 1
+        } else if step.val.event == tar.Event.Data {
+            var file: [128]u8
+            let path = format(file[..], "dist/{}", names[index - 1]) ?? ""
+            let src = fs.mmap_ro(path)
+            if src.err != 0 {
+                return false
+            }
+            let end = matched + step.val.used
+            let same = expected == src.val.len && end <= expected && text.Equal(src.val[matched..end], bytes[pos..pos + step.val.used])
+            fs.munmap(src.val)
+            if !same {
+                return false
+            }
+            matched = end
+        }
+        pos += step.val.used
+    }
+    return tar.Finish(&t).err == 0 && index == names.len && matched == expected
+}
+
+func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    let names = ["meo", "meo-origin", "meo-net", "meo-vault"]
+    arena bundle(4194304) {
+        let bytes = bundle.alloc_zeroed(4194304)
+        var pos: usize
+        for name in names {
+            var pathBuf: [128]u8
+            var entryBuf: [128]u8
+            let path = format(pathBuf[..], "dist/{}", name) ?? ""
+            let filename = format(entryBuf[..], "meo-linux-amd64/{}", name) ?? ""
+            let src = fs.mmap_ro(path)
+            if src.err != 0 {
+                eprintln("missing executable {}", path)
+                return 1
+            }
+            let n = entry(bytes[pos..bytes.len], filename, src.val)
+            fs.munmap(src.val)
+            if n == 0 || pos + n + 1024 > bytes.len {
+                eprintln("bundle exceeds 4 MiB")
+                return 1
+            }
+            pos += n
+        }
+        pos += 1024
+        if !verify(bytes[..pos], names[..]) {
+            eprintln("bundle contents differ from the tested executables")
+            return 1
+        }
+        let saved = files.WriteFileAtomic(output, bytes[..pos])
+        if saved.err != 0 || saved.val != pos {
+            return 1
+        }
+        var digest: [64]u8
+        if files.Sha256File(output, digest[..]).err != 0 {
+            return 1
+        }
+        println("{}  {}", digest[..].as_str(), output)
+    }
+    return 0
+}

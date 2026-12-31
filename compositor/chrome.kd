@@ -210,9 +210,10 @@ func side(f: &mut Framebuffer, b: &Browser) {
     rounded(f, 1183, 114, 59, 22, 10, 0x173633u32)
     rounded(f, 1193, 122, 6, 6, 3, MINT)
     Label(f, 1204, 117, 38, 6u8, true, MINT, b"LIVE")
-    let tabs = ["Elements", "Reader", "Saved"]
-    for i in 0..3 {
-        let x = 981 + (i as i32) * 92
+    let tabs = ["Elements", "Reader", "Saved", "Activity"]
+    let starts: [4]i32 = [977, 1063, 1130, 1190]
+    for i in 0..tabs.len {
+        let x = starts[i]
         let selected = i == b.panel
         Label(f, x, 158, 85, 5u8, selected, if selected {
             LILAC
@@ -220,7 +221,7 @@ func side(f: &mut Framebuffer, b: &Browser) {
             MUTED
         }, tabs[i].bytes())
         if selected {
-            fillRect(f, x, 184, 75, 3, LILAC)
+            fillRect(f, x, 184, protocol.Measure(tabs[i].bytes(), 5u8, true), 3, LILAC)
         }
     }
     fillRect(f, 961, 187, 303, 1, LINE)
@@ -244,6 +245,8 @@ func side(f: &mut Framebuffer, b: &Browser) {
                 }
             }
         }
+    } else if b.panel == 3 {
+        Label(f, 981, 209, 262, 5u8, false, MUTED, b"Agent tools and 9P writes")
     } else if b.panel == 2 {
         Label(f, 981, 209, 262, 5u8, false, MUTED, b"Saved for this session")
     } else {
@@ -254,6 +257,8 @@ func side(f: &mut Framebuffer, b: &Browser) {
     if count == 0 {
         Label(f, 981, 263, 258, 5u8, false, INK, if b.panel == 2 {
             b"Press Ctrl+D to save this page."
+        } else if b.panel == 3 {
+            b"No agent requests this session."
         } else {
             b"No matching content"
         })
@@ -264,7 +269,28 @@ func side(f: &mut Framebuffer, b: &Browser) {
             break
         }
         let y = 245 + (r as i32) * 54
-        if b.panel == 1 {
+        if b.panel == 3 {
+            let event = b.events[idx]
+            var meta: [64]u8
+            let tag = format(meta[..], "{}    /    Tab ID {}    /    {}", event.source, event.tab, if event.ok {
+                "OK"
+            } else {
+                "Failed"
+            }) ?? ""
+            let accent = if event.ok {
+                MINT
+            } else {
+                AMBER
+            }
+            rounded(f, 982, y + 22, 8, 8, 4, accent)
+            Label(f, 1004, y + 5, 215, 6u8, false, MUTED, tag.bytes())
+            Label(f, 1004, y + 24, 234, 5u8, false, if event.ok {
+                INK
+            } else {
+                AMBER
+            }, event.label.bytes())
+            fillRect(f, 981, y + 53, 262, 1, LINE)
+        } else if b.panel == 1 {
             let line = text.TrimAscii(b.reader[b.lines[idx]..b.lines[idx + 1]])
             let heading = line.len > 0 && line[0] == 35u8
             Label(f, 981, 246 + (r as i32) * 22, 267, 5u8, false, if heading {

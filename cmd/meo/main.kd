@@ -178,15 +178,8 @@ func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
 
 func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /proc:exec {
     var status: [256]u8
-    if text.Equal(target, b"about:meo") {
-        if !loadHome(origin, status[..]) {
-            return false
-        }
-        * urlLen = text.Put(url[..], 0, target)
-        return true
-    }
     if str.starts_with(target.as_str(), "about:") {
-        if !loadArticle(origin, target, status[..]) {
+        if ipcCall(origin, protocol.OP_BUILTIN, 0u8, target, status[..]).is_none() {
             return false
         }
         * urlLen = text.Put(url[..], 0, target)
@@ -237,17 +230,80 @@ func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &m
     return false
 }
 
-func handleTool(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /proc:exec {
+func toolLabel(kind: u8) -> str {
+    return match kind {
+        agent.ACT_NEW_TAB => "Open tab",
+        agent.ACT_CLOSE_TAB => "Close tab",
+        agent.ACT_SWITCH_TAB => "Switch tab",
+        agent.ACT_LIST_TABS => "List tabs",
+        agent.ACT_GET_A11Y => "Inspect elements",
+        agent.ACT_GET_TEXT => "Read page",
+        agent.ACT_GET_POLICY => "Read policy",
+        agent.ACT_VIEWPORT => "Inspect viewport",
+        agent.ACT_SCROLL => "Scroll page",
+        agent.ACT_NAVIGATE => "Open address",
+        agent.ACT_BACK => "Go back",
+        agent.ACT_FORWARD => "Go forward",
+        agent.ACT_RELOAD => "Reload page",
+        agent.ACT_TYPE => "Enter text",
+        agent.ACT_CLICK => "Click element",
+        agent.ACT_EVAL_SCRIPT => "Evaluate script",
+        agent.ACT_EXTRACT_TABLES => "Read tables",
+        _ => "Unknown request",
+    }
+}
+
+func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
+    var result: [196608]u8
+    let resp_out = result[..]
     var act: agent.ToolAction
     var errMsg: []u8 = b""
-    let rc = agent.ParseToolCall(policy, body, &mut act, &mut errMsg)
+    let rc = agent.ParseToolCall(policy, req.params, &mut act, &mut errMsg)
     if rc != agent.MCP_OK {
+        compositor.Record(&mut desk, "MCP", if rc == agent.MCP_ERR_DENIED {
+            "Request denied"
+        } else {
+            "Invalid request"
+        }, desk.tabs[desk.active].id, false)
         var p = text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"")
         p = protocol.AppendJsonEscaped(resp_out, p, errMsg)
         p = text.Put(resp_out, p, b"\"}")
-        return p
+        return agent.RpcResult(req, result[..p], out)
     }
+    if act.kind == agent.ACT_SCREENSHOT {
+        // Always ask the active cell for a fresh in-band display list. A
+        // headless client may never have presented a frame to a window.
+        arena capture(2621440) {
+            let dl = capture.alloc_zeroed(MAX_IPC)
+            let png = capture.alloc_zeroed(2000000)
+            let reply = ipcCall(origin, protocol.OP_RENDER, 1u8, b"", dl)
+            var size: usize
+            if reply.is_some() && compositor.RasterizeDisplayList(reply.val, &mut fb, VIEW_W as usize, VIEW_H as usize) {
+                size = compositor.EncodePng(&fb, png)
+            }
+            compositor.Record(&mut desk, "MCP", "Capture page", desk.tabs[desk.active].id, size > 0)
+            return agent.RpcImage(req, png[..size], out)
+        }
+    }
+    let n = executeTool(&act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)
+    let ok = n <= resp_out.len && str.starts_with(resp_out[..n].as_str(), "{\"ok\":true")
+    let id = if act.kind == agent.ACT_CLOSE_TAB || act.kind == agent.ACT_SWITCH_TAB {
+        act.number
+    } else {
+        desk.tabs[desk.active].id
+    }
+    compositor.Record(&mut desk, "MCP", toolLabel(act.kind), id, ok)
+    if n > result.len {
+        return agent.RpcError(req, -32603, out)
+    }
+    return agent.RpcResult(req, result[..n], out)
+}
+
+func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
     var scratch: [131072]u8
+    if act.kind >= agent.ACT_VIEWPORT && act.kind <= agent.ACT_SCROLL {
+        return workspaceTool(act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)
+    }
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
@@ -297,7 +353,7 @@ func handleTool(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
         }
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"navigate failed\"}")
     }
-    if (act.kind == agent.ACT_CLICK || act.kind == agent.ACT_TYPE) && mutate(&act, policy, origin, netCell, cur_url, cur_url_len) {
+    if (act.kind == agent.ACT_CLICK || act.kind == agent.ACT_TYPE) && mutate(act, policy, origin, netCell, cur_url, cur_url_len) {
         if act.kind == agent.ACT_CLICK {
             return text.Put(resp_out, 0, b"{\"ok\":true,\"clicked\":true}")
         }
@@ -316,11 +372,24 @@ func handleTool(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
 // the stack shared with IPC frames, PNG encoding and the live listeners.
 var fb: compositor.Framebuffer
 
+func savePng(frame: &compositor.Framebuffer, path: str) -> bool uses /fs:rw, /io/stderr:wo {
+    arena pngBuf(3145728) {
+        let bytes = pngBuf.alloc_zeroed(3100000)
+        let n = compositor.EncodePng(frame, bytes)
+        if n == 0 || fs.write_file(path, bytes[..n]).err != 0 {
+            eprintln("meo: failed to write PNG {}", path)
+            return false
+        }
+    }
+    return true
+}
+
 func main() -> i32 uses /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var policy = protocol.DefaultPolicy()
     var url: str = "about:meo"
     var ca: str = "/etc/ssl/certs/ca-certificates.crt"
     var shotPath: str = ""
+    var windowShot: str = ""
     var dumpA11y = false
     var dumpMd = false
     var textMode = false
@@ -337,17 +406,35 @@ func main() -> i32 uses /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/
             println("  --ca-file FILE            Use a PEM trust bundle for HTTPS")
             println("  --window                  Open the interactive X11 window")
             println("  --shot FILE               Write a 960 x 640 PNG")
+            println("  --window-shot FILE        Capture the complete window without X11")
+            println("  --panel NAME              Start in elements, reader, saved or activity")
             println("  --a11y | --dump | --text  Print controls, Markdown or both")
             println("  --mcp ADDR | --plan9 ADDR Serve the tab over HTTP or 9P, or both")
             println("  --mcp-stdio               Read one JSON-RPC request per line")
             println("  --allow-origin HOST       Limit navigation to named hosts (repeatable)")
             println("  --allow-local             Permit local navigation")
-            println("  --allow-mutate            Permit agent clicks and text entry")
+            println("  --allow-mutate            Permit agent input, scrolling and tab controls")
             println("  --allow-script            Permit agent script evaluation")
             return 0
         } else if a == "--ca-file" && i + 1 < os.argc() {
             i += 1
             ca = os.argv(i)
+        } else if a == "--window-shot" && i + 1 < os.argc() {
+            i += 1
+            windowShot = os.argv(i)
+        } else if a == "--panel" && i + 1 < os.argc() {
+            i += 1
+            desk.panel = match os.argv(i) {
+                "elements" => 0usize,
+                "reader" => 1usize,
+                "saved" => 2usize,
+                "activity" => 3usize,
+                _ => 4usize,
+            }
+            if desk.panel > 3 {
+                eprintln("meo: expected elements, reader, saved or activity")
+                return 2
+            }
         } else if a == "--shot" && i + 1 < os.argc() {
             i += 1
             shotPath = os.argv(i)
@@ -398,11 +485,11 @@ func main() -> i32 uses /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/
         }
         i += 1
     }
-    if stdio && (windowMode || mcpAddr.len > 0 || plan9Addr.len > 0 || dumpA11y || dumpMd || textMode || shotPath.len > 0) {
-        eprintln("meo: use --mcp-stdio alone with a URL and policy flags")
+    if stdio && (windowMode || mcpAddr.len > 0 || plan9Addr.len > 0 || dumpA11y || dumpMd || textMode) {
+        eprintln("meo: stdio cannot share a listener, window or terminal output")
         return 2
     }
-    if !stdio && !dumpA11y && !dumpMd && !windowMode && shotPath.len == 0 && mcpAddr.len == 0 && plan9Addr.len == 0 {
+    if !stdio && !dumpA11y && !dumpMd && !windowMode && shotPath.len == 0 && windowShot.len == 0 && mcpAddr.len == 0 && plan9Addr.len == 0 {
         textMode = true
     }
     if url.len > 2048 {
@@ -464,8 +551,9 @@ func main() -> i32 uses /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/
         return 71
     }
     desk.count = 1
+    desk.nextId = 1u32
     desk.mutable = policy.allow_mutate
-    desk.mcp = mcpAddr.len > 0
+    desk.mcp = mcpAddr.len > 0 || stdio
     desk.plan9 = plan9Addr.len > 0
     defer closeParked()
     var curUrl: [2048]u8
@@ -508,22 +596,26 @@ func main() -> i32 uses /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/
         print("{}", tuiOut[0..tn].as_str())
     }
     if stdio {
-        return serveStdio(&policy, &mut originRes.val, &mut netRes.val, &mut curUrl, &mut curUrlLen)
+        let rc = serveStdio(&policy, &mut originRes.val, &mut netRes.val, &mut curUrl, &mut curUrlLen)
+        if rc != 0 {
+            return rc
+        }
     }
-    if shotPath.len > 0 || windowMode || plan9Addr.len > 0 {
+    if shotPath.len > 0 || windowShot.len > 0 || windowMode || plan9Addr.len > 0 {
         if !renderFrame(&mut originRes.val, &shm.val, hasShm, &mut fb, scratch[..]) {
             eprintln("meo: DisplayList validation or rasterization failed")
             return 1
         }
-        if shotPath.len > 0 {
-            arena pngBuf(2097152) {
-                let pngSlice = pngBuf.alloc_zeroed(2000000)
-                let pn = compositor.EncodePng(&fb, pngSlice)
-                if pn == 0 || fs.write_file(shotPath, pngSlice[0..pn]).err != 0 {
-                    eprintln("meo: failed to encode/write PNG {}", shotPath)
-                    return 1
-                }
-                println("meo: wrote {} ({} bytes)", shotPath, pn)
+        if shotPath.len > 0 && !savePng(&fb, shotPath) {
+            return 1
+        }
+        if windowShot.len > 0 {
+            if !readLens(&mut originRes.val) {
+                return 1
+            }
+            compositor.Compose(&mut surface, &fb, &desk)
+            if !savePng(&surface, windowShot) {
+                return 1
             }
         }
     }

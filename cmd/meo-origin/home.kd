@@ -1,12 +1,12 @@
 pkg main
 
 import (
-    std.cell
+    meo.engine
     std.text
 )
 
-// Emit ordinary SVG so the illustration follows the document's layout and
-// crosses the same MEO1 boundary as any other page.
+// Emit ordinary SVG. The same layout and display list code handles
+// illustrations in built-in pages and documents received over the network.
 func rect(b: &mut text.StringBuilder, x: usize, y: usize, w: usize, h: usize, color: str) -> bool {
     return b.Append("<rect x='") && b.AppendU64(x as u64) && b.Append("' y='") && b.AppendU64(y as u64) && b.Append("' width='") && b.AppendU64(w as u64) && b.Append("' height='") && b.AppendU64(h as u64) && b.Append("' fill='") && b.Append(color) && b.Append("'/>")
 }
@@ -111,7 +111,7 @@ func nightSky(b: &mut text.StringBuilder) -> bool {
     return rect(b, 103, 100, 41, 3, "#100f26") && rect(b, 110, 109, 35, 3, "#100f26") && rect(b, 252, 100, 41, 3, "#100f26") && rect(b, 251, 109, 35, 3, "#100f26")
 }
 
-func loadHome(origin: &mut cell.CellHandle, mut scratch: []mut u8) -> bool uses /proc:exec {
+func loadHome(doc: &mut engine.Document) -> bool {
     var page: [49152]u8
     var b = text.NewStringBuilder(page[..])
     if !b.Append("""
@@ -150,10 +150,10 @@ tr { gap: 0px; }
 <div class="columns">
 <div class="panel">
 <h2>Send a signal</h2>
-<p class="note">Try a script in this tab.</p>
+<p class="note">Run a Kuda handler.</p>
 <div class="small"></div>
 <input id="query" aria-label="Call sign" placeholder="Enter a call sign" />
-<button onclick="document.getElementById('status').textContent = 'Signal received from ' + document.getElementById('query').value">Send signal</button>
+<button id="send">Send signal</button>
 <div class="small"></div>
 <p id="status">Listening for a signal...</p>
 </div>
@@ -173,10 +173,14 @@ tr { gap: 0px; }
 """) {
         return false
     }
-    return loadHtml(origin, page[0..b.count], scratch)
+    engine.ParseHtml(doc, page[..b.count])
+    return true
 }
 
-func loadArticle(origin: &mut cell.CellHandle, target: []u8, mut scratch: []mut u8) -> bool uses /proc:exec {
+func loadBuiltin(doc: &mut engine.Document, target: []u8) -> bool {
+    if text.Equal(target, b"about:meo") {
+        return loadHome(doc)
+    }
     var page: [16384]u8
     var b = text.NewStringBuilder(page[..])
     var article: str
@@ -220,6 +224,7 @@ func loadArticle(origin: &mut cell.CellHandle, target: []u8, mut scratch: []mut 
 <table>
 <tr><td>Tab   /   Enter</td><td>Focus the next control or activate it</td></tr>
 <tr><td>Ctrl + F</td><td>Find an element by name or role</td></tr>
+<tr><td>Ctrl + J</td><td>Show agent activity</td></tr>
 <tr><td>Enter in search</td><td>Reveal the next match</td></tr>
 <tr><td>Up   /   Down</td><td>Scroll a few lines</td></tr>
 <tr><td>Page Up   /   Page Down</td><td>Scroll by most of a screen</td></tr>
@@ -235,9 +240,9 @@ func loadArticle(origin: &mut cell.CellHandle, target: []u8, mut scratch: []mut 
 <h1>Agent playground</h1>
 <p>Pick a destination. Watch the text change in Reader. Switch back to Elements to see the same controls by reference.</p>
 <div class="choices">
-<button onclick="document.getElementById('route').textContent = 'Destination set to the Moon'">Moon</button>
-<button onclick="document.getElementById('route').textContent = 'Destination set to Mars'">Mars</button>
-<button onclick="document.getElementById('route').textContent = 'Destination set to Saturn'">Saturn</button>
+<button id="moon">Moon</button>
+<button id="mars">Mars</button>
+<button id="saturn">Saturn</button>
 </div>
 <p id="route">Waiting for a destination</p>
 <table>
@@ -271,5 +276,38 @@ a { display: block; padding: 12px; margin: 8px; color: #cbbdff; background: #202
 """) || !b.Append(article) || !b.Append("<a href='about:meo'>Back to Mèo</a></body></html>") {
         return false
     }
-    return loadHtml(origin, page[..b.count], scratch)
+    engine.ParseHtml(doc, page[..b.count])
+    return true
+}
+
+// Only the supervisor's OP_BUILTIN message enables these compiled
+// handlers. An id on a fetched page never opts that page into this path.
+func builtinClick(doc: &mut engine.Document, target: i32) -> bool {
+    let id = engine.GetAttr(doc, target, b"id") ?? b""
+    if text.Equal(id, b"send") {
+        let input = engine.FindById(doc, b"query")
+        if input < 0i32 {
+            return false
+        }
+        let name = text.TrimAscii(engine.GetAttr(doc, input, b"value") ?? b"")
+        let status = engine.FindById(doc, b"status")
+        if name.len == 0 {
+            return engine.SetNodeText(doc, status, b"Enter a call sign first.")
+        }
+        var msg: [2080]u8
+        let prefix = text.Put(msg[..], 0, b"Signal received from ")
+        let n = text.Put(msg[..], prefix, name)
+        return n <= msg.len && engine.SetNodeText(doc, status, msg[..n])
+    }
+    let route = engine.FindById(doc, b"route")
+    if text.Equal(id, b"moon") {
+        return engine.SetNodeText(doc, route, b"Destination set to the Moon")
+    }
+    if text.Equal(id, b"mars") {
+        return engine.SetNodeText(doc, route, b"Destination set to Mars")
+    }
+    if text.Equal(id, b"saturn") {
+        return engine.SetNodeText(doc, route, b"Destination set to Saturn")
+    }
+    return true
 }

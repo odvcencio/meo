@@ -2,6 +2,7 @@ pkg meo.compositor
 
 import (
     meo.protocol
+    std.flate
     std.text
 )
 
@@ -71,4 +72,49 @@ test "backspace handles a complete accented character and the fallback paints th
     assert(editAddress(&mut b, 8u8, false, false) == REDRAW)
     assert(text.Equal(b.address.bytes[..b.address.len], b"Mo"))
     assert(glyphRow(232u8, 0) != 0u8 && glyphRow(232u8, 1) != 0u8)
+}
+
+test "Kuda DEFLATE round trip preserves horizontal runs, vertical matches and literal bytes" {
+    var f: Framebuffer
+    var png: [65536]u8
+    var raw: [32768]u8
+    var reader: flate.Reader
+    let widths = [1usize, 2usize, 5usize, 17usize, 86usize, 173usize, 1264usize]
+    for w in widths {
+        Clear(&mut f, w, 6, 0x00ff8010u32)
+        for x in 0..w {
+            let color = ((x * 719173 + 43) % 16777216) as u32
+            f.pixels[2 * w + x] = color
+            f.pixels[3 * w + x] = color
+            if x % 3 == 0 {
+                f.pixels[4 * w + x] = 0x00ffffffu32
+            }
+        }
+        let n = EncodePng(&f, png[..])
+        assert(n > 63 && EncodePng(&f, png[..63]) == 0)
+        flate.StartRaw(&mut reader)
+        let decoded = flate.Unpack(&mut reader, png[43..n - 20], raw[..])
+        assert(decoded.err == 0 && decoded.val == (w * 3 + 1) * f.h)
+        var pos: usize
+        for y in 0..f.h {
+            assert(raw[pos] == 0u8)
+            pos += 1
+            for x in 0..w {
+                let rgb = ((raw[pos] as u32) << 16u32) | ((raw[pos + 1] as u32) << 8u32) | (raw[pos + 2] as u32)
+                assert(rgb == f.pixels[y * w + x])
+                pos += 3
+            }
+        }
+    }
+}
+
+test "activity keeps the last 64 tab events in reverse chronological order" {
+    var b: Browser
+    for i in 0..75 {
+        Record(&mut b, "MCP", "Read page", i as u32, true)
+    }
+    assert(selectPanel(&mut b, 3) == REDRAW)
+    assert(panelCount(&b) == 64 && b.events[0].tab == 74u32 && b.events[63].tab == 11u32)
+    Record(&mut b, "9P", "Write denied", 9u32, false)
+    assert(!b.events[0].ok && b.events[0].source == "9P")
 }

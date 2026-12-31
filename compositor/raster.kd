@@ -331,11 +331,11 @@ func writeChunk(mut out: []mut u8, at: usize, kind: []u8, body: []u8) -> usize {
     return at + 12 + body.len
 }
 
-// Pure-Kuda valid PNG encoder (RGB8 stored DEFLATE blocks + Adler-32 + CRC-32).
+// RGB8. Fall back to stored blocks when the fixed codes would expand a page.
 func EncodePng(fb: &Framebuffer, mut out: []mut u8) -> usize {
     let w = fb.w
     let h = fb.h
-    if w == 0 || h == 0 || out.len < 64 {
+    if w == 0 || h == 0 || w > MAX_FB_W || h > MAX_FB_H || out.len < 64 {
         return 0
     }
     let sig: [8]u8 = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
@@ -352,13 +352,9 @@ func EncodePng(fb: &Framebuffer, mut out: []mut u8) -> usize {
     if p == 0 {
         return 0
     }
-    // Emit IDAT payload directly with zlib header + stored DEFLATE blocks (<= 65535 bytes each).
     let rawLen = h * (1 + w * 3)
     let blockCount = (rawLen + 65534) / 65535
     let idatLen = 2 + rawLen + blockCount * 5 + 4
-    if p + 12 + idatLen > out.len {
-        return 0
-    }
     let idatStart = p
     putBeU32(out, idatStart, idatLen as u32)
     let _id = text.Put(out, idatStart + 4, b"IDAT")
@@ -366,6 +362,21 @@ func EncodePng(fb: &Framebuffer, mut out: []mut u8) -> usize {
     out[q] = 0x78u8
     out[q + 1] = 0x01u8
     q += 2
+    let limit = if out.len - 16 < q + idatLen - 2 {
+        out.len - 16
+    } else {
+        q + idatLen - 2
+    }
+    let compressed = deflatePixels(fb, out[q..limit])
+    if compressed > 0 {
+        q += compressed
+        putBeU32(out, idatStart, (compressed + 2) as u32)
+        putBeU32(out, q, crc32Ieee(out[idatStart + 4..q]))
+        return writeChunk(out, q + 4, b"IEND", b"")
+    }
+    if p + 24 + idatLen > out.len {
+        return 0
+    }
     var s1: u32 = 1u32
     var s2: u32
     var rawPos: usize

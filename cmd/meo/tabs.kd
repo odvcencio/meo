@@ -1,6 +1,7 @@
 pkg main
 
 import (
+    meo.agent
     meo.compositor
     meo.protocol
     std.cell
@@ -29,6 +30,8 @@ func resetPanel() {
 
 func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) {
     if idx != desk.active {
+        // Headless sessions need a title for the tab they leave, too.
+        let _snapshot = readLens(origin)
         parked[desk.active] = *origin
         * origin = parked[idx]
         parked[idx].owned = false
@@ -39,6 +42,9 @@ func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlL
 }
 
 func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /fs:ro, /proc:exec {
+    if desk.nextId > 999999999u32 {
+        return false
+    }
     if desk.count >= desk.tabs.len {
         desk.note = "Four tabs open. Close one to make room."
         return false
@@ -56,13 +62,15 @@ func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize
         return false
     }
     var status: [256]u8
-    if ipcCall(&mut h.val, protocol.OP_METRICS, 0u8, protocol.advances[..], status[..]).is_none() || !loadHome(&mut h.val, status[..]) {
+    if ipcCall(&mut h.val, protocol.OP_METRICS, 0u8, protocol.advances[..], status[..]).is_none() || ipcCall(&mut h.val, protocol.OP_BUILTIN, 0u8, b"about:meo", status[..]).is_none() {
         cell.Close(&mut h.val)
         return false
     }
     let slot = desk.count
     desk.count += 1
     parked[slot] = h.val
+    desk.tabs[slot].id = desk.nextId
+    desk.nextId += 1u32
     desk.tabs[slot].index = 0
     desk.tabs[slot].count = 0
     desk.tabs[slot].titleLen = 0
@@ -125,7 +133,7 @@ func readLens(origin: &mut cell.CellHandle) -> bool uses /proc:exec {
 func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /fs:ro, /proc:exec {
     var payload: [8]u8
     if action == compositor.ADD {
-        let _new = newTab(origin, url, urlLen)
+        return newTab(origin, url, urlLen)
     } else if action == compositor.SELECT {
         activate(desk.selected, origin, url, urlLen)
     } else if action == compositor.CLOSE {
@@ -140,7 +148,7 @@ func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
     } else if action == compositor.SCROLL {
         protocol.PutI32Le(payload[..], 0, desk.scrollTo)
         var status: [8]u8
-        let _move = ipcCall(origin, protocol.OP_SCROLL, 0u8, payload[..4], status[..])
+        return ipcCall(origin, protocol.OP_SCROLL, 0u8, payload[..4], status[..]).is_some()
     } else if action == compositor.GO {
         var target: [2048]u8
         let n = addressTarget(desk.address.bytes[..desk.address.len], target[..])
@@ -172,6 +180,7 @@ func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
             resetPanel()
         } else {
             desk.note = "Could not reload the page. The current tab is unchanged."
+            return false
         }
     }
     return true
@@ -184,7 +193,9 @@ func listTabs(mut out: []mut u8) -> usize {
             p = text.Put(out, p, b",")
         }
         p = text.Put(out, p, b"{\"id\":")
-        p = text.Byte(out, p, 48u8 + (i as u8))
+        var digits: [16]u8
+        let id = format(digits[..], "{}", desk.tabs[i].id) ?? ""
+        p = text.Put(out, p, id.bytes())
         p = text.Put(out, p, if desk.active == i {
             b",\"active\":true"
         } else {
@@ -196,4 +207,61 @@ func listTabs(mut out: []mut u8) -> usize {
         p = text.Put(out, p, b"\"}")
     }
     return text.Put(out, p, b"]}")
+}
+
+// Window and agent share the same lifecycle, history and renderer handles.
+// The tool's ID is stable even when the tab strip compacts after a close.
+func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
+    let action = match act.kind {
+        agent.ACT_NEW_TAB => compositor.ADD,
+        agent.ACT_SWITCH_TAB => compositor.SELECT,
+        agent.ACT_CLOSE_TAB => compositor.CLOSE,
+        agent.ACT_BACK => compositor.BACK,
+        agent.ACT_FORWARD => compositor.FORWARD,
+        agent.ACT_RELOAD => compositor.RELOAD,
+        agent.ACT_SCROLL => compositor.SCROLL,
+        _ => compositor.STAY,
+    }
+    if action != compositor.STAY {
+        if !policy.allow_mutate {
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"mutation denied\"}")
+        }
+        if action == compositor.SELECT || action == compositor.CLOSE {
+            var slot = desk.count
+            for i in 0..desk.count {
+                if desk.tabs[i].id == act.number {
+                    slot = i
+                    break
+                }
+            }
+            if slot == desk.count {
+                return text.Put(out, 0, b"{\"ok\":false,\"error\":\"unknown tab\"}")
+            }
+            if action == compositor.CLOSE && desk.count == 1 {
+                return text.Put(out, 0, b"{\"ok\":false,\"error\":\"cannot close the last tab\"}")
+            }
+            desk.selected = slot
+        }
+        if action == compositor.SCROLL {
+            desk.scrollTo = act.number as i32
+        }
+        if !windowStep(action, policy, origin, broker, url, urlLen) {
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"tab or history action unavailable\"}")
+        }
+        * dirty = true
+        if action != compositor.SCROLL {
+            return listTabs(out)
+        }
+    }
+    if !readLens(origin) {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"viewport unavailable\"}")
+    }
+    let tab = &desk.tabs[desk.active]
+    var p = text.Put(out, 0, b"{\"ok\":true,\"id\":")
+    var buf: [160]u8
+    let values = format(buf[..], "{},\"width\":{},\"height\":{},\"documentHeight\":{},\"y\":{}", tab.id, VIEW_W, VIEW_H, desk.lens.height, desk.lens.scroll) ?? ""
+    p = text.Put(out, p, values.bytes())
+    p = text.Put(out, p, b",\"title\":\"")
+    p = protocol.AppendJsonEscaped(out, p, desk.lens.title)
+    return text.Put(out, p, b"\"}")
 }

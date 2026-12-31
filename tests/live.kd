@@ -1,0 +1,189 @@
+pkg main
+
+// Real loopback clients for a running Mèo. Both transports must observe
+// the same active tab, including after a switch and a history traversal.
+import (
+    std.base64
+    std.http
+    std.plan9
+    std.text
+)
+
+var response: [3145728]u8
+
+var pixels: [2000000]u8
+
+var rx: [8192]u8
+
+func ready(fd: i32, prefix: str, mut line: []mut u8) -> str uses /fs:ro {
+    for i in 0..line.len {
+        let n = fs.read_fd(fd, line[i..i + 1])
+        if n.err != 0 || n.val == 0 {
+            return ""
+        }
+        if line[i] == 10u8 {
+            if str.starts_with(line[..i].as_str(), prefix) {
+                return line[prefix.len..i].as_str()
+            }
+            break
+        }
+    }
+    return ""
+}
+
+func exchange(fd: i32, req: []u8) -> !usize uses /net:rw {
+    var sent: usize
+    while sent < req.len {
+        let n = net.write_timeout(fd, req[sent..req.len], 2000)?
+        if n == 0 {
+            fail 1
+        }
+        sent += n
+    }
+    var need = 4usize
+    var have: usize
+    while have < need {
+        let n = net.read_timeout(fd, rx[have..need], 2000)?
+        if n == 0 {
+            fail 2
+        }
+        have += n
+        if have == 4 {
+            var pos: usize
+            need = plan9.GetU32(rx[..], 0, &mut pos)? as usize
+            if need < 7 || need > rx.len {
+                fail 3
+            }
+        }
+    }
+    if rx[4] != req[4] + 1u8 {
+        fail 4
+    }
+    return need
+}
+
+func post(addr: str, path: []u8, body: []u8) -> []u8 uses /net:rw {
+    let reply = http.Do(addr, b"POST", path, b"Content-Type: application/json\r\n", body, response[..], 5000)
+    if reply.err != 0 || reply.val.status != 200 {
+        return b""
+    }
+    return reply.val.body
+}
+
+func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
+    let fd = net.dial_timeout(p9, 2000)?
+    defer net.close(fd)
+    var tx: [512]u8
+    let v = plan9.EncodeTversion(tx[..], 1u16, 8192u32, b"9P2000.L")?
+    let _version = exchange(fd, tx[..v])?
+    let a = plan9.EncodeTattach(tx[..], 2u16, 1u32, plan9.P9_NOFID, b"meo", b"", 0u32)?
+    let _attach = exchange(fd, tx[..a])?
+    let path = ["tabs", "0", "shot.png"]
+    let w = plan9.EncodeTwalk(tx[..], 3u16, 1u32, 2u32, path[..])?
+    let _walk = exchange(fd, tx[..w])?
+    let request = """
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_screenshot"}}
+""".bytes()
+    let calls = ["{\"name\":\"new_tab\"}", "{\"name\":\"navigate\",\"arguments\":{\"url\":\"about:guide\"}}", "{\"name\":\"scroll_to\",\"arguments\":{\"y\":192}}", "{\"name\":\"go_back\"}", "{\"name\":\"go_forward\"}", "{\"name\":\"switch_tab\",\"arguments\":{\"id\":0}}", "{\"name\":\"close_tab\",\"arguments\":{\"id\":1}}"]
+    for i in 0..calls.len {
+        let reply = post(addr, b"/mcp", calls[i].bytes())
+        if !str.contains(reply.as_str(), "\"ok\":true") {
+            fail 5
+        }
+        if i != 2 && i != 6 {
+            continue
+        }
+        let image = post(addr, b"/mcp", request)
+        let marker = b"\"data\":\""
+        let start = text.Find(image, marker)
+        if start.is_none() {
+            fail 6
+        }
+        let at = start.val + marker.len
+        let end = text.Find(image[at..image.len], b"\"")
+        if end.is_none() {
+            fail 7
+        }
+        let decoded = base64.Decode(image[at..at + end.val], pixels[..])
+        if decoded.err != 0 || decoded.val < 64 {
+            fail 8
+        }
+        var offset: usize
+        while true {
+            let r = plan9.EncodeTread(tx[..], 4u16, 2u32, offset as u64, 8181u32)?
+            let n = exchange(fd, tx[..r])?
+            let chunk = plan9.DecodeRread(rx[..n])?
+            if chunk.len == 0 {
+                break
+            }
+            if offset + chunk.len > decoded.val || !text.Equal(pixels[offset..offset + chunk.len], chunk) {
+                fail 9
+            }
+            offset += chunk.len
+        }
+        if offset != decoded.val {
+            fail 10
+        }
+        println("PASS MCP and 9P returned the same PNG ({} bytes)", offset)
+    }
+}
+
+func main() -> i32 uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var args = ["--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", "--window"]
+    let desktop = os.argc() > 1 && os.argv(1) == "--window"
+    let count = if desktop {
+        6usize
+    } else {
+        5usize
+    }
+    var display: [256]u8
+    var auth: [4096]u8
+    let env = [format(display[..], "DISPLAY={}", os.env("DISPLAY") ?? "") ?? "", format(auth[..], "XAUTHORITY={}", os.env("XAUTHORITY") ?? "") ?? ""]
+    var input: i32
+    var output: i32
+    let child = proc.start_pipes("./dist/meo", args[..count], env[..], "", &mut input, &mut output)
+    if child.err != 0 {
+        return 1
+    }
+    defer fs.close(input)
+    defer fs.close(output)
+    var done = false
+    defer {
+        if !done {
+            let _stop = proc.cell_kill_wait(child.val)
+        }
+    }
+    var mcpLine: [128]u8
+    var p9Line: [128]u8
+    let addr = ready(output, "MEO_MCP_READY ", mcpLine[..])
+    let p9 = ready(output, "MEO_PLAN9_READY ", p9Line[..])
+    if addr.len == 0 || p9.len == 0 {
+        eprintln("Mèo did not start its loopback listeners")
+        return 1
+    }
+    let result = runLive(addr, p9)
+    if result.err != 0 {
+        eprintln("live transport check failed ({})", result.err)
+        return 1
+    }
+    let shutdown = post(addr, b"/shutdown", b"")
+    if !str.contains(shutdown.as_str(), "\"shutdown\":true") {
+        return 1
+    }
+    var code: i32
+    for i in 0..300 {
+        let stopped = proc.wait_nb(child.val, &mut code)
+        if stopped.err != 0 {
+            return 1
+        }
+        if stopped.val {
+            done = true
+            if code == 0 {
+                println("MEO_LIVE_OK window={}", desktop)
+            }
+            return code
+        }
+        clock.sleep_ms(10)
+    }
+    return 1
+}

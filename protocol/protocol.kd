@@ -34,6 +34,7 @@ const (
     OP_METRICS: u8 = 18u8
     OP_SCROLL: u8 = 19u8
     OP_PAGE_INFO: u8 = 20u8
+    OP_BUILTIN: u8 = 21u8
     OP_NET_INIT: u8 = 17u8
     OP_RESP_OK: u8 = 128u8
     OP_RESP_ERR: u8 = 129u8

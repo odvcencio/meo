@@ -1,0 +1,129 @@
+// PNG scanlines for browser screenshots. Use one fixed-Huffman DEFLATE
+// block with two possible sources for a match: the preceding RGB pixel
+// and the same column of the previous row. Both fit in the 32 KiB window.
+pkg meo.compositor
+
+struct BitSink {
+    word: u32,
+    pending: u32,
+    size: usize,
+    a: u32,
+    b: u32,
+}
+
+func bits(s: &mut BitSink, mut out: []mut u8, value: u32, count: u32) {
+    s.word |= value << s.pending
+    s.pending += count
+    while s.pending >= 8u32 {
+        if s.size < out.len {
+            out[s.size] = s.word as u8
+        }
+        s.size += 1
+        s.word >>= 8u32
+        s.pending -= 8u32
+    }
+}
+
+func codeBits(s: &mut BitSink, mut out: []mut u8, value: u32, count: u32) {
+    var code: u32
+    for i in 0..(count as usize) {
+        code = (code << 1u32) | ((value >> (i as u32)) & 1u32)
+    }
+    bits(s, out, code, count)
+}
+
+func symbol(s: &mut BitSink, mut out: []mut u8, value: u32) {
+    if value < 144u32 {
+        codeBits(s, out, value + 48u32, 8u32)
+    } else if value < 256u32 {
+        codeBits(s, out, value + 256u32, 9u32)
+    } else if value < 280u32 {
+        codeBits(s, out, value - 256u32, 7u32)
+    } else {
+        codeBits(s, out, value - 88u32, 8u32)
+    }
+}
+
+func matchPixels(s: &mut BitSink, mut out: []mut u8, length: u32, distance: u32) {
+    var extra: u32
+    if length == 258u32 {
+        symbol(s, out, 285u32)
+    } else {
+        let n = length - 3u32
+        while (n >> extra) >= 8u32 {
+            extra += 1u32
+        }
+        symbol(s, out, 257u32 + 4u32 * extra + (n >> extra))
+        bits(s, out, n & ((1u32 << extra) - 1u32), extra)
+    }
+    extra = 0u32
+    let d = distance - 1u32
+    while (d >> extra) >= 4u32 {
+        extra += 1u32
+    }
+    codeBits(s, out, 2u32 * extra + (d >> extra), 5u32)
+    bits(s, out, d & ((1u32 << extra) - 1u32), extra)
+}
+
+func deflatePixels(fb: &Framebuffer, mut out: []mut u8) -> usize {
+    var s: BitSink
+    s.a = 1u32
+    bits(&mut s, out, 3u32, 3u32)
+    for row in 0..fb.h {
+        symbol(&mut s, out, 0u32)
+        s.b += s.a
+        var x: usize
+        while x < fb.w {
+            let at = row * fb.w + x
+            let rgb = fb.pixels[at]
+            var run: usize
+            var distance = 3usize
+            if x > 0 && fb.pixels[at - 1] == rgb {
+                while run < 86 && x + run < fb.w && fb.pixels[at + run] == rgb {
+                    run += 1
+                }
+            }
+            if row > 0 && run < 86 && fb.pixels[at - fb.w] == rgb {
+                var above: usize
+                while above < 86 && x + above < fb.w && fb.pixels[at + above] == fb.pixels[at + above - fb.w] {
+                    above += 1
+                }
+                if above > run {
+                    run = above
+                    distance = fb.w * 3 + 1
+                }
+            }
+            if run > 0 {
+                matchPixels(&mut s, out, (run * 3) as u32, distance as u32)
+            } else {
+                symbol(&mut s, out, (rgb >> 16u32) & 255u32)
+                symbol(&mut s, out, (rgb >> 8u32) & 255u32)
+                symbol(&mut s, out, rgb & 255u32)
+                run = 1
+            }
+            for i in 0..run {
+                let pixel = fb.pixels[at + i]
+                let r = (pixel >> 16u32) & 255u32
+                let g = (pixel >> 8u32) & 255u32
+                let b = pixel & 255u32
+                s.b += 3u32 * (s.a + r) + 2u32 * g + b
+                s.a += r + g + b
+            }
+            s.a %= 65521u32
+            s.b %= 65521u32
+            x += run
+            if s.size >= out.len {
+                return 0
+            }
+        }
+    }
+    symbol(&mut s, out, 256u32)
+    if s.pending > 0u32 {
+        bits(&mut s, out, 0u32, 8u32 - s.pending)
+    }
+    if s.size + 4 > out.len {
+        return 0
+    }
+    putBeU32(out, s.size, (s.b << 16u32) | s.a)
+    return s.size + 4
+}

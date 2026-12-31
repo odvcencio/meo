@@ -118,3 +118,35 @@ test "9P act writes require the right fid, policy, offset and mutation tool" {
     let other = plan9.EncodeTwrite(req[..], 4u16, 7u32, 0u64, b"{\"name\":\"eval_script\",\"arguments\":{\"code\":\"let n = 1\"}}").val
     assert(ParseWrite(&sess, req[0..other], &policy, &mut act).is_none())
 }
+
+test "workspace tools distinguish reads from changes and require bounded numbers" {
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    var msg: []u8 = b""
+    assert(validObject(ToolsListJson()))
+    assert(ParseToolCall(&p, b"{\"name\":\"get_screenshot\"}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_SCREENSHOT)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_viewport\"}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_VIEWPORT)
+    let denied = ["{\"name\":\"new_tab\"}", "{\"name\":\"switch_tab\",\"arguments\":{\"id\":0}}", "{\"name\":\"close_tab\",\"arguments\":{\"id\":1}}", "{\"name\":\"go_forward\"}", "{\"name\":\"go_back\"}", "{\"name\":\"reload\"}", "{\"name\":\"scroll_to\",\"arguments\":{\"y\":33}}"]
+    for call in denied {
+        assert(ParseToolCall(&p, call.bytes(), &mut act, &mut msg) == MCP_ERR_DENIED)
+    }
+    p.allow_mutate = true
+    for call in denied {
+        assert(ParseToolCall(&p, call.bytes(), &mut act, &mut msg) == MCP_OK)
+    }
+    assert(act.kind == ACT_SCROLL && act.number == 33u32)
+    assert(ParseToolCall(&p, b"{\"name\":\"close_tab\"}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"switch_tab\",\"arguments\":{\"id\":-1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"scroll_to\",\"arguments\":{\"y\":1000000000}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+}
+
+test "image responses preserve the RPC id, carry one image and silence notifications" {
+    var req: Request
+    var out: [512]u8
+    assert(ParseRequest(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_screenshot\"}}", &mut req) == 0)
+    let n = RpcImage(&req, b"PNG", out[..])
+    assert(validObject(out[..n]) && str.contains(out[..n].as_str(), "\"id\":5"))
+    assert(str.contains(out[..n].as_str(), "\"data\":\"UE5H\""))
+    req.notification = true
+    assert(RpcImage(&req, b"PNG", out[..]) == 0)
+}

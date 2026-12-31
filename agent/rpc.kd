@@ -2,9 +2,37 @@ pkg meo.agent
 
 import (
     meo.protocol
+    std.base64
     std.json
     std.text
 )
+
+// Binary content belongs in an MCP image block. Keep it out of the
+// duplicated text and structuredContent fields used for semantic tools.
+func RpcImage(req: &Request, png: []u8, mut out: []mut u8) -> usize {
+    if req.notification {
+        return 0
+    }
+    if png.len == 0 || req.id.len + base64.EncodedLen(png.len) + 160 > out.len {
+        return RpcError(req, -32603, out)
+    }
+    var p: usize
+    if !req.legacy {
+        p = text.Put(out, p, b"{\"jsonrpc\":\"2.0\",\"id\":")
+        p = text.Put(out, p, req.id)
+        p = text.Put(out, p, b",\"result\":")
+    }
+    p = text.Put(out, p, b"{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
+    let encoded = base64.Encode(png, out[p..out.len])
+    if encoded.err != 0 {
+        return RpcError(req, -32603, out)
+    }
+    p = text.Put(out, p + encoded.val, b"\"}]}")
+    if !req.legacy {
+        p = text.Put(out, p, b"}")
+    }
+    return p
+}
 
 const (
     RPC_TOOL: u8 = 1u8

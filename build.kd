@@ -1,9 +1,12 @@
-#!/usr/bin/env -S kuda run
+pkg main
 
 // Pure-Kuda build & verification driver for Mèo.
-// Usage: kuda run build.kd -- <build|test-demo|test-isolation>
+// Usage: kuda run build.kd -- <build|check|package|test-demo|test-isolation|test-workspace>
 import (
+    std.base64
     std.cell
+    std.fs as files
+    std.hex
     std.text
 )
 
@@ -82,16 +85,70 @@ func testDemo() -> bool uses /proc:exec, /io/stdout:wo {
     return true
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+// Respect the caller's scratch root. The tamper test must never modify
+// the installed workers or run a helper from the system PATH.
+func testDirectory(mut buf: []mut u8, cwd: str) -> str uses /fs:rw, /rand:ro, /env:ro {
+    var nonce: [16]u8
+    var id: [32]u8
+    if os.random(nonce[..]).err != 0 || hex.Encode(nonce[..], id[..]).err != 0 {
+        return ""
+    }
+    let tmp = os.env("TMPDIR") ?? ""
+    let root = if str.starts_with(tmp, "/") {
+        tmp
+    } else {
+        cwd
+    }
+    let dir = format(buf, "{}/meo-check-{}", root, id[..].as_str()) ?? ""
+    if dir.len == 0 || fs.mode(dir).err == 0 || fs.mkdir_all(dir).err != 0 {
+        return ""
+    }
+    return dir
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let cmd = if os.argc() >= 2 {
         os.argv(1)
     } else {
         "build"
     }
+    if cmd == "check" || cmd == "package" {
+        let steps = ["build", "test-isolation", "test-demo", "test-workspace"]
+        for step in steps {
+            if runStep(step) != 0 {
+                return 1
+            }
+        }
+        let tests = ["test", "--require-tests", "./..."]
+        let verify = ["verify", "protocol"]
+        if !runBuild("test libraries", kudaBin(), tests[..]) || !runBuild("verify protocol", kudaBin(), verify[..]) {
+            return 1
+        }
+        println("MEO_CHECK_OK")
+        if cmd == "package" {
+            let bundle = ["run", "tools/bundle.kd"]
+            if !runBuild("package Linux amd64", kudaBin(), bundle[..]) {
+                return 1
+            }
+        }
+        return 0
+    }
+    return runStep(cmd)
+}
+
+func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let kuda = kudaBin()
+    if cmd == "test-workspace" {
+        if !testWorkspace() {
+            eprintln("MEO_WORKSPACE_FAILED")
+            return 1
+        }
+        println("MEO_WORKSPACE_OK")
+        return 0
+    }
     if cmd == "build" {
-        let mk: [2]str = ["-p", "dist"]
-        if !runBuild("mkdir dist", "/bin/mkdir", mk) {
+        if files.EnsureDir("dist").err != 0 {
+            eprintln("cannot create dist")
             return 1
         }
         let bOrigin: [5]str = ["build", "--seal", "-o", "dist/meo-origin", "cmd/meo-origin"]
@@ -105,16 +162,16 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:w
         let s1 = cell.VerifySeal("dist/meo-origin")
         let s2 = cell.VerifySeal("dist/meo-net")
         let s3 = cell.VerifySeal("dist/meo-vault")
-        if s1.err != 0 || s1.val.fs_ro || s1.val.net || s1.val.env || s1.val.window || s1.val.gpu {
-            eprintln("SEAL CHECK FAILED: meo-origin must have zero /fs, /net, /env, /window, /gpu")
+        if s1.err != 0 || s1.val.fs_ro || s1.val.fs_rw || s1.val.net || s1.val.env || s1.val.window || s1.val.gpu || s1.val.proc_exec {
+            eprintln("SEAL CHECK FAILED: meo-origin must have only its input and output pipes")
             return 1
         }
-        if s2.err != 0 || s2.val.fs_ro || !s2.val.net || s2.val.env || s2.val.window || s2.val.gpu {
-            eprintln("SEAL CHECK FAILED: meo-net must have /net only")
+        if s2.err != 0 || s2.val.fs_ro || s2.val.fs_rw || !s2.val.net || s2.val.env || s2.val.window || s2.val.gpu || s2.val.proc_exec {
+            eprintln("SEAL CHECK FAILED: invalid network worker capabilities")
             return 1
         }
-        if s3.err != 0 || !s3.val.fs_rw || s3.val.net || s3.val.env || s3.val.window || s3.val.gpu {
-            eprintln("SEAL CHECK FAILED: meo-vault must have /fs only")
+        if s3.err != 0 || !s3.val.fs_rw || s3.val.net || s3.val.env || s3.val.window || s3.val.gpu || s3.val.proc_exec {
+            eprintln("SEAL CHECK FAILED: invalid vault capabilities")
             return 1
         }
         println("MEO_BUILD_AND_SEALS_OK")
@@ -129,119 +186,204 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:w
         return 0
     }
     if cmd == "test-isolation" {
-        var cwdBuf: [4096]u8
-        let cwd = proc.cell_here(cwdBuf)
-        if cwd.len == 0 {
-            eprintln("cannot resolve cwd")
-            return 1
-        }
-        var pBuf: [512]u8
-        var pn = text.Put(pBuf[..], 0, cwd.bytes())
-        pn = text.Put(pBuf[..], pn, "/dist/meo-origin".bytes())
-        let originPath = pBuf[0..pn].as_str()
-        // 1. Live spawn of sealed meo-origin must succeed and fail closed on bad op.
-        var emptyArgs: [0]str
-        var emptyPaths: [0]str
-        let cfg = cell.CellConfig.{ binary_path: originPath, argv_name: "meo-origin", args: emptyArgs[..], allow_net: false, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 10u64, nofile: 32u64, shm_fd: -1, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
-        var h = cell.Spawn(cfg)
-        if h.err != 0 {
-            eprintln("ISOLATION FAIL: sealed meo-origin failed to spawn")
-            return 1
-        }
-        // Perform a real MEO1 IPC round trip inside the sealed cell.
-        let html = b"<h1>ok</h1>"
-        var tx: [256]u8
-        tx[0] = 77u8
-        tx[1] = 69u8
-        tx[2] = 79u8
-        tx[3] = 49u8
-        tx[4] = 1u8 // OP_LOAD_DOC
-        tx[5] = 0u8
-        tx[6] = 1u8 // version 1
-        tx[7] = 0u8
-        // vw = 800 (0x0320), vh = 600 (0x0258)
-        tx[8] = 0x20u8
-        tx[9] = 0x03u8
-        tx[10] = 0u8
-        tx[11] = 0u8
-        tx[12] = 0x58u8
-        tx[13] = 0x02u8
-        tx[14] = 0u8
-        tx[15] = 0u8
-        let tn = text.Put(tx[..], 16, html)
-        if cell.WriteFrame(h.val.stdin_w, tx[0..tn], 4096).err != 0 {
-            cell.Close(&mut h.val)
-            eprintln("ISOLATION FAIL: OP_LOAD_DOC write failed")
-            return 1
-        }
-        var rx: [4096]u8
-        let r1 = cell.ReadFrame(h.val.stdout_r, rx[..], 4096)
-        if r1.err != 0 || r1.val < 8 || rx[4] != 128u8 {
-            cell.Close(&mut h.val)
-            eprintln("ISOLATION FAIL: OP_LOAD_DOC response invalid")
-            return 1
-        }
-        var qtx: [8]u8 = [77u8, 69u8, 79u8, 49u8, 6u8, 1u8, 1u8, 0u8]
-        if cell.WriteFrame(h.val.stdin_w, qtx[..], 4096).err != 0 {
-            cell.Close(&mut h.val)
-            eprintln("ISOLATION FAIL: OP_QUERY_A11Y write failed")
-            return 1
-        }
-        let r2 = cell.ReadFrame(h.val.stdout_r, rx[..], 4096)
-        if r2.err != 0 || r2.val < 8 || !str.contains(rx[8..r2.val].as_str(), "ok") {
-            cell.Close(&mut h.val)
-            eprintln("ISOLATION FAIL: OP_QUERY_A11Y missing expected content")
-            return 1
-        }
+        return testIsolation()
+    }
+    eprintln("usage: kuda run build.kd -- <build|check|package|test-demo|test-isolation|test-workspace>")
+    return 2
+}
+
+func testIsolation() -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var cwdBuf: [4096]u8
+    let cwd = proc.cell_here(cwdBuf)
+    if cwd.len == 0 {
+        eprintln("cannot resolve cwd")
+        return 1
+    }
+    var pBuf: [512]u8
+    var pn = text.Put(pBuf[..], 0, cwd.bytes())
+    pn = text.Put(pBuf[..], pn, "/dist/meo-origin".bytes())
+    let originPath = pBuf[0..pn].as_str()
+    // 1. Live spawn of sealed meo-origin must succeed and fail closed on bad op.
+    var emptyArgs: [0]str
+    var emptyPaths: [0]str
+    let cfg = cell.CellConfig.{ binary_path: originPath, argv_name: "meo-origin", args: emptyArgs[..], allow_net: false, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 10u64, nofile: 32u64, shm_fd: -1, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
+    var h = cell.Spawn(cfg)
+    if h.err != 0 {
+        eprintln("ISOLATION FAIL: sealed meo-origin failed to spawn")
+        return 1
+    }
+    // Perform a real MEO1 IPC round trip inside the sealed cell.
+    let html = b"<h1>ok</h1>"
+    var tx: [256]u8
+    tx[0] = 77u8
+    tx[1] = 69u8
+    tx[2] = 79u8
+    tx[3] = 49u8
+    tx[4] = 1u8 // OP_LOAD_DOC
+    tx[5] = 0u8
+    tx[6] = 1u8 // version 1
+    tx[7] = 0u8
+    // vw = 800 (0x0320), vh = 600 (0x0258)
+    tx[8] = 0x20u8
+    tx[9] = 0x03u8
+    tx[10] = 0u8
+    tx[11] = 0u8
+    tx[12] = 0x58u8
+    tx[13] = 0x02u8
+    tx[14] = 0u8
+    tx[15] = 0u8
+    let tn = text.Put(tx[..], 16, html)
+    if cell.WriteFrame(h.val.stdin_w, tx[0..tn], 4096).err != 0 {
         cell.Close(&mut h.val)
-        println("PASS sealed meo-origin spawned and completed IPC round trip under empty CLONE_NEWNET + empty tmpfs + Landlock v3")
-        // 2. Tampered meo-origin copy must be refused fail-closed by dist/meo with exit 71.
-        var tdBuf: [4096]u8
-        var tn2: usize
-        let mkT = ["-d", "-t", "meo-check.XXXXXXXX"]
-        let tmp = proc.run("/usr/bin/mktemp", mkT[..], b"", tdBuf[..], &mut tn2, 5000)
-        if tmp.err != 0 || tmp.val != 0 || tn2 < 2 || tdBuf[tn2 - 1] != 10u8 {
+        eprintln("ISOLATION FAIL: OP_LOAD_DOC write failed")
+        return 1
+    }
+    var rx: [4096]u8
+    let r1 = cell.ReadFrame(h.val.stdout_r, rx[..], 4096)
+    if r1.err != 0 || r1.val < 8 || rx[4] != 128u8 {
+        cell.Close(&mut h.val)
+        eprintln("ISOLATION FAIL: OP_LOAD_DOC response invalid")
+        return 1
+    }
+    var qtx: [8]u8 = [77u8, 69u8, 79u8, 49u8, 6u8, 1u8, 1u8, 0u8]
+    if cell.WriteFrame(h.val.stdin_w, qtx[..], 4096).err != 0 {
+        cell.Close(&mut h.val)
+        eprintln("ISOLATION FAIL: OP_QUERY_A11Y write failed")
+        return 1
+    }
+    let r2 = cell.ReadFrame(h.val.stdout_r, rx[..], 4096)
+    if r2.err != 0 || r2.val < 8 || !str.contains(rx[8..r2.val].as_str(), "ok") {
+        cell.Close(&mut h.val)
+        eprintln("ISOLATION FAIL: OP_QUERY_A11Y missing expected content")
+        return 1
+    }
+    cell.Close(&mut h.val)
+    println("PASS sealed meo-origin spawned and completed IPC round trip under empty CLONE_NEWNET + empty tmpfs + Landlock v3")
+    // 2. Tampered meo-origin copy must be refused fail-closed by dist/meo with exit 71.
+    var tdBuf: [4096]u8
+    let tdir = testDirectory(tdBuf[..], cwd)
+    if tdir.len == 0 {
+        return 1
+    }
+    defer {
+        let _rm = fs.remove_all(tdir)
+    }
+    var exeBuf: [4096]u8
+    var workerBuf: [4096]u8
+    let exe = format(exeBuf[..], "{}/meo", tdir) ?? ""
+    let worker = format(workerBuf[..], "{}/meo-origin", tdir) ?? ""
+    if exe.len == 0 || worker.len == 0 {
+        return 1
+    }
+    let names = ["meo", "meo-origin", "meo-net", "meo-vault"]
+    for name in names {
+        var src: [64]u8
+        var dst: [4096]u8
+        let fromPath = format(src[..], "dist/{}", name) ?? ""
+        let toPath = format(dst[..], "{}/{}", tdir, name) ?? ""
+        if toPath.len == 0 || files.CopyExecutable(fromPath, toPath).err != 0 {
+            eprintln("cannot copy {} for isolation test", name)
             return 1
         }
-        let tdir = tdBuf[0..tn2 - 1].as_str()
-        defer {
-            let _rm = fs.remove_all(tdir)
-        }
-        var exeBuf: [4096]u8
-        var workerBuf: [4096]u8
-        let exe = format(exeBuf[..], "{}/meo", tdir) ?? ""
-        let worker = format(workerBuf[..], "{}/meo-origin", tdir) ?? ""
-        let copies = ["dist/meo", "dist/meo-origin", "dist/meo-net", "dist/meo-vault", tdir]
-        if !runBuild("copy test binaries", "/bin/cp", copies[..]) {
-            return 1
-        }
-        var tampered = false
-        arena abuf(4194304) {
-            let raw = fs.read_file(abuf, worker)
-            if raw.err == 0 && raw.val.len > 300 {
-                let copy = abuf.alloc_zeroed(raw.val.len)
-                let _cp = text.Put(copy, 0, raw.val)
-                copy[250] ^= 0xffu8
-                if fs.write_file(worker, copy).err == 0 {
-                    tampered = true
-                }
+    }
+    var tampered = false
+    arena abuf(4194304) {
+        let raw = fs.read_file(abuf, worker)
+        if raw.err == 0 && raw.val.len > 300 {
+            let copy = abuf.alloc_zeroed(raw.val.len)
+            let _cp = text.Put(copy, 0, raw.val)
+            copy[250] ^= 0xffu8
+            if fs.write_file(worker, copy).err == 0 {
+                tampered = true
             }
         }
-        if !tampered {
-            eprintln("ISOLATION FAIL: could not tamper copy of meo-origin")
-            return 1
-        }
-        let runTamper: [2]str = ["--a11y", "about:meo"]
-        let rcTamper = proc.spawn(exe, runTamper)
-        if rcTamper.err == 0 && rcTamper.val == 71 {
-            println("PASS tampered meo-origin refused fail-closed (exit=71)")
-        } else {
-            eprintln("ISOLATION FAIL: expected exit=71 on tampered meo-origin (err={} rc={})", rcTamper.err, rcTamper.val)
-            return 1
-        }
-        println("MEO_ISOLATION_OK")
-        return 0
     }
-    eprintln("usage: kuda run build.kd -- <build|test-demo|test-isolation>")
-    return 2
+    if !tampered {
+        eprintln("ISOLATION FAIL: could not tamper copy of meo-origin")
+        return 1
+    }
+    let runTamper: [2]str = ["--a11y", "about:meo"]
+    let rcTamper = proc.spawn(exe, runTamper)
+    if rcTamper.err == 0 && rcTamper.val == 71 {
+        println("PASS tampered meo-origin refused fail-closed (exit=71)")
+    } else {
+        eprintln("ISOLATION FAIL: expected exit=71 on tampered meo-origin (err={} rc={})", rcTamper.err, rcTamper.val)
+        return 1
+    }
+    println("MEO_ISOLATION_OK")
+    return 0
+}
+
+// Exercise the deployed supervisor and real renderers through stdio. None
+// of these steps need a display server or an automation runtime.
+func testWorkspace() -> bool uses /fs:ro, /proc:exec, /io/stdout:wo {
+    var home: [8192]u8
+    var lab: [8192]u8
+    var n: usize
+    let first = ["--a11y", "about:meo"]
+    let second = ["--a11y", "about:lab"]
+    let a = proc.run("./dist/meo", first[..], b"", home[..], &mut n, 5000)
+    let field = refFor(home[..n], b"] textbox ")
+    let send = refFor(home[..n], b"] button ")
+    let b = proc.run("./dist/meo", second[..], b"", lab[..], &mut n, 5000)
+    let mars = refFor(lab[..n], b"] button \"Mars\"")
+    if a.err != 0 || a.val != 0 || b.err != 0 || b.val != 0 || field.len == 0 || send.len == 0 || mars.len == 0 {
+        return false
+    }
+    var input: [4096]u8
+    var calls = text.NewStringBuilder(input[..])
+    if !calls.Append("{\"name\":\"type_text\",\"arguments\":{\"ref\":\"") || !calls.Append(field) || !calls.Append("\",\"text\":\"Kuda\"}}\n") || !calls.Append("{\"name\":\"click\",\"arguments\":{\"ref\":\"") || !calls.Append(send) || !calls.Append("\"}}\n") {
+        return false
+    }
+    if !calls.Append("""
+{"name":"new_tab"}
+{"name":"navigate","arguments":{"url":"about:guide"}}
+{"name":"scroll_to","arguments":{"y":128}}
+{"name":"go_back"}
+{"name":"go_forward"}
+{"name":"navigate","arguments":{"url":"about:lab"}}
+""") || !calls.Append("\n{\"name\":\"click\",\"arguments\":{\"ref\":\"") || !calls.Append(mars) || !calls.Append("\"}}\n") || !calls.Append("""
+{"name":"get_page_text"}
+{"name":"extract_tables"}
+{"name":"switch_tab","arguments":{"id":0}}
+{"name":"get_page_text"}
+{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"get_screenshot"}}
+""") || !calls.Append("\n") {
+        return false
+    }
+    let args = ["--mcp-stdio", "--allow-mutate", "--panel", "activity", "--window-shot", "dist/workspace.png", "--shot", "dist/viewport.png"]
+    arena proof(6291456) {
+        let out = proof.alloc_zeroed(3145728)
+        let rc = proc.run("./dist/meo", args[..], input[..calls.count], out, &mut n, 15000)
+        if rc.err != 0 || rc.val != 0 {
+            return false
+        }
+        let log = out[..n].as_str()
+        if str.contains(log, "\"error\"") || !str.contains(log, "\"y\":128") || !str.contains(log, "Destination set to Mars") || !str.contains(log, "\"tables\":[[[") || !str.contains(log, "Signal received from Kuda") {
+            return false
+        }
+        println("PASS tabs, history, scrolling, Kuda actions and table extraction")
+        let marker = b"\"mimeType\":\"image/png\",\"data\":\""
+        let start = text.Find(out[..n], marker)
+        if start.is_none() {
+            return false
+        }
+        let pos = start.val + marker.len
+        let end = text.Find(out[pos..n], b"\"")
+        if end.is_none() {
+            return false
+        }
+        let decoded = proof.alloc_zeroed(2000000)
+        let size = base64.Decode(out[pos..pos + end.val], decoded)
+        let page = fs.mmap_ro("dist/viewport.png")
+        if page.err != 0 {
+            return false
+        }
+        defer fs.munmap(page.val)
+        if size.err != 0 || size.val < 64 || !text.Equal(page.val, decoded[..size.val]) {
+            return false
+        }
+        println("PASS MCP image matches dist/viewport.png ({} bytes)", size.val)
+    }
+    return true
 }

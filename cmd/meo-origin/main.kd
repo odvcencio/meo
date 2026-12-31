@@ -87,6 +87,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     var script: engine.ScriptState
     engine.InitScript(&mut script)
     var ps: engine.PaintState
+    var builtin = false
     var vw: i32 = 960i32
     var vh: i32 = 640i32
     var rx: [524288]u8
@@ -112,8 +113,21 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             sendResp(protocol.OP_RESP_OK, b"ok")
             continue
         }
+        if hdr.op == protocol.OP_BUILTIN {
+            if !loadBuiltin(&mut doc, pay) {
+                sendResp(protocol.OP_RESP_ERR, b"unknown built-in page")
+                continue
+            }
+            builtin = true
+            ps.scroll = 0i32
+            engine.InitScript(&mut script)
+            rebuild(&mut doc, &mut ax, vw)
+            sendResp(protocol.OP_RESP_OK, b"loaded")
+            continue
+        }
         if hdr.op == protocol.OP_LOAD_DOC {
             if pay.len >= 8 {
+                builtin = false
                 let w = protocol.GetI32Le(pay, 0)
                 let h = protocol.GetI32Le(pay, 4)
                 if w >= 200i32 && w <= 1280i32 {
@@ -173,7 +187,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             let dn = engine.Paint(&doc, vw, vh, &mut ps, tx[..])
             if dn == 0 {
                 sendResp(protocol.OP_RESP_ERR, b"paint overflow")
-            } else if hasShm && dn <= shm.val.size {
+            } else if hdr.flags == 0u8 && hasShm && dn <= shm.val.size {
                 let _c = text.Put(shm.val.view, 0, tx[0..dn])
                 var meta: [4]u8
                 protocol.PutU32Le(meta[..], 0, dn as u32)
@@ -224,7 +238,9 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             if activate {
                 doc.nodes[target as usize].click_count += 1u32
                 let onclick = engine.GetAttr(&doc, target, b"onclick")
-                if onclick.is_some() {
+                if builtin {
+                    ok = builtinClick(&mut doc, target)
+                } else if onclick.is_some() {
                     ok = engine.EvalScript(&mut script, &mut doc, onclick.val)
                 }
             }

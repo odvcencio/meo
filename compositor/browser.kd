@@ -35,6 +35,7 @@ struct Address {
 }
 
 struct Tab {
+    id: u32,
     entries: [24]Address,
     index: usize,
     count: usize,
@@ -42,8 +43,16 @@ struct Tab {
     titleLen: usize,
 }
 
+struct Activity {
+    source: str,
+    label: str,
+    tab: u32,
+    ok: bool,
+}
+
 struct Browser {
     tabs: [4]Tab,
+    nextId: u32,
     count: usize,
     active: usize,
     selected: usize,
@@ -76,6 +85,21 @@ struct Browser {
     readerLen: usize,
     lines: [4096]usize,
     rowCount: usize,
+    events: [64]Activity,
+    eventCount: usize,
+}
+
+// Keep only fixed labels, never request bodies, script source or form data.
+func Record(b: &mut Browser, source: str, label: str, tab: u32, ok: bool) {
+    if b.eventCount < b.events.len {
+        b.eventCount += 1
+    }
+    var i = b.eventCount - 1
+    while i > 0 {
+        b.events[i] = b.events[i - 1]
+        i -= 1
+    }
+    b.events[0] = Activity.{ source: source, label: label, tab: tab, ok: ok }
 }
 
 func Current(b: &Browser) -> []u8 {
@@ -213,6 +237,9 @@ func UpdateLens(b: &mut Browser) {
 }
 
 func panelCount(b: &Browser) -> usize {
+    if b.panel == 3 {
+        return b.eventCount
+    }
     if b.panel == 1 {
         return b.rowCount
     }
@@ -319,13 +346,16 @@ func pointerAction(b: &mut Browser) -> u8 {
         return CLICK
     } else if x >= PAGE_W && y < TOP + PAGE_H {
         if y >= 149i32 && y < 191i32 {
-            if x < 1068i32 {
+            if x < 1057i32 {
                 return selectPanel(b, 0)
             }
-            if x < 1161i32 {
+            if x < 1124i32 {
                 return selectPanel(b, 1)
             }
-            return selectPanel(b, 2)
+            if x < 1184i32 {
+                return selectPanel(b, 2)
+            }
+            return selectPanel(b, 3)
         }
         if y >= 198i32 && y < 240i32 && b.panel == 0 {
             b.searching = true
@@ -491,6 +521,10 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
     if shortcut == 56 {
         b.editing = false
         return selectPanel(b, 2)
+    }
+    if shortcut == 44 {
+        b.editing = false
+        return selectPanel(b, 3)
     }
     if shortcut == 41 {
         let _mode = selectPanel(b, 0)

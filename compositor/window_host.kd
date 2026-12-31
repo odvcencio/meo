@@ -1,0 +1,60 @@
+// std.window exposes Linux X11 keycodes. Dispatch presses on the rising edge
+// so holding a key or mouse button won't trigger the same action each frame.
+pkg meo.compositor
+
+import std.window
+
+struct InputState {
+    held: [256]bool,
+    pressed: bool,
+}
+
+func PointerDown(state: &mut InputState, ev: &window.WindowEvent) -> bool {
+    let down = (ev.buttons & 1i32) != 0i32
+    let edge = down && !state.pressed
+    state.pressed = down
+    return edge
+}
+
+func KeyPress(state: &mut InputState, ev: &window.WindowEvent) -> u8 {
+    let shift = ev.keys[50] || ev.keys[62]
+    var ch: u8
+    if ev.key_char > 0 && ev.key_char <= 127 {
+        ch = ev.key_char as u8
+    }
+    for i in 0..256 {
+        let edge = ev.keys[i] && !state.held[i]
+        state.held[i] = ev.keys[i]
+        if !edge || ch != 0u8 || ev.keys[37] || ev.keys[64] {
+            continue
+        }
+        if i >= 10 && i <= 21 {
+            ch = if shift {
+                b"!@#$%^&*()_+"[i - 10]
+            } else {
+                b"1234567890-="[i - 10]
+            }
+        } else if i >= 24 && i <= 35 {
+            ch = if shift {
+                b"QWERTYUIOP{}"[i - 24]
+            } else {
+                b"qwertyuiop[]"[i - 24]
+            }
+        } else if i >= 38 && i <= 48 {
+            ch = if shift {
+                b"ASDFGHJKL:\""[i - 38]
+            } else {
+                b"asdfghjkl;'"[i - 38]
+            }
+        } else if i >= 52 && i <= 61 {
+            ch = if shift {
+                b"ZXCVBNM<>?"[i - 52]
+            } else {
+                b"zxcvbnm,./"[i - 52]
+            }
+        } else if i == 65 {
+            ch = 32u8
+        }
+    }
+    return ch
+}

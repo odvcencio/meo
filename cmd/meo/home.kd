@@ -1,0 +1,275 @@
+pkg main
+
+import (
+    std.cell
+    std.text
+)
+
+// Emit ordinary SVG so the illustration follows the document's layout and
+// crosses the same MEO1 boundary as any other page.
+func rect(b: &mut text.StringBuilder, x: usize, y: usize, w: usize, h: usize, color: str) -> bool {
+    return b.Append("<rect x='") && b.AppendU64(x as u64) && b.Append("' y='") && b.AppendU64(y as u64) && b.Append("' width='") && b.AppendU64(w as u64) && b.Append("' height='") && b.AppendU64(h as u64) && b.Append("' fill='") && b.Append(color) && b.Append("'/>")
+}
+
+func nightSky(b: &mut text.StringBuilder) -> bool {
+    for i in 0..49 {
+        let x = (i * 73 + 19) % 414 + 10
+        let y = (i * i * 11 + i * 3) % 119 + 10
+        let size = 2 + i % 3
+        if !rect(b, x, y, size, size, if i % 2 == 0 {
+            "#8088c5"
+        } else {
+            "#e7cdff"
+        }) {
+            return false
+        }
+        if i % 7 == 0 && (!rect(b, x - 4, y, 11, 3, "#ffe99a") || !rect(b, x, y - 4, 3, 11, "#ffe99a")) {
+            return false
+        }
+    }
+    // Crescent moon and clouds.
+    let widths: [9]usize = [24, 40, 48, 56, 56, 56, 48, 40, 24]
+    for i in 0..9 {
+        let w = widths[i]
+        if !rect(b, 350 - w / 2, 22 + i * 6, w, 6, "#ffe29a") || !rect(b, 368 - w / 2, 13 + i * 6, w, 6, "#202044") {
+            return false
+        }
+    }
+    for i in 0..17 {
+        let x = i * 28
+        let h = (i * i * 7 % 9) * 5 + 10
+        if !rect(b, x, 188 - h, 28, h, "#423873") || !rect(b, x, 178 - h, 18, 12, "#423873") {
+            return false
+        }
+    }
+    for i in 0..23 {
+        let h = (i * i * 17 % 13) * 3 + 7
+        if !rect(b, i * 20, 188 - h, 20, h, "#7164ae") {
+            return false
+        }
+    }
+    let cat = """
+.....dd..............dd.............
+.....dod............dod.............
+.....doood........doood.............
+.....dopoooddddddooobod.............
+.....doppbooooooobppood.............
+.....dopbooboboboobppod.............
+....dooobooboboboobooood............
+....dooooooowwwooooooood............
+...dooooodoowwwoodooooood...........
+...dooooodowwwwwodooooood...........
+...dooppoowwpdpwwooppoood...........
+...dwwwwwwwwwdwwwwwwwwwwd...........
+....dwwwwwwdwdwdwwwwwwwd........dd..
+.....dwwwwwwdddwwwwwwwd........dwwd.
+......ddwwwwwwwwwwwwdd.........dwwd.
+.......dvvvvvvvvvvvvd..........dood.
+......doooovvyyvvooood.........dbbd.
+......doooowwyywwoobbd........dood..
+.....dboooowwwwwwooobod.....ddood...
+.....dbbooowwwwwwoooooddddddbood....
+.....doooooowwwwoooooooobbbbodd.....
+.....dwwwwwddddddwwwwwddddddd.......
+......ddddd......ddddd..............
+""".bytes()
+    var row: usize
+    var pos: usize
+    while pos < cat.len {
+        let span = text.SplitNext(cat, pos, 10u8)
+        if span.is_none() {
+            break
+        }
+        let line = cat[span.val.start..span.val.end]
+        pos = span.val.next
+        var col: usize
+        while col < line.len {
+            let c = line[col]
+            let start = col
+            while col < line.len && line[col] == c {
+                col += 1
+            }
+            if c == 46u8 {
+                continue
+            }
+            let color = match c {
+                111u8 => "#ffac55",
+                98u8 => "#d86a3c",
+                112u8 => "#ff8f8c",
+                119u8 => "#fff1d2",
+                118u8 => "#57d6bf",
+                121u8 => "#ffe172",
+                _ => "#100f26",
+            }
+            if !rect(b, 98 + start * 7, 27 + row * 7, (col - start) * 7, 7, color) {
+                return false
+            }
+        }
+        row += 1
+    }
+    // Whiskers over the muzzle.
+    return rect(b, 103, 100, 41, 3, "#100f26") && rect(b, 110, 109, 35, 3, "#100f26") && rect(b, 252, 100, 41, 3, "#100f26") && rect(b, 251, 109, 35, 3, "#100f26")
+}
+
+func loadHome(origin: &mut cell.CellHandle, mut scratch: []mut u8) -> bool uses /proc:exec {
+    var page: [49152]u8
+    var b = text.NewStringBuilder(page[..])
+    if !b.Append("""
+<html><head><title>Mèo</title>
+<style>
+body { background: #111126; color: #f0eefa; padding: 32px; height: 640px; }
+.hero { background: #202044; display: grid; grid-template-columns: 1fr 1fr; }
+.intro { padding: 16px; }
+h1 { font-size: 56px; color: #fff2d8; margin: 3px; }
+h2 { font-size: 24px; margin: 6px; color: #fff2d8; }
+p { margin: 3px; }
+.kicker, th { color: #ffbd70; }
+.strip { background: #8777cd; height: 4px; }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+.panel { padding: 16px; background: #1c1c38; height: 258px; }
+.space { height: 22px; }
+.small { height: 8px; }
+input { background: #111126; border: 1px solid #68638b; width: 397px; padding: 10px; }
+button { color: #14142c; background: #ffb767; padding: 10px; font-weight: normal; }
+#status { color: #77e6cb; }
+a { display: block; background: #302d52; color: #d6ccff; padding: 10px; margin: 4px; }
+tr { gap: 0px; }
+.note { color: #b7b5d6; }
+</style></head><body>
+<div class="hero">
+<div class="intro">
+<p class="kicker">ALPHA ANDROMEDAE</p>
+<h1>Mèo</h1>
+<p>A browser written in Kuda.</p>
+<p class="note">Browse with your agent.</p>
+</div>
+<svg height="188" role="img" aria-label="A tabby cat under the stars">
+""") || !nightSky(&mut b) || !b.Append("""
+</svg></div>
+<div class="strip"></div><div class="space"></div>
+<div class="columns">
+<div class="panel">
+<h2>Send a signal</h2>
+<p class="note">Try a script in this tab.</p>
+<div class="small"></div>
+<input id="query" aria-label="Call sign" placeholder="Enter a call sign" />
+<button onclick="document.getElementById('status').textContent = 'Signal received from ' + document.getElementById('query').value">Send signal</button>
+<div class="small"></div>
+<p id="status">Listening for a signal...</p>
+</div>
+<div class="panel">
+<h2>Explore Mèo</h2>
+<p class="note">Follow a link to try a different view.</p>
+<div class="small"></div>
+<a href="about:guide">01   How a page works</a>
+<a href="about:keys">02   Keyboard shortcuts</a>
+<a href="about:lab">03   Agent playground</a>
+</div>
+</div>
+<div class="space"></div>
+<p class="kicker">Ctrl+L   Open a page       Ctrl+T   New tab       Ctrl+F   Find an element</p>
+<p class="note">Choose a row in Elements to see where it appears on the page.</p>
+</body></html>
+""") {
+        return false
+    }
+    return loadHtml(origin, page[0..b.count], scratch)
+}
+
+func loadArticle(origin: &mut cell.CellHandle, target: []u8, mut scratch: []mut u8) -> bool uses /proc:exec {
+    var page: [16384]u8
+    var b = text.NewStringBuilder(page[..])
+    var article: str
+    if text.Equal(target, b"about:guide") {
+        article = """
+<title>How a page works</title></head><body>
+<p class="section">01    /    MÈO FIELD GUIDE</p>
+<h1>How a page works</h1>
+<p>A tab has its own renderer. Try opening a second tab, then switch back. The first tab still has your text, its scroll position and the result of any script you ran.</p>
+<h2>From address to pixels</h2>
+<p>The supervisor reads your address and asks the network worker to fetch the document. The worker checks the destination and each redirect. Built-in pages like this one skip the network.</p>
+<p>The renderer parses the document and calculates where each element goes. It sends drawing instructions back to the supervisor. The supervisor paints the page below the address bar.</p>
+<table>
+<tr><th>Worker</th><th>Access</th></tr>
+<tr><td>Renderer</td><td>IPC only</td></tr>
+<tr><td>Network</td><td>IPC, network, clock and random bytes</td></tr>
+</table>
+<p>IPC means the workers exchange messages through pipes. The renderer has no permission to open files or network connections.</p>
+<h2>Two views of the same page</h2>
+<p>Select Reader in the side panel. The text comes from the same document as the pixels on the left. An agent can read this Markdown through MCP or 9P.</p>
+<p>Choose Elements and search for heading. Press Enter to move through the results. Each reference belongs to a node in the current document. Navigation replaces the document and its references.</p>
+<h2>Try the controls</h2>
+<p>Click the star to save this page for the session. Open a new tab and choose Saved to return to this guide. Closing the browser clears the list.</p>
+<a href="about:keys">Next   /   Keyboard shortcuts</a>
+"""
+    } else if text.Equal(target, b"about:keys") {
+        article = """
+<title>Shortcuts</title></head><body>
+<p class="section">02    /    MÈO FIELD GUIDE</p>
+<h1>Keyboard shortcuts</h1>
+<h2>Tabs and navigation</h2>
+<table>
+<tr><td>Ctrl + L</td><td>Edit the address. Enter opens it.</td></tr>
+<tr><td>Ctrl + T   /   Ctrl + W</td><td>Open or close a tab</td></tr>
+<tr><td>Ctrl + Tab   /   Ctrl + 1 to 4</td><td>Switch to the next tab or a numbered tab</td></tr>
+<tr><td>Alt + Left   /   Alt + Right</td><td>Go back or forward</td></tr>
+<tr><td>Ctrl + R   /   F5</td><td>Reload this page</td></tr>
+<tr><td>Ctrl + D   /   Ctrl + B</td><td>Toggle a bookmark or open Saved</td></tr>
+</table>
+<h2>Explore a document</h2>
+<table>
+<tr><td>Tab   /   Enter</td><td>Focus the next control or activate it</td></tr>
+<tr><td>Ctrl + F</td><td>Find an element by name or role</td></tr>
+<tr><td>Enter in search</td><td>Reveal the next match</td></tr>
+<tr><td>Up   /   Down</td><td>Scroll a few lines</td></tr>
+<tr><td>Page Up   /   Page Down</td><td>Scroll by most of a screen</td></tr>
+<tr><td>Home   /   End</td><td>Jump to the start or end</td></tr>
+<tr><td>Esc</td><td>Clear the active mode or exit the window</td></tr>
+</table>
+<a href="about:lab">Next   /   Agent playground</a>
+"""
+    } else if text.Equal(target, b"about:lab") {
+        article = """
+<title>Agent playground</title></head><body>
+<p class="section">03    /    MÈO FIELD GUIDE</p>
+<h1>Agent playground</h1>
+<p>Pick a destination. Watch the text change in Reader. Switch back to Elements to see the same controls by reference.</p>
+<div class="choices">
+<button onclick="document.getElementById('route').textContent = 'Destination set to the Moon'">Moon</button>
+<button onclick="document.getElementById('route').textContent = 'Destination set to Mars'">Mars</button>
+<button onclick="document.getElementById('route').textContent = 'Destination set to Saturn'">Saturn</button>
+</div>
+<p id="route">Waiting for a destination</p>
+<table>
+<tr><th>Destination</th><th>Landing site</th></tr>
+<tr><td>Moon</td><td>Sea of Tranquility</td></tr>
+<tr><td>Mars</td><td>Gale Crater</td></tr>
+<tr><td>Saturn</td><td>Orbit only</td></tr>
+</table>
+<h2>Hand the controls to an agent</h2>
+<p>Start Mèo with MCP and --allow-mutate. Ask your agent to read get_a11y_tree, click the button named Mars, then read get_page_text. You can see the change here.</p>
+<p>Try extract_tables to read the destinations as data. A click can run a page handler, even when direct script evaluation is off.</p>
+<a href="about:guide">Read how a page works</a>
+"""
+    } else {
+        return false
+    }
+    if !b.Append("""
+<html><head><style>
+body { padding: 48px; background: #111126; color: #d9d8ed; }
+.section, th { color: #ffb767; }
+h1 { font-size: 40px; margin: 8px; color: #fff2d8; }
+h2 { font-size: 24px; margin: 12px; color: #cbbdff; }
+p { margin: 10px; }
+td, th { padding: 10px; border: 1px solid #393955; background: #1c1c38; }
+tr { gap: 0px; }
+.choices { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; }
+button { background: #ffb767; color: #14142c; padding: 14px; }
+a { display: block; padding: 12px; margin: 8px; color: #cbbdff; background: #202044; }
+#route { color: #77e6cb; padding: 10px; }
+</style>
+""") || !b.Append(article) || !b.Append("<a href='about:meo'>Back to Mèo</a></body></html>") {
+        return false
+    }
+    return loadHtml(origin, page[..b.count], scratch)
+}

@@ -1,0 +1,136 @@
+pkg meo.protocol
+
+import std.text
+
+func mergeReference(base_url: []u8, location: []u8, mut out: []mut u8) -> usize {
+    if location.len == 0 || location.len > out.len {
+        return 0
+    }
+    if (location.len >= 7 && eqAsciiCI(location[0..7], b"http://")) || (location.len >= 8 && eqAsciiCI(location[0..8], b"https://")) {
+        return text.Put(out, 0, location)
+    }
+    // A colon before the first delimiter declares a different scheme.
+    for i in 0..location.len {
+        let ch = location[i]
+        if ch == 47u8 || ch == 63u8 || ch == 35u8 {
+            break
+        }
+        if ch == 58u8 {
+            return 0
+        }
+    }
+    var bp: UrlParts
+    if !ParseUrl(base_url, &mut bp) {
+        return 0
+    }
+    let originEnd = bp.path_off
+    // Network-path (scheme-relative) reference: //host/path
+    if location.len >= 2 && location[0] == 47u8 && location[1] == 47u8 {
+        if bp.scheme_len + 1 + location.len > out.len {
+            return 0
+        }
+        var n = text.Put(out, 0, base_url[bp.scheme_off..bp.scheme_off + bp.scheme_len])
+        n = text.Put(out, n, b":")
+        return text.Put(out, n, location)
+    }
+    // Root-relative path: /path
+    if location[0] == 47u8 {
+        if originEnd + location.len > out.len {
+            return 0
+        }
+        let n = text.Put(out, 0, base_url[0..originEnd])
+        return text.Put(out, n, location)
+    }
+    // Strip existing query and fragment from base_url for query-only and relative resolution.
+    var baseNoFrag = base_url.len
+    var baseNoQuery = base_url.len
+    var k = originEnd
+    while k < base_url.len {
+        if base_url[k] == 35u8 && baseNoFrag == base_url.len {
+            baseNoFrag = k
+            if baseNoQuery == base_url.len {
+                baseNoQuery = k
+            }
+            break
+        }
+        if base_url[k] == 63u8 && baseNoQuery == base_url.len {
+            baseNoQuery = k
+        }
+        k += 1
+    }
+    if location[0] == 35u8 {
+        if baseNoFrag + location.len > out.len {
+            return 0
+        }
+        let n = text.Put(out, 0, base_url[0..baseNoFrag])
+        return text.Put(out, n, location)
+    }
+    // Query-only reference: ?query
+    if location[0] == 63u8 {
+        if baseNoQuery + location.len > out.len {
+            return 0
+        }
+        let n = text.Put(out, 0, base_url[0..baseNoQuery])
+        return text.Put(out, n, location)
+    }
+    // Relative path against directory of base_url (with query/fragment stripped).
+    var slash = baseNoQuery
+    while slash > originEnd && base_url[slash - 1] != 47u8 {
+        slash -= 1
+    }
+    if slash + location.len > out.len || (slash == originEnd && slash + 1 + location.len > out.len) {
+        return 0
+    }
+    var n = text.Put(out, 0, base_url[0..slash])
+    if n == originEnd || out[n - 1] != 47u8 {
+        n = text.Put(out, n, b"/")
+    }
+    return text.Put(out, n, location)
+}
+
+// Remove literal dot segments from the merged path only. Preserve repeated
+// slashes, percent escapes, query and fragment bytes.
+func ResolveRedirect(base_url: []u8, location: []u8, mut out: []mut u8) -> usize {
+    var merged: [4096]u8
+    let n = mergeReference(base_url, location, merged[..])
+    var parts: UrlParts
+    if n == 0 || !ParseUrl(merged[0..n], &mut parts) || parts.host_len == 0 {
+        return 0
+    }
+    let start = parts.path_off
+    var pos = start
+    var end = start
+    while pos < n && merged[pos] == 47u8 {
+        var next = pos + 1
+        while next < n && merged[next] != 47u8 && merged[next] != 63u8 && merged[next] != 35u8 {
+            next += 1
+        }
+        let segment = merged[pos + 1..next]
+        let parent = text.Equal(segment, b"..")
+        if parent || text.Equal(segment, b".") {
+            if parent {
+                while end > start {
+                    end -= 1
+                    if merged[end] == 47u8 {
+                        break
+                    }
+                }
+            }
+            if next == n || merged[next] != 47u8 {
+                merged[end] = 47u8
+                end += 1
+            }
+        } else {
+            for i in pos..next {
+                merged[end] = merged[i]
+                end += 1
+            }
+        }
+        pos = next
+    }
+    if end + n - pos > out.len {
+        return 0
+    }
+    let p = text.Put(out, 0, merged[0..end])
+    return text.Put(out, p, merged[pos..n])
+}

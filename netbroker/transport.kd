@@ -1,0 +1,83 @@
+pkg meo.netbroker
+
+import (
+    meo.protocol
+    std.https
+    std.tls
+    std.text
+)
+
+// The supervisor supplies public trust anchors and resolver addresses at
+// startup. Neither lookup nor the handshake needs a filesystem in this cell.
+struct Transport {
+    roots: []u8,
+    resolvers: []u8,
+}
+
+func dialHost(config: &Transport, host: []u8, port: u16, local: bool) -> i32 uses /net:rw, /rand:ro {
+    var list: https.Addresses
+    var ip: [4]u8
+    if https.dotted(host, &mut ip) {
+        https.add(&mut list, ip[..])
+    } else if protocol.eqAsciiCI(host, b"localhost") {
+        let loop: [4]u8 = [127u8, 0u8, 0u8, 1u8]
+        https.add(&mut list, loop[..])
+    } else {
+        for ch in host {
+            if !(ch >= 48u8 && ch <= 57u8) && !(ch >= 65u8 && ch <= 90u8) && !(ch >= 97u8 && ch <= 122u8) && ch != 46u8 && ch != 45u8 {
+                return -1
+            }
+        }
+        var id: [2]u8
+        if tls.Random(id[..]).err != 0 {
+            return -1
+        }
+        var question: [300]u8
+        let n = https.question(host, id[..], &mut question)
+        var pos: usize
+        while pos < config.resolvers.len {
+            let line = https.line(config.resolvers, &mut pos)
+            var at: usize
+            if text.Equal(https.word(line, &mut at), b"nameserver") && https.ask(https.word(line, &mut at), question[0..n], &mut list) {
+                break
+            }
+        }
+    }
+    // Dial the exact address that passed the policy, with no second lookup.
+    for i in 0..list.n / 4 {
+        let addr = list.b[i * 4..i * 4 + 4]
+        if !local && protocol.IsPrivateOrMetaIPv4(addr[0], addr[1], addr[2], addr[3]) {
+            continue
+        }
+        var buf: [32]u8
+        let peer = format(buf[..], "{}.{}.{}.{}:{}", addr[0], addr[1], addr[2], addr[3], port) ?? ""
+        let fd = net.dial_timeout(peer, 4000)
+        if fd.err == 0 {
+            return fd.val
+        }
+    }
+    return -1
+}
+
+// Drive std.tls's record API with the broker's supplied CA bundle. The
+// higher-level Connect entry point declares /fs:ro, which this worker lacks.
+func handshake(c: &mut tls.Conn, fd: i32, host: []u8, roots: []u8) -> bool uses /net:rw, /clock:ro, /rand:ro {
+    var seed: [128]u8
+    if roots.len == 0 || tls.Random(seed[..]).err != 0 {
+        return false
+    }
+    c.timeout = 6000u32
+    let until = clock.mono_ns() + 6000000000u64
+    let now = (clock.wall_ns() / 1000000000u64) as i64
+    let start = tls.StartHybrid(c, host, roots, now, seed[0..32], seed[32..64], seed[64..96], seed[96..128], true)
+    tls.wipe(seed[..])
+    if start.err != 0 || tls.flush(c, fd, until).err != 0 {
+        return false
+    }
+    while !tls.IsOpen(c) {
+        if tls.receive(c, fd, until).err != 0 {
+            return false
+        }
+    }
+    return tls.flush(c, fd, until).err == 0
+}

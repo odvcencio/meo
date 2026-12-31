@@ -1,0 +1,120 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.plan9
+    std.text
+)
+
+test "WebMCP enforces capability envelope outside the LLM" {
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    var errMsg: []u8 = b""
+    // Read-only tools pass by default.
+    assert(ParseToolCall(&p, b"{\"name\":\"get_a11y_tree\"}", &mut act, &mut errMsg) == MCP_OK && act.kind == ACT_GET_A11Y)
+    // Mutations and scripts are denied by default.
+    assert(ParseToolCall(&p, b"{\"name\":\"click\",\"arguments\":{\"ref\":\"e1\"}}", &mut act, &mut errMsg) == MCP_ERR_DENIED)
+    assert(ParseToolCall(&p, b"{\"name\":\"eval_script\",\"arguments\":{\"code\":\"let x = 1\"}}", &mut act, &mut errMsg) == MCP_ERR_DENIED)
+    // Disallowed private/localhost navigation denied by default.
+    assert(ParseToolCall(&p, b"{\"name\":\"navigate\",\"arguments\":{\"url\":\"http://127.0.0.1:8080/\"}}", &mut act, &mut errMsg) == MCP_ERR_DENIED)
+    // Grant allow_mutate + allow_script -> allowed.
+    p.allow_mutate = true
+    p.allow_script = true
+    assert(ParseToolCall(&p, b"{\"name\":\"click\",\"arguments\":{\"ref\":\"e3\"}}", &mut act, &mut errMsg) == MCP_OK && act.ref_id == 3u32)
+    assert(ParseToolCall(&p, b"{\"name\":\"type_text\",\"arguments\":{\"ref\":\"e2\",\"text\":\"hello\"}}", &mut act, &mut errMsg) == MCP_OK && text.Equal(act.arg_buf[0..act.arg_len], b"hello"))
+}
+
+test "9P2000.L control tree resolves /tabs/0 files" {
+    let qTabs = LookupQid(Q_ROOT, b"tabs")
+    assert(qTabs == Q_TABS && IsDirQid(qTabs))
+    let q0 = LookupQid(qTabs, b"0")
+    assert(q0 == Q_TAB0 && IsDirQid(q0))
+    assert(LookupQid(q0, b"url") == Q_URL)
+    assert(LookupQid(q0, b"a11y") == Q_A11Y)
+    assert(LookupQid(q0, b"markdown") == Q_MARKDOWN)
+    assert(LookupQid(q0, b"policy") == Q_POLICY)
+    assert(LookupQid(q0, b"nonexistent") == 0u64)
+}
+
+test "9P2000.L session isolates concurrent fids and negotiates msize" {
+    var sess: P9Session
+    InitP9Session(&mut sess)
+    var req: [512]u8
+    var resp: [2048]u8
+    // Negotiate msize = 1024.
+    let vn = plan9.EncodeTversion(req[..], 1u16, 1024u32, b"9P2000.L").val
+    let vrn = Handle9PFrame(&mut sess, req[0..vn], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..])
+    assert(vrn > 0 && sess.msize == 1024u32)
+    // Attach fid=1 -> Q_ROOT.
+    let an = plan9.EncodeTattach(req[..], 2u16, 1u32, plan9.P9_NOFID, b"agent", b"", 0u32).val
+    assert(Handle9PFrame(&mut sess, req[0..an], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..]) > 0)
+    // Walk fid=2 -> /tabs/0/url and fid=3 -> /tabs/0/policy.
+    let urlNames: [3]str = ["tabs", "0", "url"]
+    let wn1 = plan9.EncodeTwalk(req[..], 3u16, 1u32, 2u32, urlNames[..]).val
+    assert(Handle9PFrame(&mut sess, req[0..wn1], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..]) > 0)
+    let polNames: [3]str = ["tabs", "0", "policy"]
+    let wn2 = plan9.EncodeTwalk(req[..], 4u16, 1u32, 3u32, polNames[..]).val
+    assert(Handle9PFrame(&mut sess, req[0..wn2], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..]) > 0)
+    // Read fid=2 after fid=3 was walked — must still return URL, not policy.
+    let rn1 = plan9.EncodeTread(req[..], 5u16, 2u32, 0u64, 512u32).val
+    let rr1 = Handle9PFrame(&mut sess, req[0..rn1], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..])
+    let d1 = plan9.DecodeRread(resp[0..rr1]).val
+    assert(text.Equal(d1, b"https://example.com/"))
+    // Read fid=3 — must return policy JSON.
+    let rn2 = plan9.EncodeTread(req[..], 6u16, 3u32, 0u64, 512u32).val
+    let rr2 = Handle9PFrame(&mut sess, req[0..rn2], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..])
+    let d2 = plan9.DecodeRread(resp[0..rr2]).val
+    assert(text.Equal(d2, b"{\"p\":1}"))
+    // Clunk fid=2 and confirm read returns Rlerror (EBADF).
+    let cn = plan9.EncodeTclunk(req[..], 7u16, 2u32).val
+    assert(Handle9PFrame(&mut sess, req[0..cn], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..]) > 0)
+    let rn3 = plan9.EncodeTread(req[..], 8u16, 2u32, 0u64, 512u32).val
+    let rr3 = Handle9PFrame(&mut sess, req[0..rn3], b"https://example.com/", b"ax", b"md", b"{\"p\":1}", resp[..])
+    assert(rr3 > 0 && plan9.ParseHeader(resp[0..rr3]).val.msg_type == plan9.P9_RLERROR)
+}
+
+test "JSON-RPC matches exact fields, decodes escaped arguments and preserves request IDs" {
+    var req: Request
+    let input = """
+{"jsonrpc":"2.0","id":"ab-7","method":"tools/call","name":"click","params":{"name":"type_text","arguments":{"ref":"e3","text":"tools/list\\n\\u0041"}}}
+""".bytes()
+    assert(ParseRequest(input, &mut req) == 0)
+    assert(req.method == RPC_TOOL && !req.legacy && !req.notification)
+    var policy = protocol.DefaultPolicy()
+    policy.allow_mutate = true
+    var act: ToolAction
+    var err: []u8 = b""
+    assert(ParseToolCall(&policy, req.params, &mut act, &mut err) == MCP_OK)
+    assert(act.kind == ACT_TYPE && text.Equal(act.arg_buf[0..act.arg_len], b"tools/list\nA"))
+    var buf: [1024]u8
+    let n = RpcResult(&req, b"{\"ok\":true}", buf[..])
+    assert(str.contains(buf[0..n].as_str(), "\"id\":\"ab-7\""))
+    assert(validObject(buf[0..n]))
+    assert(ParseRequest(b"{\"id\":37,\"jsonrpc\":\"2.0\",\"method\":\"unknown\"}", &mut req) == -32601)
+    assert(text.Equal(req.id, b"37"))
+    assert(ParseRequest(b"{\"method\":\"tools/list\"}x", &mut req) == -32700)
+    assert(ParseRequest(b"{\"method\":\"ping\",\"jsonrpc\":\"2.0\"}", &mut req) == 0)
+    assert(RpcResult(&req, b"{}", buf[..]) == 0)
+}
+
+test "9P act writes require the right fid, policy, offset and mutation tool" {
+    var sess: P9Session
+    InitP9Session(&mut sess)
+    assert(p9BindFid(&mut sess, 7u32, Q_ACT))
+    assert(p9BindFid(&mut sess, 8u32, Q_URL))
+    var policy = protocol.DefaultPolicy()
+    var req: [512]u8
+    var act: ToolAction
+    let body = b"{\"name\":\"click\",\"arguments\":{\"ref\":\"e9\"}}"
+    let n = plan9.EncodeTwrite(req[..], 1u16, 7u32, 0u64, body).val
+    assert(ParseWrite(&sess, req[0..n], &policy, &mut act).is_none())
+    policy.allow_mutate = true
+    assert(ParseWrite(&sess, req[0..n], &policy, &mut act).is_some())
+    let wrong = plan9.EncodeTwrite(req[..], 2u16, 8u32, 0u64, body).val
+    assert(ParseWrite(&sess, req[0..wrong], &policy, &mut act).is_none())
+    let offset = plan9.EncodeTwrite(req[..], 3u16, 7u32, 1u64, body).val
+    assert(ParseWrite(&sess, req[0..offset], &policy, &mut act).is_none())
+    policy.allow_script = true
+    let other = plan9.EncodeTwrite(req[..], 4u16, 7u32, 0u64, b"{\"name\":\"eval_script\",\"arguments\":{\"code\":\"let n = 1\"}}").val
+    assert(ParseWrite(&sess, req[0..other], &policy, &mut act).is_none())
+}

@@ -1,0 +1,191 @@
+// Kuda TrueType outlines and a bounded, lazily filled coverage cache.
+// Only the supervisor sees trusted local typefaces.
+pkg meo.compositor
+
+import (
+    meo.protocol
+    std.textlayout
+)
+
+struct Face {
+    data: []u8,
+    font: textlayout.FontFace,
+}
+
+struct Glyph {
+    key: usize,
+    width: i32,
+    height: i32,
+    mask: [5184]u8,
+}
+
+var faces: [2]Face
+
+var cache: [768]Glyph
+
+func LoadFonts() uses /fs:ro {
+    let paths = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+    for i in 0..2 {
+        let f = fs.mmap_ro(paths[i])
+        if f.err != 0 {
+            return
+        }
+        let parsed = textlayout.ParseFont(f.val)
+        if parsed.err != 0 {
+            fs.munmap(f.val)
+            return
+        }
+        faces[i].data = f.val
+        faces[i].font = parsed.face
+    }
+    for i in 0..2 {
+        for sc in 1..7 {
+            let row = protocol.FontRow(sc as u8, i == 1)
+            for cp in 0..256 {
+                let gid = textlayout.LookupGlyph(&faces[i].font, faces[i].data, cp as u32)
+                let em = textlayout.GlyphAdvanceEm(&faces[i].font, faces[i].data, gid)
+                let advance = (em * (protocol.FontSize(sc as u8) as f64) + 0.5) as i32
+                if advance > 0 && advance < 72 {
+                    protocol.advances[row + cp] = advance as u8
+                } else {
+                    protocol.advances[row + cp] = 8u8
+                }
+            }
+        }
+    }
+}
+
+func CloseFonts() uses /fs:ro {
+    for i in 0..2 {
+        if faces[i].data.len > 0 {
+            fs.munmap(faces[i].data)
+        }
+    }
+}
+
+// Sort contour crossings at four vertical samples per pixel. Accumulate
+// horizontal coverage at quarter-pixel resolution inside each span.
+func rasterGlyph(g: &mut Glyph, face: &Face, cp: u32, size: i32) {
+    var pts: [1024]textlayout.OutlinePoint
+    var contours: [64]textlayout.OutlineContour
+    let gid = textlayout.LookupGlyph(&face.font, face.data, cp)
+    let scale = (size as f64) / (face.font.units_per_em as f64)
+    let shape = textlayout.ExtractGlyphOutline(&face.font, face.data, gid, scale, 5, pts[..], contours[..])
+    g.width = 0i32
+    g.height = 0i32
+    if shape.err != 0 || shape.empty {
+        return
+    }
+    let baseline = size + 1i32
+    let w = size + 8i32
+    let h = size + size / 4i32 + 2i32
+    g.width = w
+    g.height = h
+    for i in 0..((w * h) as usize) {
+        g.mask[i] = 0u8
+    }
+    var crosses: [128]i32
+    var sy: i32
+    while sy < h * 4i32 {
+        let y = (baseline as f64) - ((sy as f64) + 0.5) / 4.0
+        var count: usize
+        for k in 0..(shape.contour_count as usize) {
+            let first = contours[k].start as usize
+            let end = first + (contours[k].count as usize)
+            if first >= end || end > pts.len {
+                continue
+            }
+            var a = pts[end - 1]
+            for j in first..end {
+                let b = pts[j]
+                if (a.y > y) != (b.y > y) && count < crosses.len {
+                    let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)
+                    let ix = ((x + 3.0) * 4.0 + 0.5) as i32
+                    var z = count
+                    while z > 0 && crosses[z - 1] > ix {
+                        crosses[z] = crosses[z - 1]
+                        z -= 1
+                    }
+                    crosses[z] = ix
+                    count += 1
+                }
+                a = b
+            }
+        }
+        var k: usize
+        while k + 1 < count {
+            var x = crosses[k]
+            if x < 0i32 {
+                x = 0i32
+            }
+            while x < crosses[k + 1] && x < w * 4i32 {
+                g.mask[((sy / 4i32) * w + x / 4i32) as usize] += 1u8
+                x += 1i32
+            }
+            k += 2
+        }
+        sy += 1i32
+    }
+}
+
+func mix(bg: u32, fg: u32, a: u32) -> u32 {
+    let b = 16u32 - a
+    let rb = ((bg & 0xff00ffu32) * b + (fg & 0xff00ffu32) * a) >> 4u32
+    let green = ((bg & 0xff00u32) * b + (fg & 0xff00u32) * a) >> 4u32
+    return (rb & 0xff00ffu32) | (green & 0xff00u32)
+}
+
+func drawGlyph(fb: &mut Framebuffer, x: i32, y: i32, g: &Glyph, color: u32) {
+    var row: i32
+    while row < g.height {
+        let py = y + row
+        if py >= 0i32 && py < (fb.h as i32) {
+            var col: i32
+            while col < g.width {
+                let px = x + col - 3i32
+                let a = g.mask[(row * g.width + col) as usize]
+                if a > 0u8 && px >= 0i32 && px < (fb.w as i32) {
+                    let idx = (py as usize) * fb.w + (px as usize)
+                    fb.pixels[idx] = mix(fb.pixels[idx], color, a as u32)
+                }
+                col += 1i32
+            }
+        }
+        row += 1i32
+    }
+}
+
+func Label(fb: &mut Framebuffer, x: i32, y: i32, width: i32, sc: u8, bold: bool, color: u32, s: []u8) {
+    if width <= 0i32 || s.len == 0 {
+        return
+    }
+    if protocol.advances[32] == 0u8 {
+        let n = protocol.Fit(s, width, 1u8, bold)
+        drawTextRun(fb, x, y, width, 1i32, bold, false, color, s[..n])
+        return
+    }
+    let weight: usize = if bold {
+        1
+    } else {
+        0
+    }
+    var pos: usize
+    var cursor = x
+    while pos < s.len {
+        let cp = protocol.ReadChar(s, &mut pos)
+        let advance = protocol.Advance(cp, sc, bold)
+        if cursor + advance > x + width {
+            break
+        }
+        if cp != 32u32 {
+            let key = (cp as usize) * 16 + (sc as usize) + weight * 8
+            let slot = ((cp as usize) + ((sc as usize) * 113) + weight * 347) % cache.len
+            if cache[slot].key != key {
+                rasterGlyph(&mut cache[slot], &faces[weight], cp, protocol.FontSize(sc))
+                cache[slot].key = key
+            }
+            drawGlyph(fb, cursor, y, &cache[slot], color)
+        }
+        cursor += advance
+    }
+}

@@ -1,0 +1,199 @@
+pkg main
+
+import (
+    meo.compositor
+    meo.protocol
+    std.cell
+    std.text
+)
+
+// The active handle is borrowed by all transports. Park inactive handles
+// without copying DOMs, scripts or input contents back into the supervisor.
+var desk: compositor.Browser
+
+var parked: [4]cell.CellHandle
+
+var surface: compositor.Framebuffer
+
+var lensData: [131072]u8
+
+func closeParked() uses /proc:exec {
+    for i in 0..parked.len {
+        cell.Close(&mut parked[i])
+    }
+}
+
+func resetPanel() {
+    compositor.resetView(&mut desk)
+}
+
+func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) {
+    if idx != desk.active {
+        parked[desk.active] = *origin
+        * origin = parked[idx]
+        parked[idx].owned = false
+        desk.active = idx
+    }
+    * urlLen = text.Put(url[..], 0, compositor.Current(&desk))
+    resetPanel()
+}
+
+func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /fs:ro, /proc:exec {
+    if desk.count >= desk.tabs.len {
+        desk.note = "Four tabs open. Close one to make room."
+        return false
+    }
+    var path: [512]u8
+    let n = resolveSibling("meo-origin", path[..])
+    if n == 0 || n > path.len {
+        return false
+    }
+    var empty: [0]str
+    let cfg = cell.CellConfig.{ binary_path: path[..n].as_str(), argv_name: "meo-origin", args: empty[..], allow_net: false, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 60u64, nofile: 32u64, shm_fd: -1, ro_paths: empty[..], rw_paths: empty[..] }
+    var h = cell.Spawn(cfg)
+    if h.err != 0 {
+        desk.note = "Cannot open an isolated renderer"
+        return false
+    }
+    var status: [256]u8
+    if ipcCall(&mut h.val, protocol.OP_METRICS, 0u8, protocol.advances[..], status[..]).is_none() || !loadHome(&mut h.val, status[..]) {
+        cell.Close(&mut h.val)
+        return false
+    }
+    let slot = desk.count
+    desk.count += 1
+    parked[slot] = h.val
+    desk.tabs[slot].index = 0
+    desk.tabs[slot].count = 0
+    desk.tabs[slot].titleLen = 0
+    compositor.WriteAddress(&mut desk.tabs[slot].entries[0], b"about:meo")
+    desk.tabs[slot].count = 1
+    activate(slot, origin, url, urlLen)
+    return true
+}
+
+func closeTab(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) uses /proc:exec {
+    if idx == desk.active {
+        let other = if idx > 0 {
+            idx - 1
+        } else {
+            1
+        }
+        activate(other, origin, url, urlLen)
+    }
+    cell.Close(&mut parked[idx])
+    for i in idx + 1..desk.count {
+        desk.tabs[i - 1] = desk.tabs[i]
+        parked[i - 1] = parked[i]
+    }
+    desk.count -= 1
+    parked[desk.count].owned = false
+    if desk.active > idx {
+        desk.active -= 1
+    }
+}
+
+func addressTarget(raw: []u8, mut out: []mut u8) -> usize {
+    let input = text.TrimAscii(raw)
+    if input.len == 0 {
+        return 0
+    }
+    var p: usize
+    if !str.starts_with(input.as_str(), "about:") && text.Find(input, b"://").is_none() {
+        p = text.Put(out, 0, b"https://")
+    }
+    if p + input.len > out.len {
+        return 0
+    }
+    return text.Put(out, p, input)
+}
+
+func readLens(origin: &mut cell.CellHandle) -> bool uses /proc:exec {
+    let data = ipcCall(origin, protocol.OP_PAGE_INFO, 0u8, b"", lensData[..])
+    if data.is_none() || !protocol.DecodeLens(data.val, &mut desk.lens) {
+        return false
+    }
+    let md = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 0u8, b"", desk.reader[..])
+    desk.readerLen = 0
+    if md.is_some() {
+        desk.readerLen = md.val.len
+    }
+    compositor.UpdateLens(&mut desk)
+    return true
+}
+
+func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /fs:ro, /proc:exec {
+    var payload: [8]u8
+    if action == compositor.ADD {
+        let _new = newTab(origin, url, urlLen)
+    } else if action == compositor.SELECT {
+        activate(desk.selected, origin, url, urlLen)
+    } else if action == compositor.CLOSE {
+        closeTab(desk.selected, origin, url, urlLen)
+    } else if action == compositor.CLICK {
+        protocol.PutI32Le(payload[..], 0, desk.mx)
+        protocol.PutI32Le(payload[..], 4, desk.my - compositor.TOP)
+        let _hit = interact(protocol.OP_POINTER, payload[..], policy, origin, broker, url, urlLen)
+    } else if action == compositor.TYPE {
+        payload[0] = desk.key
+        let _key = interact(protocol.OP_KEY, payload[..1], policy, origin, broker, url, urlLen)
+    } else if action == compositor.SCROLL {
+        protocol.PutI32Le(payload[..], 0, desk.scrollTo)
+        var status: [8]u8
+        let _move = ipcCall(origin, protocol.OP_SCROLL, 0u8, payload[..4], status[..])
+    } else if action == compositor.GO {
+        var target: [2048]u8
+        let n = addressTarget(desk.address.bytes[..desk.address.len], target[..])
+        if n == 0 || !navigate(target[..n], policy, origin, broker, url, urlLen) {
+            desk.note = "Could not open address. Check the URL, network and access policy."
+            desk.editing = true
+            desk.cursor = desk.address.len
+            desk.replace = true
+        }
+    } else if action == compositor.BACK || action == compositor.FORWARD || action == compositor.RELOAD {
+        let t = &mut desk.tabs[desk.active]
+        var idx = t.index
+        if action == compositor.BACK {
+            if idx == 0 {
+                return false
+            }
+            idx -= 1
+        }
+        if action == compositor.FORWARD {
+            if idx + 1 >= t.count {
+                return false
+            }
+            idx += 1
+        }
+        let entry = &t.entries[idx]
+        if loadTarget(entry.bytes[0..entry.len], policy, origin, broker, url, urlLen) {
+            t.index = idx
+            compositor.WriteAddress(&mut t.entries[idx], url[..* urlLen])
+            resetPanel()
+        } else {
+            desk.note = "Could not reload the page. The current tab is unchanged."
+        }
+    }
+    return true
+}
+
+func listTabs(mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"{\"ok\":true,\"tabs\":[")
+    for i in 0..desk.count {
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"id\":")
+        p = text.Byte(out, p, 48u8 + (i as u8))
+        p = text.Put(out, p, if desk.active == i {
+            b",\"active\":true"
+        } else {
+            b",\"active\":false"
+        })
+        p = text.Put(out, p, b",\"url\":\"")
+        let entry = &desk.tabs[i].entries[desk.tabs[i].index]
+        p = protocol.AppendJsonEscaped(out, p, entry.bytes[0..entry.len])
+        p = text.Put(out, p, b"\"}")
+    }
+    return text.Put(out, p, b"]}")
+}

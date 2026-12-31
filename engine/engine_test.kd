@@ -1,0 +1,169 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "HTML parse, CSS cascade, Flex/Grid layout, A11y, Paint, and Script" {
+    let html = """
+<html><head><title>meo demo</title>
+<style>
+.card { background: #1e293b; border: 1px solid #38bdf8; padding: 12px; margin: 8px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+</style></head>
+<body>
+  <h1>meo Browser</h1>
+  <div class="grid">
+    <div class="card"><p>Alpha Andromedae</p><button id="inc">Count: 0</button></div>
+    <div class="card"><input id="q" placeholder="Search..." value="" /></div>
+  </div>
+  <table><tr><th>Cell</th><th>Caps</th></tr><tr><td>origin</td><td>none</td></tr></table>
+</body></html>
+""".bytes()
+    var doc: Document
+    ParseHtml(&mut doc, html)
+    assert(text.Equal(doc.pool[doc.title_off as usize..(doc.title_off + doc.title_len) as usize], b"meo demo"))
+    ApplyStyles(&mut doc)
+    let totalH = Layout(&mut doc, 800i32)
+    assert(totalH > 80i32)
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    assert(ax.count >= 5)
+    var jsonBuf: [4096]u8
+    let jn = protocol.FormatAXNodesJson(ax.nodes[0..ax.count], ax.pool[0..ax.pool_len], jsonBuf[..])
+    assert(str.contains(jsonBuf[0..jn].as_str(), "meo Browser"))
+    assert(str.contains(jsonBuf[0..jn].as_str(), "Count: 0"))
+    var mdBuf: [2048]u8
+    let mn = ExtractMarkdown(&doc, mdBuf[..])
+    assert(str.contains(mdBuf[0..mn].as_str(), "# meo Browser"))
+    var tblBuf: [2048]u8
+    let tn = ExtractTablesJson(&doc, tblBuf[..])
+    assert(str.contains(tblBuf[0..tn].as_str(), "[\"origin\",\"none\"]"))
+    var ps: PaintState
+    var dlBuf: [65536]u8
+    let dn = Paint(&doc, 800i32, 600i32, &mut ps, dlBuf[..])
+    assert(dn > 12)
+    var cnt: usize
+    var poff: usize
+    var plen: usize
+    assert(protocol.ValidateDisplayList(dlBuf[0..dn], &mut cnt, &mut poff, &mut plen))
+    assert(cnt >= 6)
+    // Script evaluation mutates DOM cleanly inside zero-cap engine.
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(EvalScript(&mut st, &mut doc, b"let n = 1; n = n + 2; document.getElementById(\"inc\").textContent = \"Count: \" + n; console.log(n)"))
+    let btn = FindById(&doc, b"inc")
+    assert(btn >= 0i32)
+    var btnTxt: [64]u8
+    let bl = CollectText(&doc, btn, btnTxt[..], 0)
+    assert(text.Equal(btnTxt[0..bl], b"Count: 3"))
+    assert(str.contains(st.console_buf[0..st.console_len].as_str(), "3\n"))
+}
+
+test "Script interpreter aborts when gas limit is exceeded" {
+    var doc: Document
+    NewDocument(&mut doc)
+    var st: ScriptState
+    InitScript(&mut st)
+    st.steps = protocol.MAX_SCRIPT_STEPS
+    assert(!EvalScript(&mut st, &mut doc, b"let x = 1"))
+    assert(st.aborted)
+}
+
+test "Script subtraction is left-associative, tables escape JSON, and long docs clip cleanly" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<table><tr><td>a\"b</td></tr></table>")
+    var tblBuf: [512]u8
+    let tn = ExtractTablesJson(&doc, tblBuf[..])
+    assert(str.contains(tblBuf[0..tn].as_str(), "[\"a\\\"b\"]"))
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(EvalScript(&mut st, &mut doc, b"let d = 10 - 3 - 2; console.log(d)"))
+    assert(str.contains(st.console_buf[0..st.console_len].as_str(), "5\n"))
+    // Build a 260-paragraph document (>8192px tall) and verify Paint + ValidateDisplayList pass.
+    var longHtml: [4096]u8
+    var lp: usize
+    for _i in 0..260 {
+        lp = text.Put(longHtml[..], lp, b"<p>hi</p>")
+    }
+    ParseHtml(&mut doc, longHtml[0..lp])
+    ApplyStyles(&mut doc)
+    let lh = Layout(&mut doc, 800i32)
+    assert(lh > 4000i32)
+    var ps: PaintState
+    var dlBuf: [131072]u8
+    let dn = Paint(&doc, 800i32, 600i32, &mut ps, dlBuf[..])
+    assert(dn > 12)
+    var cnt: usize
+    var poff: usize
+    var plen: usize
+    assert(protocol.ValidateDisplayList(dlBuf[0..dn], &mut cnt, &mut poff, &mut plen))
+}
+
+test "live controls keep their references and retired children disappear" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<div id='old'><table><tr><td>gone</td></tr></table><button id='lost'>old</button></div><input id='q' value='a;+b'><button id='send'>Send</button><p id='status'>pending</p>")
+    ApplyStyles(&mut doc)
+    let _h = Layout(&mut doc, 600i32)
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    let lost = FindById(&doc, b"lost")
+    let send = FindById(&doc, b"send")
+    let oldRef = FocusNext(&ax)
+    assert(FindDomByRef(&ax, oldRef) == lost)
+    let ref = HitTest(&ax, doc.nodes[send as usize].lx, doc.nodes[send as usize].ly)
+    assert(FindDomByRef(&ax, ref) == send)
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(EvalScript(&mut st, &mut doc, b"document.getElementById('old').textContent='new'; document.getElementById('status').textContent='sent; + ' + document.getElementById('q').value"))
+    BuildAXGraph(&doc, &mut ax)
+    assert(FindDomByRef(&ax, ref) == send)
+    assert(FindDomByRef(&ax, oldRef) < 0i32 && FindById(&doc, b"lost") < 0i32)
+    var buf: [512]u8
+    let n = ExtractTablesJson(&doc, buf[..])
+    assert(text.Equal(buf[0..n], b"[]"))
+    let m = ExtractMarkdown(&doc, buf[..])
+    assert(str.contains(buf[0..m].as_str(), "sent; + a;+b"))
+    assert(!EvalScript(&mut st, &mut doc, b"document.getElementById('status').unknown='bad'"))
+}
+
+test "specificity, inline flow, wrapping and clipped SVG use actual document geometry" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>#first{color:#123456}.word{color:red}span{color:blue}</style><p><span class='word' id='first'>one</span><span id='second'>two</span></p><svg height='20'><rect x='2' y='5' width='10' height='30' fill='#fed'/></svg>")
+    ApplyStyles(&mut doc)
+    let h = Layout(&mut doc, 240i32)
+    let a = doc.nodes[FindById(&doc, b"first") as usize]
+    let b = doc.nodes[FindById(&doc, b"second") as usize]
+    assert(a.fg == 0x123456u32 && a.ly == b.ly && a.lx + a.lw < b.lx)
+    assert(lineEnd(b"one word", 0, 48i32, 1u8) == 3)
+    var ps: PaintState
+    var dl: [2048]u8
+    assert(Paint(&doc, 240i32, h, &mut ps, dl[..]) > 0)
+    let rect = ps.cmds[ps.cmd_count - 1]
+    assert(rect.h == 15i32 && rect.color == 0xffeeddu32)
+}
+
+test "incremental typing uses linear space in the bounded document pool" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<input id='query' value=''><p>After</p>")
+    let query = FindById(&doc, b"query")
+    let start = doc.pool_len
+    var typed: [1024]u8
+    for i in 0..typed.len {
+        typed[i] = 65u8
+        assert(SetAttr(&mut doc, query, b"value", typed[0..i + 1]))
+    }
+    assert(doc.pool_len == start + typed.len)
+    let result = GetAttr(&doc, query, b"value")
+    assert(result.is_some() && result.val.len == typed.len)
+}
+
+test "reader keeps adjacent block links on distinct lines" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body><a style='display:block' href='about:guide'>Guide</a><a style='display:block' href='about:keys'>Keys</a></body>")
+    ApplyStyles(&mut doc)
+    var buf: [128]u8
+    let n = ExtractMarkdown(&doc, buf[..])
+    assert(text.Equal(buf[..n], b"Guide\nKeys\n"))
+}

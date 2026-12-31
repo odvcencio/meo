@@ -1,0 +1,347 @@
+// meo.netbroker — bounded HTTP/1.1 & HTTPS (std.tls PQ TLS 1.3) fetcher with
+// redirect-by-redirect SSRF firewalling and optional Vault Cookie injection.
+pkg meo.netbroker
+
+import (
+    meo.protocol
+    std.text
+    std.tls
+)
+
+struct FetchResponse {
+    status: u16,
+    final_url_buf: [2048]u8,
+    final_url_len: usize,
+    body_len: usize,
+}
+
+func parseStatusCode(raw: []u8) -> u16 {
+    var i: usize
+    while i < raw.len && raw[i] != 32u8 && raw[i] != 13u8 && raw[i] != 10u8 {
+        i += 1
+    }
+    while i < raw.len && raw[i] == 32u8 {
+        i += 1
+    }
+    if i + 3 > raw.len {
+        return 0u16
+    }
+    let a = raw[i]
+    let b = raw[i + 1]
+    let c = raw[i + 2]
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 || c < 48u8 || c > 57u8 {
+        return 0u16
+    }
+    return ((a - 48u8) as u16) * 100u16 + ((b - 48u8) as u16) * 10u16 + ((c - 48u8) as u16)
+}
+
+func formatUint(mut dst: []mut u8, at: usize, v: usize) -> usize {
+    var digs: [16]u8
+    var n: usize
+    var x = v
+    while true {
+        digs[n] = (48 + (x % 10)) as u8
+        n += 1
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    var p = at
+    while n > 0 && p < dst.len {
+        n -= 1
+        dst[p] = digs[n]
+        p += 1
+    }
+    return p
+}
+
+func parseDecUsize(raw: []u8) -> ?usize {
+    if raw.len == 0 {
+        return none
+    }
+    var v: usize
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c < 48u8 || c > 57u8 {
+            return none
+        }
+        let d = (c - 48u8) as usize
+        if v > (1073741824 - d) / 10 {
+            return none
+        }
+        v = v * 10 + d
+    }
+    return some(v)
+}
+
+func decodeChunked(src: []u8, limit: usize, mut dst: []mut u8) -> ?usize {
+    var pos: usize
+    var outPos: usize
+    while true {
+        let lineEndOpt = text.Find(src[pos..src.len], b"\r\n")
+        if lineEndOpt.is_none() {
+            return none
+        }
+        let line = src[pos..pos + lineEndOpt.val]
+        pos += lineEndOpt.val + 2
+        var sz: usize
+        var gotHex = false
+        for i in 0..line.len {
+            let c = line[i]
+            if c == 59u8 || c == 32u8 || c == 9u8 {
+                break
+            }
+            var nib: usize
+            if c >= 48u8 && c <= 57u8 {
+                nib = (c - 48u8) as usize
+            } else if c >= 97u8 && c <= 102u8 {
+                nib = (c - 87u8) as usize
+            } else if c >= 65u8 && c <= 70u8 {
+                nib = (c - 55u8) as usize
+            } else {
+                return none
+            }
+            if sz > 16777216 {
+                return none
+            }
+            sz = (sz << 4) | nib
+            gotHex = true
+        }
+        if !gotHex {
+            return none
+        }
+        if sz == 0 {
+            return some(outPos)
+        }
+        if sz > src.len - pos || src.len - (pos + sz) < 2 {
+            return none
+        }
+        if src[pos + sz] != 13u8 || src[pos + sz + 1] != 10u8 {
+            return none
+        }
+        if sz > limit - outPos || sz > dst.len - outPos {
+            return none
+        }
+        let _end = text.Put(dst, outPos, src[pos..pos + sz])
+        outPos += sz
+        pos += sz + 2
+    }
+}
+
+func headerContainsCI(hdrVal: []u8, needle: []u8) -> bool {
+    if needle.len == 0 || needle.len > hdrVal.len {
+        return false
+    }
+    var i: usize
+    while i + needle.len <= hdrVal.len {
+        if protocol.eqAsciiCI(hdrVal[i..i + needle.len], needle) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cookie_hdr: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro {
+    *next_url_len = 0
+    * body_len = 0
+    var parts: protocol.UrlParts
+    if !protocol.ParseUrl(url, &mut parts) {
+        fail protocol.PolicyErr.BadUrl
+    }
+    let scheme = url[parts.scheme_off..parts.scheme_off + parts.scheme_len]
+    let encrypted = protocol.eqAsciiCI(scheme, b"https")
+    if !encrypted && !protocol.eqAsciiCI(scheme, b"http") {
+        fail protocol.PolicyErr.BadScheme
+    }
+    let host = url[parts.host_off..parts.host_off + parts.host_len]
+    var rawPath = if parts.path_len > 0 {
+        url[parts.path_off..parts.path_off + parts.path_len]
+    } else {
+        b"/"
+    }
+    // Strip #fragment from HTTP request target.
+    for fi in 0..rawPath.len {
+        if rawPath[fi] == 35u8 {
+            rawPath = rawPath[0..fi]
+            break
+        }
+    }
+    if host.len > 253 {
+        fail protocol.PolicyErr.BadUrl
+    }
+    let fd = dialHost(config, host, parts.port, local)
+    if fd < 0 {
+        fail protocol.PolicyErr.BadUrl
+    }
+    defer net.close(fd)
+    var conn: tls.Conn
+    defer tls.Clear(&mut conn)
+    if encrypted && !handshake(&mut conn, fd, host, config.roots) {
+        fail protocol.PolicyErr.BadUrl
+    }
+    var req: [4096]u8
+    var rp = text.Put(req[..], 0, b"GET ")
+    if rawPath.len == 0 {
+        rp = text.Put(req[..], rp, b"/")
+    } else if rawPath[0] == 63u8 {
+        rp = text.Put(req[..], rp, b"/")
+        rp = text.Put(req[..], rp, rawPath)
+    } else {
+        rp = text.Put(req[..], rp, rawPath)
+    }
+    rp = text.Put(req[..], rp, b" HTTP/1.1\r\nHost: ")
+    rp = text.Put(req[..], rp, host)
+    if (encrypted && parts.port != 443u16) || (!encrypted && parts.port != 80u16) {
+        rp = text.Put(req[..], rp, b":")
+        rp = formatUint(req[..], rp, parts.port as usize)
+    }
+    rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: text/html,text/plain,*/*\r\nConnection: close\r\n")
+    if cookie_hdr.len > 0 && rp + cookie_hdr.len + 16 < req.len {
+        rp = text.Put(req[..], rp, b"Cookie: ")
+        rp = text.Put(req[..], rp, cookie_hdr)
+        rp = text.Put(req[..], rp, b"\r\n")
+    }
+    rp = text.Put(req[..], rp, b"\r\n")
+    if encrypted && tls.Write(&mut conn, fd, req[..rp]).err != 0 {
+        fail protocol.PolicyErr.BadUrl
+    }
+    var sent: usize
+    while !encrypted && sent < rp {
+        let w = net.write_timeout(fd, req[sent..rp], 5000)
+        if w.err != 0 || w.val == 0 {
+            fail protocol.PolicyErr.BadUrl
+        }
+        sent += w.val
+    }
+    var raw: [262144]u8
+    var total: usize
+    var sawEof = false
+    var expected: usize
+    var headerDone = false
+    while total < raw.len {
+        var count: usize
+        if encrypted {
+            let r = tls.Read(&mut conn, fd, raw[total..raw.len])
+            if r.err != 0 {
+                break
+            }
+            count = r.val
+        } else {
+            let r = net.read_timeout(fd, raw[total..raw.len], 5000)
+            if r.err != 0 {
+                fail protocol.PolicyErr.BadUrl
+            }
+            count = r.val
+        }
+        if count == 0 {
+            sawEof = true
+            break
+        }
+        total += count
+        if !headerDone {
+            let end = text.Find(raw[..total], b"\r\n\r\n")
+            if end.is_some() {
+                headerDone = true
+                let headers = raw[..end.val]
+                let code = parseStatusCode(headers)
+                if code >= 300u16 && code < 400u16 && ExtractHeader(headers, b"location").is_some() {
+                    break
+                }
+                let length = ExtractHeader(headers, b"content-length")
+                if length.is_some() && ExtractHeader(headers, b"transfer-encoding").is_none() {
+                    let size = parseDecUsize(length.val)
+                    if size.is_none() || size.val > raw.len - end.val - 4 {
+                        fail protocol.PolicyErr.BadUrl
+                    }
+                    expected = end.val + 4 + size.val
+                }
+            }
+        }
+        if expected > 0 && total >= expected {
+            break
+        }
+    }
+    if total == 0 {
+        fail protocol.PolicyErr.BadUrl
+    }
+    let resp = raw[0..total]
+    let hdrEndOpt = text.Find(resp, b"\r\n\r\n")
+    if hdrEndOpt.is_none() {
+        fail protocol.PolicyErr.BadUrl
+    }
+    let hdrEnd = hdrEndOpt.val
+    let hdrs = resp[0..hdrEnd]
+    let status = parseStatusCode(hdrs)
+    if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+        let loc = ExtractHeader(hdrs, b"location")
+        if loc.is_some() {
+            *next_url_len = ResolveRedirect(url, loc.val, next_url_out)
+        }
+        return status
+    }
+    let bodyRaw = resp[hdrEnd + 4..total]
+    let limit = if max_body < body_out.len {
+        max_body
+    } else {
+        body_out.len
+    }
+    let teOpt = ExtractHeader(hdrs, b"transfer-encoding")
+    if teOpt.is_some() && headerContainsCI(teOpt.val, b"chunked") {
+        let decOpt = decodeChunked(bodyRaw, limit, body_out)
+        if decOpt.is_none() {
+            fail protocol.PolicyErr.BadUrl
+        }
+        * body_len = decOpt.val
+        return status
+    }
+    let clOpt = ExtractHeader(hdrs, b"content-length")
+    if clOpt.is_some() {
+        let needOpt = parseDecUsize(clOpt.val)
+        if needOpt.is_none() {
+            fail protocol.PolicyErr.BadUrl
+        }
+        let need = needOpt.val
+        if need > limit || bodyRaw.len < need {
+            fail protocol.PolicyErr.BadUrl
+        }
+        let _end = text.Put(body_out, 0, bodyRaw[0..need])
+        * body_len = need
+        return status
+    }
+    if !sawEof || bodyRaw.len > limit {
+        fail protocol.PolicyErr.BadUrl
+    }
+    let _end = text.Put(body_out, 0, bodyRaw)
+    * body_len = bodyRaw.len
+    return status
+}
+
+func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8, cookie_hdr: []u8, mut body_out: []mut u8, resp: &mut FetchResponse) -> void ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro {
+    var cur: [2048]u8
+    var curLen = text.Put(cur[..], 0, start_url)
+    var hops: usize
+    while true {
+        let _parts = CheckFetchUrl(policy, cur[0..curLen])?
+        var nextBuf: [2048]u8
+        var nextLen: usize
+        var bodyLen: usize
+        let status = FetchHttpOnce(config, policy.allow_local, cur[0..curLen], cookie_hdr, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen)?
+        if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+            if nextLen == 0 || hops >= policy.max_redirects {
+                fail protocol.PolicyErr.TooManyRedirects
+            }
+            if protocol.eqAsciiCI(cur[0.._parts.scheme_len], b"https") && (nextLen < 8 || !protocol.eqAsciiCI(nextBuf[..8], b"https://")) {
+                fail protocol.PolicyErr.BadScheme
+            }
+            curLen = text.Put(cur[..], 0, nextBuf[0..nextLen])
+            hops += 1
+            continue
+        }
+        resp.status = status
+        resp.final_url_len = text.Put(resp.final_url_buf[..], 0, cur[0..curLen])
+        resp.body_len = bodyLen
+        return
+    }
+}

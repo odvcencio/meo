@@ -1,0 +1,138 @@
+// meo.vault — origin-scoped cookie & token vault encrypted with ChaCha20-Poly1305.
+// Runs exclusively inside sealed cmd/meo-vault (zero /net, scoped /fs dir only).
+pkg meo.vault
+
+import (
+    meo.protocol
+    std.aead
+    std.text
+)
+
+const MAX_COOKIES: usize = 64
+
+struct CookieEntry {
+    used: bool,
+    secure: bool,
+    http_only: bool,
+    origin_buf: [128]u8,
+    origin_len: usize,
+    name_buf: [64]u8,
+    name_len: usize,
+    val_buf: [256]u8,
+    val_len: usize,
+}
+
+struct VaultStore {
+    key: [32]u8,
+    nonce_seq: u64,
+    count: usize,
+    entries: [64]CookieEntry,
+}
+
+func Init(key: [32]u8) -> VaultStore {
+    var empty: [64]CookieEntry
+    return VaultStore.{ key: key, nonce_seq: 1u64, count: 0, entries: empty }
+}
+
+func Set(v: &mut VaultStore, origin: []u8, name: []u8, val: []u8, secure: bool, http_only: bool) -> bool {
+    if origin.len == 0 || origin.len > 128 || name.len == 0 || name.len > 64 || val.len > 256 {
+        return false
+    }
+    var slot: usize = MAX_COOKIES
+    for i in 0..MAX_COOKIES {
+        if v.entries[i].used && protocol.eqAsciiCI(v.entries[i].origin_buf[0..v.entries[i].origin_len], origin) && text.Equal(v.entries[i].name_buf[0..v.entries[i].name_len], name) {
+            slot = i
+            break
+        }
+        if !v.entries[i].used && slot == MAX_COOKIES {
+            slot = i
+        }
+    }
+    if slot >= MAX_COOKIES {
+        return false
+    }
+    if !v.entries[slot].used {
+        v.count += 1
+    }
+    v.entries[slot].used = true
+    v.entries[slot].secure = secure
+    v.entries[slot].http_only = http_only
+    v.entries[slot].origin_len = text.Put(v.entries[slot].origin_buf[..], 0, origin)
+    v.entries[slot].name_len = text.Put(v.entries[slot].name_buf[..], 0, name)
+    v.entries[slot].val_len = text.Put(v.entries[slot].val_buf[..], 0, val)
+    return true
+}
+
+// Format Cookie header strictly for the matching origin. Refuses cross-origin
+// reads and suppresses Secure cookies on non-HTTPS requests.
+func FormatCookieHeader(v: &VaultStore, origin: []u8, is_https: bool, mut out: []mut u8) -> usize {
+    if origin.len == 0 {
+        return 0
+    }
+    var p: usize
+    for i in 0..MAX_COOKIES {
+        let e = v.entries[i]
+        if !e.used {
+            continue
+        }
+        if !protocol.eqAsciiCI(e.origin_buf[0..e.origin_len], origin) {
+            continue
+        }
+        if e.secure && !is_https {
+            continue
+        }
+        let need = e.name_len + 1 + e.val_len + 2
+        if p + need > out.len {
+            break
+        }
+        if p > 0 {
+            p = text.Put(out, p, b"; ")
+        }
+        p = text.Put(out, p, e.name_buf[0..e.name_len])
+        p = text.Put(out, p, b"=")
+        p = text.Put(out, p, e.val_buf[0..e.val_len])
+    }
+    return p
+}
+
+// Seal an arbitrary vault payload with ChaCha20-Poly1305 (12-byte nonce + ciphertext + 16-byte tag).
+func SealBlob(v: &mut VaultStore, plaintext: []u8, mut out: []mut u8) -> usize {
+    let need = 12 + plaintext.len + 16
+    if out.len < need {
+        return 0
+    }
+    var nonce: [12]u8
+    var seq = v.nonce_seq
+    v.nonce_seq += 1u64
+    for i in 0..8 {
+        nonce[i] = ((seq >> ((i * 8) as u64)) & 255u64) as u8
+    }
+    let _n = text.Put(out, 0, nonce[..])
+    let _pt = text.Put(out, 12, plaintext)
+    if !aead.Seal(v.key[..], nonce[..], b"meo-vault-v1", out[12..need]) {
+        return 0
+    }
+    return need
+}
+
+func OpenBlob(v: &VaultStore, sealed: []u8, mut plain_out: []mut u8) -> ?usize {
+    if sealed.len < 28 {
+        return none
+    }
+    let ctLen = sealed.len - 28
+    if plain_out.len < ctLen {
+        return none
+    }
+    var work: [4096]u8
+    let bodyLen = ctLen + 16
+    if bodyLen > work.len {
+        return none
+    }
+    let nonce = sealed[0..12]
+    let _cp = text.Put(work[..], 0, sealed[12..sealed.len])
+    if !aead.Open(v.key[..], nonce, b"meo-vault-v1", work[0..bodyLen]) {
+        return none
+    }
+    let _out = text.Put(plain_out, 0, work[0..ctLen])
+    return some(ctLen)
+}

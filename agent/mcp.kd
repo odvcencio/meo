@@ -1,0 +1,207 @@
+// meo.agent — capability-gated WebMCP JSON-RPC 2.0 tool definitions and dispatcher.
+// Enforces PolicyEnvelope OUTSIDE the LLM and OUTSIDE the Origin Renderer Cell.
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.text
+    std.json
+)
+
+const (
+    MCP_OK: u8 = 0u8
+    MCP_ERR_DENIED: u8 = 1u8
+    MCP_ERR_BAD_REQ: u8 = 2u8
+    MCP_ERR_UNKNOWN_TOOL: u8 = 3u8
+)
+
+struct ToolAction {
+    kind: u8,
+    ref_id: u32,
+    arg_buf: [2048]u8,
+    arg_len: usize,
+}
+
+const (
+    ACT_NONE: u8 = 0u8
+    ACT_LIST_TABS: u8 = 1u8
+    ACT_GET_A11Y: u8 = 2u8
+    ACT_GET_TEXT: u8 = 3u8
+    ACT_EXTRACT_TABLES: u8 = 4u8
+    ACT_GET_POLICY: u8 = 5u8
+    ACT_NAVIGATE: u8 = 6u8
+    ACT_CLICK: u8 = 7u8
+    ACT_TYPE: u8 = 8u8
+    ACT_SUBMIT: u8 = 9u8
+    ACT_EVAL_SCRIPT: u8 = 10u8
+    ACT_SCREENSHOT: u8 = 11u8
+    ACT_GET_NET_LOG: u8 = 12u8
+)
+
+func jsonFindStrField(body: []u8, key: []u8, mut out: []mut u8) -> ?usize {
+    let field = json.FindFieldValue(body, key)
+    if field.is_none() || body[field.val.start] != 34u8 {
+        return none
+    }
+    let decoded = json.UnescapeString(body[field.val.start..field.val.end], out)
+    if decoded.err != 0 {
+        return none
+    }
+    return some(decoded.val.len)
+}
+
+func validObject(body: []u8) -> bool {
+    let v = json.ReadValue(body, 0)
+    return v.err == 0 && body[v.val.start] == 123u8 && json.SkipWs(body, v.val.end) == body.len
+}
+
+func parseRefId(raw: []u8) -> u32 {
+    if raw.len == 0 {
+        return 0u32
+    }
+    var i: usize
+    if raw[0] == 101u8 || raw[0] == 69u8 {
+        i = 1
+    }
+    var v: u32
+    var got = false
+    while i < raw.len {
+        let c = raw[i]
+        if c >= 48u8 && c <= 57u8 {
+            if v > (protocol.MAX_DOM_NODES as u32) {
+                return 0u32
+            }
+            v = v * 10u32 + ((c - 48u8) as u32)
+            got = true
+        } else {
+            return 0u32
+        }
+        i += 1
+    }
+    return if got {
+        v
+    } else {
+        0u32
+    }
+}
+
+func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut ToolAction, err_out: &mut []u8) -> u8 {
+    act.kind = ACT_NONE
+    act.ref_id = 0u32
+    act.arg_len = 0
+    if !validObject(json_body) {
+        *err_out = b"invalid tool request"
+        return MCP_ERR_BAD_REQ
+    }
+    var args = json_body
+    let field = json.FindFieldValue(json_body, b"arguments")
+    if field.is_some() {
+        args = json_body[field.val.start..field.val.end]
+        if args[0] != 123u8 {
+            *err_out = b"arguments must be an object"
+            return MCP_ERR_BAD_REQ
+        }
+    }
+    var nameBuf: [64]u8
+    let nameOpt = jsonFindStrField(json_body, b"name", nameBuf[..])
+    if nameOpt.is_none() {
+        *err_out = b"missing tool name"
+        return MCP_ERR_BAD_REQ
+    }
+    let name = nameBuf[0..nameOpt.val].as_str()
+    if name == "list_tabs" {
+        act.kind = ACT_LIST_TABS
+        return MCP_OK
+    }
+    if name == "get_a11y_tree" {
+        act.kind = ACT_GET_A11Y
+        return MCP_OK
+    }
+    if name == "get_page_text" {
+        act.kind = ACT_GET_TEXT
+        return MCP_OK
+    }
+    if name == "extract_tables" {
+        act.kind = ACT_EXTRACT_TABLES
+        return MCP_OK
+    }
+    if name == "get_policy" {
+        act.kind = ACT_GET_POLICY
+        return MCP_OK
+    }
+    if name == "navigate" {
+        let uLen = jsonFindStrField(args, b"url", act.arg_buf[..])
+        if uLen.is_none() {
+            *err_out = b"missing url"
+            return MCP_ERR_BAD_REQ
+        }
+        let check = protocol.CheckNavigation(policy, act.arg_buf[0..uLen.val])
+        if check.err != 0 {
+            *err_out = b"navigation denied by capability envelope"
+            return MCP_ERR_DENIED
+        }
+        act.arg_len = uLen.val
+        act.kind = ACT_NAVIGATE
+        return MCP_OK
+    }
+    if name == "click" {
+        if !policy.allow_mutate {
+            *err_out = b"mutation denied (pass --allow-mutate)"
+            return MCP_ERR_DENIED
+        }
+        var refBuf: [32]u8
+        let rLen = jsonFindStrField(args, b"ref", refBuf[..])
+        if rLen.is_none() {
+            *err_out = b"missing ref"
+            return MCP_ERR_BAD_REQ
+        }
+        act.ref_id = parseRefId(refBuf[0..rLen.val])
+        if act.ref_id == 0u32 {
+            *err_out = b"invalid ref"
+            return MCP_ERR_BAD_REQ
+        }
+        act.kind = ACT_CLICK
+        return MCP_OK
+    }
+    if name == "type_text" {
+        if !policy.allow_mutate {
+            *err_out = b"mutation denied (pass --allow-mutate)"
+            return MCP_ERR_DENIED
+        }
+        var refBuf: [32]u8
+        let rLen = jsonFindStrField(args, b"ref", refBuf[..])
+        let tLen = jsonFindStrField(args, b"text", act.arg_buf[..])
+        if rLen.is_none() || tLen.is_none() {
+            *err_out = b"missing ref or text"
+            return MCP_ERR_BAD_REQ
+        }
+        act.ref_id = parseRefId(refBuf[0..rLen.val])
+        if act.ref_id == 0u32 {
+            *err_out = b"invalid ref"
+            return MCP_ERR_BAD_REQ
+        }
+        act.arg_len = tLen.val
+        act.kind = ACT_TYPE
+        return MCP_OK
+    }
+    if name == "eval_script" {
+        if !policy.allow_script {
+            *err_out = b"script eval denied (pass --allow-script)"
+            return MCP_ERR_DENIED
+        }
+        let cLen = jsonFindStrField(args, b"code", act.arg_buf[..])
+        if cLen.is_none() {
+            *err_out = b"missing code"
+            return MCP_ERR_BAD_REQ
+        }
+        act.arg_len = cLen.val
+        act.kind = ACT_EVAL_SCRIPT
+        return MCP_OK
+    }
+    * err_out = b"unknown tool"
+    return MCP_ERR_UNKNOWN_TOOL
+}
+
+func ToolsListJson() -> []u8 {
+    return b"{\"tools\":[{\"name\":\"list_tabs\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}},{\"name\":\"navigate\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}},{\"name\":\"get_a11y_tree\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}},{\"name\":\"get_page_text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}},{\"name\":\"extract_tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}},{\"name\":\"click\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"}},\"required\":[\"ref\"]}},{\"name\":\"type_text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"ref\",\"text\"]}},{\"name\":\"eval_script\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"get_policy\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}]}"
+}

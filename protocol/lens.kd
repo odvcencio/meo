@@ -1,0 +1,91 @@
+// MEO1 page summary for the trusted window. References and boxes are in
+// document coordinates, including nodes beyond the current viewport.
+pkg meo.protocol
+
+import std.text
+
+struct Element {
+    id: u32,
+    role: []u8,
+    label: []u8,
+    focused: bool,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+struct Lens {
+    height: i32,
+    scroll: i32,
+    title: []u8,
+    count: usize,
+    items: [1024]Element,
+}
+
+func EncodeLens(height: i32, scroll: i32, title: []u8, nodes: []AXNode, pool: []u8, mut out: []mut u8) -> usize {
+    if title.len > 1024 || nodes.len > MAX_AX_NODES || out.len < 16 {
+        return 0
+    }
+    PutI32Le(out, 0, height)
+    PutI32Le(out, 4, scroll)
+    PutU32Le(out, 8, nodes.len as u32)
+    var pos = PutField(out, 12, title)
+    for i in 0..nodes.len {
+        let n = nodes[i]
+        let role = pool[n.role_off as usize..(n.role_off + n.role_len) as usize]
+        let name = pool[n.name_off as usize..(n.name_off + n.name_len) as usize]
+        if pos == 0 || pos + 32 + role.len + name.len > out.len {
+            return 0
+        }
+        PutU32Le(out, pos, n.ref_id)
+        PutI32Le(out, pos + 4, n.x)
+        PutI32Le(out, pos + 8, n.y)
+        PutI32Le(out, pos + 12, n.w)
+        PutI32Le(out, pos + 16, n.h)
+        PutU32Le(out, pos + 20, if n.focused {
+            1u32
+        } else {
+            0u32
+        })
+        pos = PutField(out, pos + 24, role)
+        pos = PutField(out, pos, name)
+    }
+    return pos
+}
+
+func DecodeLens(raw: []u8, lens: &mut Lens) -> bool {
+    lens.count = 0
+    if raw.len < 16 {
+        return false
+    }
+    let count = GetU32Le(raw, 8) as usize
+    var pos: usize
+    let title = ReadField(raw, 12, &mut pos)
+    if title.is_none() || count > lens.items.len {
+        return false
+    }
+    lens.height = GetI32Le(raw, 0)
+    lens.scroll = GetI32Le(raw, 4)
+    lens.title = title.val
+    if lens.height < 0i32 || lens.height > 100000000i32 || lens.scroll < 0i32 || lens.scroll > lens.height {
+        return false
+    }
+    for i in 0..count {
+        let at = pos
+        if at + 32 > raw.len {
+            return false
+        }
+        let role = ReadField(raw, at + 24, &mut pos)
+        let label = ReadField(raw, pos, &mut pos)
+        if role.is_none() || label.is_none() {
+            return false
+        }
+        lens.items[i] = Element.{ id: GetU32Le(raw, at), x: GetI32Le(raw, at + 4), y: GetI32Le(raw, at + 8), w: GetI32Le(raw, at + 12), h: GetI32Le(raw, at + 16), focused: GetU32Le(raw, at + 20) != 0u32, role: role.val, label: label.val }
+    }
+    if pos != raw.len {
+        return false
+    }
+    lens.count = count
+    return true
+}

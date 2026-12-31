@@ -1,0 +1,385 @@
+// meo.protocol — declarative Agent Capability Envelope & SSRF/private-IP firewall.
+// Enforced outside the LLM and outside the Origin Renderer Cell.
+// Zero host capabilities.
+pkg meo.protocol
+
+import std.text
+
+const MAX_ALLOW_ORIGINS: usize = 16
+
+enum PolicyErr {
+    BadUrl,
+    BadScheme,
+    OriginDenied,
+    LocalBlocked,
+    MutateDenied,
+    ScriptDenied,
+    TooManyRedirects,
+}
+
+struct UrlParts {
+    scheme_off: usize,
+    scheme_len: usize,
+    host_off: usize,
+    host_len: usize,
+    port: u16,
+    path_off: usize,
+    path_len: usize,
+}
+
+struct PolicyEnvelope {
+    allow_mutate: bool,
+    allow_script: bool,
+    allow_local: bool,
+    confirm_external_post: bool,
+    max_redirects: usize,
+    max_body_bytes: usize,
+    allow_origin_count: usize,
+    allow_origins: [16]str,
+}
+
+func DefaultPolicy() -> PolicyEnvelope {
+    var empty: [16]str
+    return PolicyEnvelope.{ allow_mutate: false, allow_script: false, allow_local: false, confirm_external_post: true, max_redirects: MAX_REDIRECTS, max_body_bytes: MAX_BODY_BYTES, allow_origin_count: 0, allow_origins: empty }
+}
+
+func asciiLower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        return c + 32u8
+    }
+    return c
+}
+
+func eqAsciiCI(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if asciiLower(a[i]) != asciiLower(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func endsWithCI(s: []u8, suf: []u8) -> bool {
+    if suf.len > s.len {
+        return false
+    }
+    return eqAsciiCI(s[s.len - suf.len..s.len], suf)
+}
+
+func ParseUrl(raw: []u8, out: &mut UrlParts) -> bool {
+    if raw.len == 0 || raw.len > 2048 {
+        return false
+    }
+    var colon: usize = raw.len
+    for i in 0..raw.len {
+        if raw[i] == 0u8 || raw[i] == 10u8 || raw[i] == 13u8 || raw[i] == 32u8 {
+            return false
+        }
+        if raw[i] == 58u8 && colon == raw.len {
+            colon = i
+        }
+    }
+    if colon == 0 || colon >= raw.len {
+        return false
+    }
+    out.scheme_off = 0
+    out.scheme_len = colon
+    let scheme = raw[0..colon]
+    if eqAsciiCI(scheme, b"about") {
+        out.host_off = 0
+        out.host_len = 0
+        out.port = 0u16
+        out.path_off = colon + 1
+        out.path_len = raw.len - (colon + 1)
+        return true
+    }
+    if colon + 3 > raw.len || raw[colon + 1] != 47u8 || raw[colon + 2] != 47u8 {
+        return false
+    }
+    let isHttp = eqAsciiCI(scheme, b"http")
+    let isHttps = eqAsciiCI(scheme, b"https")
+    if !isHttp && !isHttps {
+        return false
+    }
+    var defaultPort: u16 = if isHttps {
+        443u16
+    } else {
+        80u16
+    }
+    let authStart = colon + 3
+    var authEnd = authStart
+    while authEnd < raw.len && raw[authEnd] != 47u8 && raw[authEnd] != 63u8 && raw[authEnd] != 35u8 {
+        authEnd += 1
+    }
+    if authEnd == authStart {
+        return false
+    }
+    // Strip userinfo if present (prevent host confusion like http://good@127.0.0.1).
+    var hostStart = authStart
+    for i in authStart..authEnd {
+        if raw[i] == 64u8 {
+            hostStart = i + 1
+        }
+    }
+    if hostStart >= authEnd {
+        return false
+    }
+    var hostEnd = authEnd
+    var port = defaultPort
+    if raw[hostStart] == 91u8 {
+        var close: usize = hostStart + 1
+        while close < authEnd && raw[close] != 93u8 {
+            close += 1
+        }
+        if close >= authEnd {
+            return false
+        }
+        hostStart += 1
+        hostEnd = close
+        if close + 1 < authEnd {
+            if raw[close + 1] != 58u8 || close + 2 >= authEnd {
+                return false
+            }
+            var pv: u32
+            for k in close + 2..authEnd {
+                if raw[k] < 48u8 || raw[k] > 57u8 {
+                    return false
+                }
+                pv = pv * 10u32 + ((raw[k] - 48u8) as u32)
+                if pv > 65535u32 {
+                    return false
+                }
+            }
+            if pv == 0u32 {
+                return false
+            }
+            port = pv as u16
+        }
+    } else {
+        var pColon: usize = authEnd
+        for i in hostStart..authEnd {
+            if raw[i] == 58u8 {
+                pColon = i
+                break
+            }
+        }
+        if pColon < authEnd {
+            hostEnd = pColon
+            if pColon + 1 >= authEnd {
+                return false
+            }
+            var pv: u32
+            for k in pColon + 1..authEnd {
+                if raw[k] < 48u8 || raw[k] > 57u8 {
+                    return false
+                }
+                pv = pv * 10u32 + ((raw[k] - 48u8) as u32)
+                if pv > 65535u32 {
+                    return false
+                }
+            }
+            if pv == 0u32 {
+                return false
+            }
+            port = pv as u16
+        }
+    }
+    if hostEnd <= hostStart {
+        return false
+    }
+    out.host_off = hostStart
+    out.host_len = hostEnd - hostStart
+    out.port = port
+    out.path_off = authEnd
+    out.path_len = raw.len - authEnd
+    return true
+}
+
+func IsPrivateOrMetaIPv4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    return a == 0u8 || a == 10u8 || a == 127u8 || (a == 169u8 && b == 254u8) || (a == 172u8 && b >= 16u8 && b <= 31u8) || (a == 192u8 && b == 168u8) || (a == 100u8 && b >= 64u8 && b <= 127u8)
+}
+
+verify "loopback 127/8 always blocked"(b: u8, c: u8, d: u8) {
+    verify.invariant(IsPrivateOrMetaIPv4(127u8, b, c, d), "127.0.0.0/8 must be blocked")
+}
+
+verify "cloud metadata 169.254/16 always blocked"(c: u8, d: u8) {
+    verify.invariant(IsPrivateOrMetaIPv4(169u8, 254u8, c, d), "169.254.0.0/16 must be blocked")
+}
+
+verify "rfc1918 10/8 and 192.168/16 always blocked"(b: u8, c: u8, d: u8) {
+    verify.invariant(IsPrivateOrMetaIPv4(10u8, b, c, d) && IsPrivateOrMetaIPv4(192u8, 168u8, c, d), "10.0.0.0/8 and 192.168.0.0/16 must be blocked")
+}
+
+verify "public IPv4 93.184.216.34 allowed"(x: u8) {
+    verify.invariant(!IsPrivateOrMetaIPv4(93u8, 184u8, 216u8, 34u8), "example.com IP must pass")
+}
+
+func parseIPv4(host: []u8, octets: &mut [4]u8) -> bool {
+    var part: usize
+    var val: u32
+    var digits: usize
+    for i in 0..host.len {
+        let ch = host[i]
+        if ch == 46u8 {
+            if digits == 0 || part >= 3 || val > 255u32 {
+                return false
+            }
+            octets[part] = val as u8
+            part += 1
+            val = 0u32
+            digits = 0
+        } else if ch >= 48u8 && ch <= 57u8 {
+            val = val * 10u32 + ((ch - 48u8) as u32)
+            digits += 1
+            if digits > 3 || val > 255u32 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if part != 3 || digits == 0 || val > 255u32 {
+        return false
+    }
+    octets[3] = val as u8
+    return true
+}
+
+func IsPrivateOrMetaHost(host: []u8) -> bool {
+    if host.len == 0 {
+        return true
+    }
+    if eqAsciiCI(host, b"localhost") || endsWithCI(host, b".localhost") || endsWithCI(host, b".local") || endsWithCI(host, b".internal") {
+        return true
+    }
+    if eqAsciiCI(host, b"::1") || eqAsciiCI(host, b"::") || eqAsciiCI(host, b"0") {
+        return true
+    }
+    if host.len >= 4 {
+        let p0 = asciiLower(host[0])
+        let p1 = asciiLower(host[1])
+        let p2 = asciiLower(host[2])
+        let p3 = asciiLower(host[3])
+        // IPv6 ULA fc00::/7 or link-local fe80::/10 or IPv4-mapped ::ffff:
+        if (p0 == 102u8 && (p1 == 99u8 || p1 == 100u8)) || (p0 == 102u8 && p1 == 101u8 && (p2 == 56u8 || p2 == 57u8 || p2 == 97u8 || p2 == 98u8)) {
+            return true
+        }
+        if p0 == 58u8 && p1 == 58u8 && (p2 == 102u8 && p3 == 102u8) {
+            return true
+        }
+    }
+    var oct: [4]u8
+    if parseIPv4(host, &mut oct) {
+        return IsPrivateOrMetaIPv4(oct[0], oct[1], oct[2], oct[3])
+    }
+    return false
+}
+
+func IsHostAllowed(p: &PolicyEnvelope, host: []u8) -> bool {
+    if p.allow_origin_count == 0 {
+        return true
+    }
+    for i in 0..p.allow_origin_count {
+        let want = p.allow_origins[i].bytes()
+        if eqAsciiCI(host, want) {
+            return true
+        }
+    }
+    return false
+}
+
+func CheckNavigation(p: &PolicyEnvelope, raw_url: []u8) -> UrlParts ! PolicyErr {
+    var parts: UrlParts
+    if !ParseUrl(raw_url, &mut parts) {
+        fail PolicyErr.BadUrl
+    }
+    let scheme = raw_url[parts.scheme_off..parts.scheme_off + parts.scheme_len]
+    if eqAsciiCI(scheme, b"about") {
+        return parts
+    }
+    let host = raw_url[parts.host_off..parts.host_off + parts.host_len]
+    if !p.allow_local && IsPrivateOrMetaHost(host) {
+        fail PolicyErr.LocalBlocked
+    }
+    if !IsHostAllowed(p, host) {
+        fail PolicyErr.OriginDenied
+    }
+    return parts
+}
+
+func FormatPolicyJson(p: &PolicyEnvelope, mut out: []mut u8) -> usize {
+    var pos = text.Put(out, 0, b"{\"allow_mutate\":")
+    pos = text.Put(out, pos, if p.allow_mutate {
+        b"true"
+    } else {
+        b"false"
+    })
+    pos = text.Put(out, pos, b",\"allow_script\":")
+    pos = text.Put(out, pos, if p.allow_script {
+        b"true"
+    } else {
+        b"false"
+    })
+    pos = text.Put(out, pos, b",\"allow_local\":")
+    pos = text.Put(out, pos, if p.allow_local {
+        b"true"
+    } else {
+        b"false"
+    })
+    pos = text.Put(out, pos, b",\"allow_origins\":[")
+    for i in 0..p.allow_origin_count {
+        if i > 0 {
+            pos = text.Put(out, pos, b",")
+        }
+        pos = text.Put(out, pos, b"\"")
+        pos = AppendJsonEscaped(out, pos, p.allow_origins[i].bytes())
+        pos = text.Put(out, pos, b"\"")
+    }
+    pos = text.Put(out, pos, b"]}")
+    return pos
+}
+
+// The broker needs the full host list on every fetch because redirects
+// happen inside its cell. The count is mandatory even for an empty list.
+func EncodeHosts(policy: &PolicyEnvelope, mut dst: []mut u8, start: usize) -> usize {
+    if start >= dst.len || policy.allow_origin_count > MAX_ALLOW_ORIGINS {
+        return 0
+    }
+    dst[start] = policy.allow_origin_count as u8
+    var pos = start + 1
+    for i in 0..policy.allow_origin_count {
+        let host = policy.allow_origins[i].bytes()
+        if host.len == 0 || host.len > 253 {
+            return 0
+        }
+        pos = PutField(dst, pos, host)
+        if pos == 0 {
+            return 0
+        }
+    }
+    return pos
+}
+
+func DecodeHosts(policy: &mut PolicyEnvelope, data: []u8) -> bool {
+    if data.len == 0 || (data[0] as usize) > MAX_ALLOW_ORIGINS {
+        return false
+    }
+    let count = data[0] as usize
+    var pos: usize = 1
+    for i in 0..count {
+        let field = ReadField(data, pos, &mut pos)
+        if field.is_none() || field.val.len == 0 || field.val.len > 253 {
+            return false
+        }
+        policy.allow_origins[i] = field.val.as_str()
+    }
+    if pos != data.len {
+        return false
+    }
+    policy.allow_origin_count = count
+    return true
+}

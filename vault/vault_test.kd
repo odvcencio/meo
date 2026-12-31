@@ -1,0 +1,31 @@
+pkg meo.vault
+
+import std.text
+
+test "vault enforces origin isolation and Secure flag" {
+    var key: [32]u8
+    for i in 0..32 {
+        key[i] = (i + 1) as u8
+    }
+    var v = Init(key)
+    assert(Set(&mut v, b"https://a.example", b"sid", b"secret-a", true, true))
+    assert(Set(&mut v, b"https://b.example", b"sid", b"secret-b", false, true))
+    var out: [256]u8
+    let na = FormatCookieHeader(&v, b"https://a.example", true, out[..])
+    assert(text.Equal(out[0..na], b"sid=secret-a"))
+    // Cross-origin request must never receive a.example's cookie.
+    let nb = FormatCookieHeader(&v, b"https://b.example", true, out[..])
+    assert(text.Equal(out[0..nb], b"sid=secret-b"))
+    // Non-HTTPS suppresses Secure cookie.
+    let nPlain = FormatCookieHeader(&v, b"https://a.example", false, out[..])
+    assert(nPlain == 0)
+    // Seal/Open round-trip and tamper rejection.
+    var sealed: [128]u8
+    let slen = SealBlob(&mut v, b"sid=secret-a", sealed[..])
+    assert(slen == 12 + 12 + 16)
+    var opened: [128]u8
+    let olen = OpenBlob(&v, sealed[0..slen], opened[..])
+    assert(olen.is_some() && text.Equal(opened[0..olen.val], b"sid=secret-a"))
+    sealed[slen - 1] ^= 1u8
+    assert(OpenBlob(&v, sealed[0..slen], opened[..]).is_none())
+}

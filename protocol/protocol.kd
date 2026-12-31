@@ -1,0 +1,139 @@
+// meo.protocol — MEO1 binary framed IPC definitions and strict resource bounds.
+// Zero host capabilities.
+pkg meo.protocol
+
+import std.text
+
+const (
+    MEO_MAGIC: str = "MEO1"
+    MEO_HEADER_LEN: usize = 8
+    MAX_FRAME_BYTES: usize = 8388608
+    MAX_DOM_NODES: usize = 4096
+    MAX_DOM_DEPTH: usize = 128
+    MAX_DISPLAY_CMDS: usize = 8192
+    MAX_AX_NODES: usize = 1024
+    MAX_SCRIPT_STEPS: usize = 50000
+    MAX_BODY_BYTES: usize = 1048576
+    MAX_REDIRECTS: usize = 5
+    OP_LOAD_DOC: u8 = 1u8
+    OP_ACT_CLICK: u8 = 2u8
+    OP_ACT_TYPE: u8 = 3u8
+    OP_ACT_SUBMIT: u8 = 4u8
+    OP_EVAL_SCRIPT: u8 = 5u8
+    OP_QUERY_A11Y: u8 = 6u8
+    OP_QUERY_MARKDOWN: u8 = 7u8
+    OP_QUERY_TABLES: u8 = 8u8
+    OP_RENDER: u8 = 9u8
+    OP_NET_FETCH: u8 = 10u8
+    OP_VAULT_GET: u8 = 11u8
+    OP_VAULT_SET: u8 = 12u8
+    OP_POINTER: u8 = 13u8
+    OP_KEY: u8 = 14u8
+    OP_QUERY_CONSOLE: u8 = 16u8
+    OP_QUIT: u8 = 15u8
+    OP_METRICS: u8 = 18u8
+    OP_SCROLL: u8 = 19u8
+    OP_PAGE_INFO: u8 = 20u8
+    OP_NET_INIT: u8 = 17u8
+    OP_RESP_OK: u8 = 128u8
+    OP_RESP_ERR: u8 = 129u8
+)
+
+struct MsgHeader {
+    op: u8,
+    flags: u8,
+    payload_len: u32,
+}
+
+func PutU16Le(mut dst: []mut u8, off: usize, v: u16) {
+    if dst.len < 2 || off > dst.len - 2 {
+        return
+    }
+    dst[off] = (v & 255u16) as u8
+    dst[off + 1] = ((v >> 8u16) & 255u16) as u8
+}
+
+func PutU32Le(mut dst: []mut u8, off: usize, v: u32) {
+    if dst.len < 4 || off > dst.len - 4 {
+        return
+    }
+    dst[off] = (v & 255u32) as u8
+    dst[off + 1] = ((v >> 8u32) & 255u32) as u8
+    dst[off + 2] = ((v >> 16u32) & 255u32) as u8
+    dst[off + 3] = ((v >> 24u32) & 255u32) as u8
+}
+
+func PutI32Le(mut dst: []mut u8, off: usize, v: i32) {
+    PutU32Le(dst, off, v as u32)
+}
+
+func GetU16Le(src: []u8, off: usize) -> u16 {
+    if src.len < 2 || off > src.len - 2 {
+        return 0u16
+    }
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func GetU32Le(src: []u8, off: usize) -> u32 {
+    if src.len < 4 || off > src.len - 4 {
+        return 0u32
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func GetI32Le(src: []u8, off: usize) -> i32 {
+    return GetU32Le(src, off) as i32
+}
+
+func EncodeMsg(op: u8, flags: u8, payload: []u8, mut out: []mut u8) -> usize {
+    if payload.len > MAX_FRAME_BYTES || out.len < MEO_HEADER_LEN + payload.len {
+        return 0
+    }
+    let m = MEO_MAGIC.bytes()
+    out[0] = m[0]
+    out[1] = m[1]
+    out[2] = m[2]
+    out[3] = m[3]
+    out[4] = op
+    out[5] = flags
+    out[6] = 0u8
+    out[7] = 0u8
+    // Keep payload length in bytes[8..12]? Header is 8 bytes: encode len in frame prefix
+    // via std.cell framing; keep bytes[6..8] reserved version=1.
+    out[6] = 1u8
+    return text.Put(out, MEO_HEADER_LEN, payload)
+}
+
+func DecodeMsg(frame: []u8, hdr: &mut MsgHeader) -> ?[]u8 {
+    if frame.len < MEO_HEADER_LEN || frame.len > MAX_FRAME_BYTES + MEO_HEADER_LEN {
+        return none
+    }
+    if frame[0] != 77u8 || frame[1] != 69u8 || frame[2] != 79u8 || frame[3] != 49u8 || frame[6] != 1u8 {
+        return none
+    }
+    let plen = frame.len - MEO_HEADER_LEN
+    hdr.op = frame[4]
+    hdr.flags = frame[5]
+    hdr.payload_len = plen as u32
+    return some(frame[MEO_HEADER_LEN..frame.len])
+}
+
+func PutField(mut dst: []mut u8, off: usize, data: []u8) -> usize {
+    if off + 4 + data.len > dst.len {
+        return 0
+    }
+    PutU32Le(dst, off, data.len as u32)
+    return text.Put(dst, off + 4, data)
+}
+
+func ReadField(src: []u8, off: usize, next: &mut usize) -> ?[]u8 {
+    if off + 4 > src.len {
+        return none
+    }
+    let n = GetU32Le(src, off) as usize
+    if n > MAX_FRAME_BYTES || off + 4 + n > src.len {
+        return none
+    }
+    * next = off + 4 + n
+    return some(src[off + 4..off + 4 + n])
+}

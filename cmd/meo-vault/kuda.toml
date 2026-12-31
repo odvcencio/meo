@@ -1,0 +1,13 @@
+[package]
+name = "meo-vault"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+meo = { path = "../.." }
+
+[targets]
+enabled = ["bin"]
+
+[capabilities]
+allow = ["/rand:ro", "/fs:rw", "/io/stdin:ro", "/io/stdout:wo"]

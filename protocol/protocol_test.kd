@@ -1,0 +1,103 @@
+pkg meo.protocol
+
+import std.text
+
+test "MEO1 encode/decode round-trip and bad magic rejection" {
+    var buf: [128]u8
+    let n = EncodeMsg(OP_LOAD_DOC, 0u8, b"about:meo", buf[..])
+    assert(n == MEO_HEADER_LEN + 9)
+    var hdr: MsgHeader
+    let payload = DecodeMsg(buf[0..n], &mut hdr)
+    assert(payload.is_some())
+    assert(hdr.op == OP_LOAD_DOC)
+    assert(text.Equal(payload.val, b"about:meo"))
+    buf[0] = 88u8
+    assert(DecodeMsg(buf[0..n], &mut hdr).is_none())
+}
+
+test "DisplayList validate accepts balanced clip and rejects malformed commands" {
+    var cmds: [4]DrawCmd
+    cmds[0] = DrawCmd.{ kind: CMD_CLIP_PUSH, scale: 0u8, bold: false, underline: false, x: 0i32, y: 0i32, w: 640i32, h: 480i32, color: 0u32, text_off: 0u32, text_len: 0u32 }
+    cmds[1] = DrawCmd.{ kind: CMD_FILL_RECT, scale: 0u8, bold: false, underline: false, x: 10i32, y: 10i32, w: 100i32, h: 40i32, color: 0x00112233u32, text_off: 0u32, text_len: 0u32 }
+    cmds[2] = DrawCmd.{ kind: CMD_TEXT_RUN, scale: 1u8, bold: true, underline: false, x: 20i32, y: 20i32, w: 40i32, h: 16i32, color: 0x00ffffffu32, text_off: 0u32, text_len: 5u32 }
+    cmds[3] = DrawCmd.{ kind: CMD_CLIP_POP, scale: 0u8, bold: false, underline: false, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: 0u32, text_off: 0u32, text_len: 0u32 }
+    var buf: [512]u8
+    let n = EncodeDisplayList(cmds[..], b"hello", buf[..])
+    assert(n > 12)
+    var count: usize
+    var poff: usize
+    var plen: usize
+    assert(ValidateDisplayList(buf[0..n], &mut count, &mut poff, &mut plen))
+    assert(count == 4 && plen == 5)
+    // Truncated pool must be rejected.
+    assert(!ValidateDisplayList(buf[0..n - 1], &mut count, &mut poff, &mut plen))
+    // Unbalanced clip pop must be rejected.
+    buf[12 + 3 * 32] = CMD_FILL_RECT
+    assert(!ValidateDisplayList(buf[0..n], &mut count, &mut poff, &mut plen))
+}
+
+test "PolicyEnvelope blocks SSRF, metadata, userinfo tricks, and disallowed origins" {
+    var p = DefaultPolicy()
+    assert(CheckNavigation(&p, b"about:meo").err == 0)
+    assert(CheckNavigation(&p, b"http://127.0.0.1:8080/").err != 0)
+    assert(CheckNavigation(&p, b"http://169.254.169.254/latest/meta-data").err != 0)
+    assert(CheckNavigation(&p, b"http://localhost/admin").err != 0)
+    assert(CheckNavigation(&p, b"http://example.com@127.0.0.1/").err != 0)
+    assert(CheckNavigation(&p, b"https://example.com/ok").err == 0)
+    assert(CheckNavigation(&p, b"file:///etc/passwd").err != 0)
+    p.allow_origin_count = 1
+    p.allow_origins[0] = "example.com"
+    assert(CheckNavigation(&p, b"https://example.com/ok").err == 0)
+    assert(CheckNavigation(&p, b"https://evil.com/exfil").err != 0)
+    p.allow_local = true
+    p.allow_origin_count = 0
+    assert(CheckNavigation(&p, b"http://127.0.0.1:8080/test").err == 0)
+}
+
+test "FormatAXNodesJson and Text include ref_id and taint" {
+    var nodes: [1]AXNode
+    nodes[0] = AXNode.{ ref_id: 1u32, dom_node: 3u32, depth: 1u16, focusable: true, focused: false, checked: false, disabled: false, taint: TAINT_UNTRUSTED_WEB, x: 10i32, y: 20i32, w: 120i32, h: 32i32, role_off: 0u32, role_len: 6u32, name_off: 6u32, name_len: 5u32, val_off: 0u32, val_len: 0u32, href_off: 0u32, href_len: 0u32 }
+    var out: [512]u8
+    let n = FormatAXNodesJson(nodes[..], b"buttonClick", out[..])
+    assert(str.contains(out[0..n].as_str(), "\"ref\":\"e1\""))
+    assert(str.contains(out[0..n].as_str(), "\"taint\":\"untrusted_web\""))
+    let tn = FormatAXNodesText(nodes[..], b"buttonClick", out[..])
+    assert(str.contains(out[0..tn].as_str(), "[e1] button \"Click\""))
+}
+
+test "broker receives the whole navigation policy or rejects the frame" {
+    var p = DefaultPolicy()
+    p.allow_origins[0] = "alpha.test"
+    p.allow_origins[1] = "beta.test"
+    p.allow_origin_count = 2
+    var wire: [64]u8
+    let n = EncodeHosts(&p, wire[..], 0)
+    var broker = DefaultPolicy()
+    assert(n > 2 && !DecodeHosts(&mut broker, wire[0..n - 1]))
+    assert(!DecodeHosts(&mut broker, wire[0..n + 1]))
+    assert(DecodeHosts(&mut broker, wire[0..n]))
+    assert(CheckNavigation(&broker, b"http://beta.test/path").err == 0)
+    assert(CheckNavigation(&broker, b"http://other.test/path").err != 0)
+}
+
+test "page summary preserves title, focus and document coordinates and rejects partial frames" {
+    var nodes: [1]AXNode
+    nodes[0].ref_id = 31u32
+    nodes[0].role_len = 6
+    nodes[0].name_off = 6
+    nodes[0].name_len = 4
+    nodes[0].y = 720i32
+    nodes[0].focused = true
+    var buf: [128]u8
+    let n = EncodeLens(1400i32, 500i32, "Mèo".bytes(), nodes[..], b"buttonMars", buf[..])
+    var lens: Lens
+    assert(n > 0 && DecodeLens(buf[..n], &mut lens))
+    assert(lens.count == 1 && lens.scroll == 500i32 && text.Equal(lens.title, "Mèo".bytes()))
+    assert(lens.items[0].id == 31u32 && lens.items[0].focused && lens.items[0].y == 720i32)
+    assert(text.Equal(lens.items[0].label, b"Mars"))
+    for i in 0..n {
+        assert(!DecodeLens(buf[..i], &mut lens) && lens.count == 0)
+    }
+    PutI32Le(buf[..], 4, -1i32)
+    assert(!DecodeLens(buf[..n], &mut lens))
+}

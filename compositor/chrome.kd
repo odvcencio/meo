@@ -1,0 +1,385 @@
+// Native browser chrome. Page pixels are copied into a fixed rectangle
+// below the trusted address bar. The renderer never draws into this surface.
+pkg meo.compositor
+
+import (
+    meo.protocol
+    std.text
+)
+
+const (
+    BASE: u32 = 0x10111bu32
+    PANEL: u32 = 0x191a29u32
+    HOVER: u32 = 0x2b2d42u32
+    LINE: u32 = 0x34364bu32
+    INK: u32 = 0xeeeef7u32
+    MUTED: u32 = 0xa1a4bfu32
+    DIM: u32 = 0x636781u32
+    AMBER: u32 = 0xffbc78u32
+    LILAC: u32 = 0xb7a4ffu32
+    MINT: u32 = 0x70e5c5u32
+)
+
+func rounded(f: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    if w < r * 2 || h < r * 2 {
+        fillRect(f, x, y, w, h, color)
+        return
+    }
+    fillRect(f, x, y + r, w, h - 2 * r, color)
+    var i: i32
+    while i < r {
+        var d: i32
+        while d < r && (r - d) * (r - d) + (r - i) * (r - i) > r * r {
+            d += 1
+        }
+        fillRect(f, x + d, y + i, w - 2 * d, 1, color)
+        fillRect(f, x + d, y + h - 1 - i, w - 2 * d, 1, color)
+        i += 1
+    }
+}
+
+func over(b: &Browser, x: i32, y: i32, w: i32, h: i32) -> bool {
+    return b.mx >= x && b.my >= y && b.mx < x + w && b.my < y + h
+}
+
+func miniCat(f: &mut Framebuffer, x: i32, y: i32) {
+    rounded(f, x, y + 5, 26, 17, 6, AMBER)
+    for k in 0..7 {
+        let i = k as i32
+        fillRect(f, x + 1, y + i, i + 2, 1, AMBER)
+        fillRect(f, x + 23 - i, y + i, i + 2, 1, AMBER)
+    }
+    fillRect(f, x + 6, y + 11, 3, 4, BASE)
+    fillRect(f, x + 17, y + 11, 3, 4, BASE)
+    fillRect(f, x + 12, y + 15, 2, 2, BASE)
+    fillRect(f, x + 12, y + 5, 2, 4, 0xdb703eu32)
+}
+
+func icon(f: &mut Framebuffer, x: i32, y: i32, kind: u8, color: u32) {
+    // Small monochrome glyphs on a nine-by-nine grid.
+    let mask = match kind {
+        1u8 => "....#.......#.......#.......#.......#########.#.........#.........#.........#....",
+        2u8 => "....#.........#.........#.........#.#########.......#.......#.......#.......#....",
+        3u8 => "...###....##...#.#.#.....###.....####........#.........#.....#..##...##....###...",
+        4u8 => "....#.......#.#.....#...#...#.....#.#.......#.#.....#..#..#..#..#..#..#..#######.",
+        5u8 => "....#.......#.#......#.#...###...###.#.....#...#...#....#.#.#...#.#.#.#..##...##.",
+        6u8 => "..###.....#...#...#.....#..#.....#..#.....#...#...#.....####..........#.........#",
+        7u8 => "..#####...#.....#........#.......#......##.......#.................#.............",
+        8u8 => "....#........#........#........#....#########....#........#........#........#....",
+        9u8 => "..........#.....#...#...#.....#.#.......#.......#.#.....#...#...#.....#..........",
+        10u8 => ".#######..#.....#..#.....#..#.....#..#.....#..#..#..#..#.#.#.#..##...##..#.....#.",
+        11u8 => "...###.....#...#....#...#...#######..#.....#..#..#..#..#..#..#..#.....#..#######.",
+        _ => "....#........#.......###.....#####..#########..#####.....###.......#........#....",
+    }
+    for i in 0..81 {
+        if i < mask.len && mask[i] == 35u8 {
+            fillRect(f, x + (i % 9) as i32 * 2, y + (i / 9) as i32 * 2, 2, 2, color)
+        }
+    }
+}
+
+func caption(f: &mut Framebuffer, x: i32, y: i32, width: i32, color: u32, s: []u8) {
+    if protocol.Fit(s, width, 5u8, false) == s.len {
+        Label(f, x, y, width, 5u8, false, color, s)
+        return
+    }
+    let dots = protocol.Measure(b"...", 5u8, false)
+    let end = protocol.Fit(s, width - dots, 5u8, false)
+    Label(f, x, y, width, 5u8, false, color, s[..end])
+    Label(f, x + protocol.Measure(s[..end], 5u8, false), y, dots, 5u8, false, color, b"...")
+}
+
+func bar(f: &mut Framebuffer, b: &Browser) {
+    fillRect(f, 0, 0, 1264, 44, BASE)
+    fillRect(f, 0, 44, 1264, 52, PANEL)
+    miniCat(f, 19, 10)
+    Label(f, 54, 8, 61, 2u8, true, INK, "Mèo".bytes())
+    for i in 0..b.count {
+        let x = 118 + (i as i32) * 199
+        let active = b.active == i
+        let color = if active {
+            PANEL
+        } else if over(b, x, 5, 196, 39) {
+            HOVER
+        } else {
+            BASE
+        }
+        rounded(f, x, 6, 196, 43, 10, color)
+        fillRect(f, x, 33, 196, 11, color)
+        let t = &b.tabs[i]
+        let name = if t.titleLen == 0 {
+            b"New tab"
+        } else {
+            t.title[..t.titleLen]
+        }
+        icon(f, x + 12, 17, 0u8, if active {
+            AMBER
+        } else {
+            DIM
+        })
+        caption(f, x + 39, 17, 125, if active {
+            INK
+        } else {
+            MUTED
+        }, name)
+        icon(f, x + 167, 17, 9u8, if over(b, x + 162, 8, 35, 34) {
+            INK
+        } else {
+            MUTED
+        })
+    }
+    let plus = 118 + (b.count as i32) * 199
+    if over(b, plus, 4, 42, 40) {
+        rounded(f, plus + 5, 8, 34, 34, 8, HOVER)
+    }
+    icon(f, plus + 13, 16, 8u8, MUTED)
+    if over(b, 1136, 4, 120, 36) || b.panel == 2 {
+        rounded(f, 1146, 6, 104, 32, 8, HOVER)
+    }
+    icon(f, 1160, 13, 10u8, AMBER)
+    Label(f, 1187, 14, 68, 5u8, true, INK, b"Saved")
+    let t = &b.tabs[b.active]
+    for i in 0..4 {
+        let x = 21 + (i as i32) * 38
+        let enabled = (i != 0 || t.index > 0) && (i != 1 || t.index + 1 < t.count)
+        if enabled && over(b, x - 9, 50, 36, 40) {
+            rounded(f, x - 8, 53, 34, 34, 8, HOVER)
+        }
+        icon(f, x, 61, (i + 1) as u8, if enabled {
+            INK
+        } else {
+            DIM
+        })
+    }
+    rounded(f, 168, 51, 993, 38, 11, if b.editing {
+        LILAC
+    } else {
+        LINE
+    })
+    rounded(f, 169, 52, 991, 36, 10, BASE)
+    let url = Current(b)
+    let secure = str.starts_with(url.as_str(), "https://")
+    icon(f, 185, 61, if secure {
+        11u8
+    } else {
+        0u8
+    }, if secure {
+        MINT
+    } else {
+        LILAC
+    })
+    if b.editing {
+        let raw = b.address.bytes[..b.address.len]
+        var first: usize
+        var w = protocol.Measure(raw[..b.cursor], 1u8, false)
+        while w > 875 && first < b.cursor {
+            w -= protocol.Advance(protocol.ReadChar(raw, &mut first), 1u8, false)
+        }
+        if b.replace {
+            let width = if w < 875 {
+                w
+            } else {
+                875i32
+            }
+            rounded(f, 211, 58, width + 8, 24, 4, 0x514580u32)
+        }
+        Label(f, 214, 60, 890, 1u8, false, INK, raw[first..raw.len])
+        fillRect(f, 215 + w, 60, 2, 20, LILAC)
+    } else {
+        Label(f, 214, 60, 895, 1u8, false, INK, url)
+    }
+    icon(f, 1127, 61, 5u8, if savedIndex(b) < b.savedCount {
+        AMBER
+    } else {
+        MUTED
+    })
+    icon(f, 1177, 61, 6u8, if b.searching {
+        LILAC
+    } else {
+        INK
+    })
+    rounded(f, 1215, 56, 30, 28, 12, HOVER)
+    Label(f, 1226, 60, 18, 1u8, true, INK, b"?")
+    fillRect(f, 0, 95, 1264, 1, LINE)
+}
+
+func side(f: &mut Framebuffer, b: &Browser) {
+    fillRect(f, 960, TOP, 304, PAGE_H, PANEL)
+    fillRect(f, 960, TOP, 1, PAGE_H, LINE)
+    Label(f, 981, 115, 201, 1u8, true, INK, b"Page lens")
+    rounded(f, 1183, 114, 59, 22, 10, 0x173633u32)
+    rounded(f, 1193, 122, 6, 6, 3, MINT)
+    Label(f, 1204, 117, 38, 6u8, true, MINT, b"LIVE")
+    let tabs = ["Elements", "Reader", "Saved"]
+    for i in 0..3 {
+        let x = 981 + (i as i32) * 92
+        let selected = i == b.panel
+        Label(f, x, 158, 85, 5u8, selected, if selected {
+            LILAC
+        } else {
+            MUTED
+        }, tabs[i].bytes())
+        if selected {
+            fillRect(f, x, 184, 75, 3, LILAC)
+        }
+    }
+    fillRect(f, 961, 187, 303, 1, LINE)
+    if b.panel == 0 {
+        rounded(f, 980, 201, 264, 34, 8, if b.searching {
+            LILAC
+        } else {
+            LINE
+        })
+        rounded(f, 981, 202, 262, 32, 7, BASE)
+        icon(f, 990, 209, 6u8, MUTED)
+        if b.query == 0 && !b.searching {
+            Label(f, 1017, 209, 170, 5u8, false, MUTED, b"Find an element")
+            Label(f, 1195, 210, 45, 6u8, false, MUTED, b"Ctrl F")
+        } else {
+            Label(f, 1017, 209, 215, 5u8, false, INK, b.search[..b.query])
+            if b.searching {
+                let w = protocol.Measure(b.search[..b.query], 5u8, false)
+                if w <= 215 {
+                    fillRect(f, 1018 + w, 209, 1, 18, LILAC)
+                }
+            }
+        }
+    } else if b.panel == 2 {
+        Label(f, 981, 209, 262, 5u8, false, MUTED, b"Saved for this session")
+    } else {
+        Label(f, 981, 209, 262, 5u8, false, MUTED, b"Markdown from the renderer")
+    }
+    let count = panelCount(b)
+    let rows = pageRows(b)
+    if count == 0 {
+        Label(f, 981, 263, 258, 5u8, false, INK, if b.panel == 2 {
+            b"Press Ctrl+D to save this page."
+        } else {
+            b"No matching content"
+        })
+    }
+    for r in 0..rows {
+        let idx = b.first + r
+        if idx >= count {
+            break
+        }
+        let y = 245 + (r as i32) * 54
+        if b.panel == 1 {
+            let line = text.TrimAscii(b.reader[b.lines[idx]..b.lines[idx + 1]])
+            let heading = line.len > 0 && line[0] == 35u8
+            Label(f, 981, 246 + (r as i32) * 22, 267, 5u8, false, if heading {
+                AMBER
+            } else {
+                INK
+            }, line)
+        } else if b.panel == 2 {
+            if over(b, 970, y, 284, 54) {
+                rounded(f, 970, y, 284, 53, 7, HOVER)
+            }
+            icon(f, 980, y + 16, 10u8, AMBER)
+            caption(f, 1010, y + 17, 235, INK, b.saved[idx].bytes[..b.saved[idx].len])
+        } else {
+            let item = b.lens.items[b.matches[idx]]
+            let chosen = b.highlight == item.id || item.focused
+            if chosen || over(b, 970, y, 284, 54) {
+                rounded(f, 970, y, 284, 53, 7, HOVER)
+            }
+            let role = item.role.as_str()
+            let action = role == "button" || role == "textbox" || role == "link"
+            let accent = if action {
+                MINT
+            } else if role == "heading" {
+                AMBER
+            } else {
+                LILAC
+            }
+            var buf: [32]u8
+            let ref = format(buf[..], "e{}", item.id) ?? ""
+            rounded(f, 981, y + 15, 48, 23, 6, if action {
+                0x193b39u32
+            } else {
+                0x302d48u32
+            })
+            Label(f, 987, y + 19, 41, 6u8, true, accent, ref.bytes())
+            Label(f, 1042, y + 6, 194, 6u8, false, MUTED, item.role)
+            caption(f, 1042, y + 24, 201, INK, if item.label.len > 0 {
+                item.label
+            } else {
+                item.role
+            })
+            fillRect(f, 981, y + 53, 262, 1, LINE)
+        }
+    }
+    var page: [64]u8
+    let end = if count > b.first + rows {
+        b.first + rows
+    } else {
+        count
+    }
+    let first = if count == 0 {
+        0usize
+    } else {
+        b.first + 1
+    }
+    let status = format(page[..], "{} - {} of {}", first, end, count) ?? ""
+    Label(f, 982, 697, 167, 5u8, false, MUTED, status.bytes())
+    icon(f, 1176, 696, 1u8, if b.first > 0 {
+        INK
+    } else {
+        DIM
+    })
+    icon(f, 1220, 696, 2u8, if end < count {
+        INK
+    } else {
+        DIM
+    })
+}
+
+func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
+    f.w = SHELL_W
+    f.h = SHELL_H
+    for y in 0..page.h {
+        let base = (y + (TOP as usize)) * SHELL_W
+        for x in 0..page.w {
+            f.pixels[base + x] = page.pixels[y * page.w + x]
+        }
+    }
+    if b.highlight != 0u32 {
+        for i in 0..b.lens.count {
+            let el = b.lens.items[i]
+            if el.id == b.highlight && el.x >= 0 && el.x < PAGE_W && el.y >= 0 && el.y <= b.lens.height && el.w > 0 && el.w <= PAGE_W && el.h > 0 && el.h <= b.lens.height {
+                let y = el.y - b.lens.scroll + TOP
+                strokeRect(f, el.x, y, el.w, el.h, AMBER)
+                strokeRect(f, el.x - 1, y - 1, el.w + 2, el.h + 2, AMBER)
+            }
+        }
+    }
+    let thumb = ThumbSize(b)
+    if thumb > 0 {
+        let offset = ((b.lens.scroll as i64) * ((PAGE_H - thumb) as i64) / ((b.lens.height - PAGE_H) as i64)) as i32
+        fillRect(f, PAGE_W - 9, TOP, 9, PAGE_H, PANEL)
+        rounded(f, PAGE_W - 8, TOP + offset, 6, thumb, 3, LILAC)
+    }
+    bar(f, b)
+    side(f, b)
+    fillRect(f, 0, 736, 1264, 32, BASE)
+    fillRect(f, 0, 736, 1264, 1, LINE)
+    if b.note.len > 0 {
+        Label(f, 18, 744, 920, 5u8, false, AMBER, b.note.bytes())
+    } else {
+        rounded(f, 19, 749, 7, 7, 3, MINT)
+        Label(f, 35, 744, 151, 5u8, false, MINT, b"Sealed renderer")
+        Label(f, 190, 744, 287, 5u8, false, MUTED, if b.mutable {
+            b"Agent input enabled"
+        } else {
+            b"Agent input off"
+        })
+        if b.mcp {
+            Label(f, 470, 744, 80, 5u8, true, LILAC, b"MCP")
+        }
+        if b.plan9 {
+            Label(f, 530, 744, 50, 5u8, true, LILAC, b"9P")
+        }
+    }
+    Label(f, 1060, 744, 190, 5u8, false, MUTED, b"Built in Kuda   /   Linux")
+}

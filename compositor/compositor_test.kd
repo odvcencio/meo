@@ -1,0 +1,74 @@
+pkg meo.compositor
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "DisplayList rasterizes and encodes valid PNG header and IEND" {
+    var cmds: [3]protocol.DrawCmd
+    cmds[0] = protocol.DrawCmd.{ kind: protocol.CMD_FILL_RECT, scale: 0u8, bold: false, underline: false, x: 0i32, y: 0i32, w: 64i32, h: 48i32, color: 0x00102030u32, text_off: 0u32, text_len: 0u32 }
+    cmds[1] = protocol.DrawCmd.{ kind: protocol.CMD_STROKE_RECT, scale: 0u8, bold: false, underline: false, x: 4i32, y: 4i32, w: 56i32, h: 40i32, color: 0x0038bdf8u32, text_off: 0u32, text_len: 0u32 }
+    cmds[2] = protocol.DrawCmd.{ kind: protocol.CMD_TEXT_RUN, scale: 1u8, bold: true, underline: false, x: 8i32, y: 12i32, w: 48i32, h: 16i32, color: 0x00ffffffu32, text_off: 0u32, text_len: 3u32 }
+    var dl: [256]u8
+    let dn = protocol.EncodeDisplayList(cmds[..], b"MEO", dl[..])
+    assert(dn > 12)
+    var fb: Framebuffer
+    assert(RasterizeDisplayList(dl[0..dn], &mut fb, 64, 48))
+    assert(fb.pixels[4 * 64 + 4] == 0x0038bdf8u32)
+    var png: [65536]u8
+    let pn = EncodePng(&fb, png[..])
+    assert(pn > 40)
+    assert(png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8)
+    assert(text.Equal(png[pn - 8..pn - 4], b"IEND"))
+}
+
+test "per-tab history truncates the forward branch and evicts the oldest address" {
+    var b: Browser
+    b.count = 2
+    Visit(&mut b, b"about:meo")
+    Visit(&mut b, b"about:guide")
+    assert(toggleSave(&mut b) == REDRAW)
+    b.tabs[0].index = 0
+    Visit(&mut b, b"about:keys")
+    Visit(&mut b, b"about:keys")
+    assert(b.tabs[0].count == 2 && text.Equal(Current(&b), b"about:keys"))
+    assert(text.Equal(b.saved[0].bytes[..b.saved[0].len], b"about:guide"))
+    b.active = 1
+    var address: [1]u8
+    for i in 0..30 {
+        address[0] = i as u8
+        Visit(&mut b, address[..])
+    }
+    assert(b.tabs[1].count == 24 && b.tabs[1].index == 23)
+    assert(b.tabs[1].entries[0].bytes[0] == 6u8 && Current(&b)[0] == 29u8)
+    b.active = 0
+    assert(text.Equal(Current(&b), b"about:keys"))
+}
+
+test "element search reveals the matching reference and supplies a scroll target" {
+    var b: Browser
+    b.lens.count = 2
+    b.lens.items[0].role = b"heading"
+    b.lens.items[1].role = b"button"
+    b.lens.items[1].label = b"Find Mars"
+    b.lens.items[1].id = 77u32
+    b.lens.items[1].y = 1000i32
+    b.query = text.Put(b.search[..], 0, b"mars")
+    UpdateLens(&mut b)
+    assert(b.total == 1 && reveal(&mut b, 0) == SCROLL)
+    assert(b.highlight == 77u32 && b.scrollTo == 888i32)
+    b.query = text.Put(b.search[..], 0, b"HEAD")
+    filter(&mut b)
+    assert(b.total == 1 && b.matches[0] == 0)
+}
+
+test "backspace handles a complete accented character and the fallback paints the accent" {
+    var b: Browser
+    WriteAddress(&mut b.address, "Mèo".bytes())
+    b.cursor = b.address.len
+    assert(editAddress(&mut b, 0u8, true, false) == REDRAW)
+    assert(editAddress(&mut b, 8u8, false, false) == REDRAW)
+    assert(text.Equal(b.address.bytes[..b.address.len], b"Mo"))
+    assert(glyphRow(232u8, 0) != 0u8 && glyphRow(232u8, 1) != 0u8)
+}

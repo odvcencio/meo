@@ -1,0 +1,325 @@
+// meo.engine — Canonical Semantic & Action Graph builder, Markdown Reader,
+// and HTML <table> extractor.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct AXGraph {
+    count: usize,
+    pool_len: usize,
+    nodes: [1024]protocol.AXNode,
+    pool: [65536]u8,
+}
+
+func axPoolAdd(g: &mut AXGraph, src: []u8, off_out: &mut u32, len_out: &mut u32) {
+    if g.pool_len + src.len > g.pool.len {
+        *off_out = 0u32
+        * len_out = 0u32
+        return
+    }
+    let off = g.pool_len
+    let _end = text.Put(g.pool[..], off, src)
+    g.pool_len += src.len
+    * off_out = off as u32
+    * len_out = src.len as u32
+}
+
+func roleForTag(tag: []u8) -> ?[]u8 {
+    if text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") {
+        return some(b"heading")
+    }
+    if text.Equal(tag, b"a") {
+        return some(b"link")
+    }
+    if text.Equal(tag, b"button") {
+        return some(b"button")
+    }
+    if text.Equal(tag, b"input") {
+        return some(b"textbox")
+    }
+    if text.Equal(tag, b"p") {
+        return some(b"paragraph")
+    }
+    if text.Equal(tag, b"nav") {
+        return some(b"navigation")
+    }
+    if text.Equal(tag, b"main") {
+        return some(b"main")
+    }
+    if text.Equal(tag, b"table") {
+        return some(b"table")
+    }
+    if text.Equal(tag, b"tr") {
+        return some(b"row")
+    }
+    if text.Equal(tag, b"th") {
+        return some(b"columnheader")
+    }
+    if text.Equal(tag, b"td") {
+        return some(b"cell")
+    }
+    if text.Equal(tag, b"li") {
+        return some(b"listitem")
+    }
+    if text.Equal(tag, b"form") {
+        return some(b"form")
+    }
+    return none
+}
+
+func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
+    if g.count >= protocol.MAX_AX_NODES {
+        return
+    }
+    let nd = doc.nodes[idx as usize]
+    if nd.display == DISP_NONE {
+        return
+    }
+    var nextDepth = depth
+    if nd.kind == NODE_ELEM {
+        let tag = NodeTag(doc, idx)
+        var roleOpt = GetAttr(doc, idx, b"role")
+        if roleOpt.is_none() {
+            roleOpt = roleForTag(tag)
+        }
+        if roleOpt.is_some() {
+            let role = roleOpt.val
+            var nameBuf: [256]u8
+            var nameLen: usize
+            let aria = GetAttr(doc, idx, b"aria-label")
+            if aria.is_some() && aria.val.len <= nameBuf.len {
+                nameLen = text.Put(nameBuf[..], 0, aria.val)
+            } else if text.Equal(tag, b"input") {
+                let ph = GetAttr(doc, idx, b"placeholder")
+                if ph.is_some() && ph.val.len <= nameBuf.len {
+                    nameLen = text.Put(nameBuf[..], 0, ph.val)
+                }
+            } else if text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"p") || text.Equal(tag, b"th") || text.Equal(tag, b"td") || text.Equal(tag, b"li") {
+                nameLen = CollectText(doc, idx, nameBuf[..], 0)
+            }
+            let valAttr = GetAttr(doc, idx, b"value")
+            let hrefAttr = GetAttr(doc, idx, b"href")
+            let focusable = text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"input")
+            var ro: u32
+            var rl: u32
+            var no: u32
+            var nl: u32
+            var vo: u32
+            var vl: u32
+            var ho: u32
+            var hl: u32
+            axPoolAdd(g, role, &mut ro, &mut rl)
+            axPoolAdd(g, nameBuf[0..nameLen], &mut no, &mut nl)
+            if valAttr.is_some() {
+                axPoolAdd(g, valAttr.val, &mut vo, &mut vl)
+            }
+            if hrefAttr.is_some() {
+                axPoolAdd(g, hrefAttr.val, &mut ho, &mut hl)
+            }
+            let slot = g.count
+            g.count += 1
+            g.nodes[slot] = protocol.AXNode.{ ref_id: idx as u32, dom_node: idx as u32, depth: depth, focusable: focusable, focused: nd.focused, checked: nd.checked, disabled: nd.disabled, taint: protocol.TAINT_UNTRUSTED_WEB, x: nd.lx, y: nd.ly, w: nd.lw, h: nd.lh, role_off: ro, role_len: rl, name_off: no, name_len: nl, val_off: vo, val_len: vl, href_off: ho, href_len: hl }
+            nextDepth = depth + 1u16
+        }
+    }
+    var c = nd.first_child
+    while c >= 0i32 {
+        buildAxWalk(doc, c, nextDepth, g)
+        c = doc.nodes[c as usize].next_sibling
+    }
+}
+
+func BuildAXGraph(doc: &Document, g: &mut AXGraph) {
+    g.count = 0
+    g.pool_len = 0
+    buildAxWalk(doc, 0i32, 0u16, g)
+}
+
+func FindDomByRef(g: &AXGraph, ref_id: u32) -> i32 {
+    for i in 0..g.count {
+        if g.nodes[i].ref_id == ref_id {
+            return g.nodes[i].dom_node as i32
+        }
+    }
+    return -1i32
+}
+
+// Walk backwards to give the innermost painted control priority.
+func HitTest(g: &AXGraph, x: i32, y: i32) -> u32 {
+    var i = g.count
+    while i > 0 {
+        i -= 1
+        let n = g.nodes[i]
+        if n.focusable && !n.disabled && x >= n.x && y >= n.y && x < n.x + n.w && y < n.y + n.h {
+            return n.ref_id
+        }
+    }
+    return 0u32
+}
+
+func FocusNext(g: &AXGraph) -> u32 {
+    var first: u32
+    var passed = false
+    for i in 0..g.count {
+        let n = g.nodes[i]
+        if n.focusable && !n.disabled {
+            if passed {
+                return n.ref_id
+            }
+            if first == 0u32 {
+                first = n.ref_id
+            }
+        }
+        if n.focused {
+            passed = true
+        }
+    }
+    return first
+}
+
+func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
+    var p = at
+    let nd = doc.nodes[idx as usize]
+    if nd.display == DISP_NONE || p + 64 >= out.len {
+        return p
+    }
+    if nd.kind == NODE_ELEM {
+        let tag = NodeTag(doc, idx)
+        if text.Equal(tag, b"h1") {
+            p = text.Put(out, p, b"# ")
+        } else if text.Equal(tag, b"h2") {
+            p = text.Put(out, p, b"## ")
+        } else if text.Equal(tag, b"h3") {
+            p = text.Put(out, p, b"### ")
+        } else if text.Equal(tag, b"li") {
+            p = text.Put(out, p, b"- ")
+        } else if text.Equal(tag, b"input") {
+            let ph = GetAttr(doc, idx, b"placeholder")
+            let val = GetAttr(doc, idx, b"value")
+            p = text.Put(out, p, b"[input")
+            if ph.is_some() {
+                p = text.Put(out, p, b" placeholder=\"")
+                p = text.Put(out, p, ph.val)
+                p = text.Put(out, p, b"\"")
+            }
+            if val.is_some() {
+                p = text.Put(out, p, b" value=\"")
+                p = text.Put(out, p, val.val)
+                p = text.Put(out, p, b"\"")
+            }
+            p = text.Put(out, p, b"]\n")
+            return p
+        }
+        var c = nd.first_child
+        while c >= 0i32 {
+            p = mdWalk(doc, c, out, p)
+            c = doc.nodes[c as usize].next_sibling
+        }
+        if (text.Equal(tag, b"td") || text.Equal(tag, b"th")) && nd.next_sibling >= 0i32 {
+            p = text.Put(out, p, b" | ")
+        }
+        if text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") || text.Equal(tag, b"p") || text.Equal(tag, b"li") || text.Equal(tag, b"button") || text.Equal(tag, b"tr") || (text.Equal(tag, b"a") && nd.display == DISP_BLOCK) {
+            p = text.Put(out, p, b"\n")
+        }
+        return p
+    }
+    if nd.kind == NODE_TEXT {
+        let t = NodeText(doc, idx)
+        if p + t.len < out.len {
+            p = text.Put(out, p, t)
+        }
+        return p
+    }
+    var c = nd.first_child
+    while c >= 0i32 {
+        p = mdWalk(doc, c, out, p)
+        c = doc.nodes[c as usize].next_sibling
+    }
+    return p
+}
+
+func ExtractMarkdown(doc: &Document, mut out: []mut u8) -> usize {
+    return mdWalk(doc, 0i32, out, 0)
+}
+
+func ExtractTablesJson(doc: &Document, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"[")
+    var tCount: usize
+    for i in 1..doc.node_count {
+        if doc.nodes[i].kind != NODE_ELEM || !text.Equal(NodeTag(doc, i as i32), b"table") {
+            continue
+        }
+        if tCount > 0 {
+            p = text.Put(out, p, b",")
+        }
+        tCount += 1
+        p = text.Put(out, p, b"[")
+        var rCount: usize
+        var row = doc.nodes[i].first_child
+        while row >= 0i32 {
+            let rTag = NodeTag(doc, row)
+            if text.Equal(rTag, b"thead") || text.Equal(rTag, b"tbody") {
+                var sub = doc.nodes[row as usize].first_child
+                while sub >= 0i32 {
+                    if text.Equal(NodeTag(doc, sub), b"tr") {
+                        if rCount > 0 {
+                            p = text.Put(out, p, b",")
+                        }
+                        rCount += 1
+                        p = text.Put(out, p, b"[")
+                        var cCount: usize
+                        var cell = doc.nodes[sub as usize].first_child
+                        while cell >= 0i32 {
+                            let ct = NodeTag(doc, cell)
+                            if text.Equal(ct, b"td") || text.Equal(ct, b"th") {
+                                if cCount > 0 {
+                                    p = text.Put(out, p, b",")
+                                }
+                                cCount += 1
+                                var tb: [128]u8
+                                let tl = CollectText(doc, cell, tb[..], 0)
+                                p = text.Put(out, p, b"\"")
+                                p = protocol.AppendJsonEscaped(out, p, tb[0..tl])
+                                p = text.Put(out, p, b"\"")
+                            }
+                            cell = doc.nodes[cell as usize].next_sibling
+                        }
+                        p = text.Put(out, p, b"]")
+                    }
+                    sub = doc.nodes[sub as usize].next_sibling
+                }
+            } else if text.Equal(rTag, b"tr") {
+                if rCount > 0 {
+                    p = text.Put(out, p, b",")
+                }
+                rCount += 1
+                p = text.Put(out, p, b"[")
+                var cCount: usize
+                var cell = doc.nodes[row as usize].first_child
+                while cell >= 0i32 {
+                    let ct = NodeTag(doc, cell)
+                    if text.Equal(ct, b"td") || text.Equal(ct, b"th") {
+                        if cCount > 0 {
+                            p = text.Put(out, p, b",")
+                        }
+                        cCount += 1
+                        var tb: [128]u8
+                        let tl = CollectText(doc, cell, tb[..], 0)
+                        p = text.Put(out, p, b"\"")
+                        p = protocol.AppendJsonEscaped(out, p, tb[0..tl])
+                        p = text.Put(out, p, b"\"")
+                    }
+                    cell = doc.nodes[cell as usize].next_sibling
+                }
+                p = text.Put(out, p, b"]")
+            }
+            row = doc.nodes[row as usize].next_sibling
+        }
+        p = text.Put(out, p, b"]")
+    }
+    p = text.Put(out, p, b"]")
+    return p
+}

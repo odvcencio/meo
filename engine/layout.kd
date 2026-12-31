@@ -1,0 +1,239 @@
+// meo.engine — Block, Inline, Flexbox, 2D Grid, and Table layout engine.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+func lineHeight(scale: u8) -> i32 {
+    return protocol.GlyphHeight(scale) + 8i32
+}
+
+// Break at the last space that fits, or split a long word. The painter
+// consumes exactly the same slices as layout.
+func lineEnd(t: []u8, start: usize, width: i32, scale: u8) -> usize {
+    return breakLine(t, start, width, scale, false)
+}
+
+func breakLine(t: []u8, start: usize, width: i32, scale: u8, bold: bool) -> usize {
+    var end = start + protocol.Fit(t[start..t.len], width, scale, bold)
+    if end == t.len {
+        return end
+    }
+    if end == start {
+        let _ch = protocol.ReadChar(t, &mut end)
+        return end
+    }
+    var i = end
+    while i > start {
+        if isWs(t[i]) {
+            return i
+        }
+        i -= 1
+    }
+    return end
+}
+
+func skipSpaces(t: []u8, pos: usize) -> usize {
+    var i = pos
+    while i < t.len && isWs(t[i]) {
+        i += 1
+    }
+    return i
+}
+
+func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i32 {
+    let nd = doc.nodes[idx as usize]
+    if nd.display == DISP_NONE {
+        doc.nodes[idx as usize].lx = x
+        doc.nodes[idx as usize].ly = y
+        doc.nodes[idx as usize].lw = 0i32
+        doc.nodes[idx as usize].lh = 0i32
+        return 0i32
+    }
+    if nd.kind == NODE_TEXT {
+        let t = NodeText(doc, idx)
+        let parentIdx = nd.parent
+        let sc = if parentIdx >= 0i32 && doc.nodes[parentIdx as usize].font_scale > 0u8 {
+            doc.nodes[parentIdx as usize].font_scale
+        } else {
+            1u8
+        }
+        var pos: usize
+        var totalH: i32
+        while pos < t.len {
+            pos = skipSpaces(t, breakLine(t, pos, avail_w, sc, doc.nodes[parentIdx as usize].bold))
+            totalH += lineHeight(sc)
+        }
+        doc.nodes[idx as usize].lx = x
+        doc.nodes[idx as usize].ly = y
+        doc.nodes[idx as usize].lw = avail_w
+        doc.nodes[idx as usize].lh = totalH
+        return totalH
+    }
+    let tag = NodeTag(doc, idx)
+    let m = nd.margin
+    let pad = nd.pad
+    let boxX = x + m
+    let boxY = y + m
+    var boxW = avail_w - m * 2i32
+    if nd.req_w > 0i32 && nd.req_w < boxW {
+        boxW = nd.req_w
+    }
+    if boxW < 16i32 {
+        boxW = 16i32
+    }
+    let innerX = boxX + pad
+    let innerY = boxY + pad
+    var innerW = boxW - pad * 2i32
+    if innerW < 8i32 {
+        innerW = 8i32
+    }
+    // Void interactive element: <input>.
+    if text.Equal(tag, b"input") {
+        let h = if nd.req_h > 0i32 {
+            nd.req_h
+        } else {
+            lineHeight(1u8) + pad * 2i32
+        }
+        let w = if nd.req_w == 0i32 && boxW > 280i32 {
+            280i32
+        } else {
+            boxW
+        }
+        doc.nodes[idx as usize].lx = boxX
+        doc.nodes[idx as usize].ly = boxY
+        doc.nodes[idx as usize].lw = w
+        doc.nodes[idx as usize].lh = h
+        return h + m * 2i32
+    }
+    var usedH: i32
+    if text.Equal(tag, b"svg") {
+        usedH = svgLength(doc, idx, b"height")
+    } else if nd.display == DISP_GRID && nd.grid_cols > 0u8 {
+        let cols = nd.grid_cols as i32
+        let gap = nd.gap
+        let cellW = (innerW - gap * (cols - 1i32)) / cols
+        var col: i32
+        var rowCount: i32
+        var rowY = innerY
+        var rowMaxH: i32
+        var c = nd.first_child
+        while c >= 0i32 {
+            if doc.nodes[c as usize].display != DISP_NONE {
+                let cx = innerX + col * (cellW + gap)
+                let ch = layoutNode(doc, c, cx, rowY, cellW)
+                if ch > rowMaxH {
+                    rowMaxH = ch
+                }
+                col += 1i32
+                if col >= cols {
+                    if rowCount > 0i32 {
+                        usedH += gap
+                    }
+                    usedH += rowMaxH
+                    rowCount += 1i32
+                    col = 0i32
+                    rowY += rowMaxH + gap
+                    rowMaxH = 0i32
+                }
+            }
+            c = doc.nodes[c as usize].next_sibling
+        }
+        if col > 0i32 {
+            if rowCount > 0i32 {
+                usedH += gap
+            }
+            usedH += rowMaxH
+        }
+    } else if nd.display == DISP_FLEX && nd.flex_row {
+        var childCount: i32
+        var c0 = nd.first_child
+        while c0 >= 0i32 {
+            if doc.nodes[c0 as usize].display != DISP_NONE {
+                childCount += 1i32
+            }
+            c0 = doc.nodes[c0 as usize].next_sibling
+        }
+        if childCount > 0i32 {
+            let gap = nd.gap
+            let cellW = (innerW - gap * (childCount - 1i32)) / childCount
+            var cx = innerX
+            var maxH: i32
+            var c = nd.first_child
+            while c >= 0i32 {
+                if doc.nodes[c as usize].display != DISP_NONE {
+                    let ch = layoutNode(doc, c, cx, innerY, cellW)
+                    if ch > maxH {
+                        maxH = ch
+                    }
+                    cx += cellW + gap
+                }
+                c = doc.nodes[c as usize].next_sibling
+            }
+            usedH = maxH
+        }
+    } else {
+        var cy = innerY
+        var cursor: i32
+        var rowHeight: i32
+        var c = nd.first_child
+        while c >= 0i32 {
+            let child = doc.nodes[c as usize]
+            if child.display != DISP_NONE {
+                var w = innerW
+                let inlineRun = child.kind == NODE_TEXT || child.display == DISP_INLINE
+                if inlineRun {
+                    var label: [1024]u8
+                    let n = CollectText(doc, c, label[..], 0)
+                    let scale = if child.kind == NODE_TEXT {
+                        nd.font_scale
+                    } else {
+                        child.font_scale
+                    }
+                    let need = protocol.Measure(label[0..n], scale, if child.kind == NODE_TEXT {
+                        nd.bold
+                    } else {
+                        child.bold
+                    }) + 2i32 * (child.pad + child.margin)
+                    if need > 0i32 && need < w {
+                        w = need
+                    }
+                }
+                if !inlineRun || cursor + w > innerW {
+                    cy += rowHeight
+                    cursor = 0i32
+                    rowHeight = 0i32
+                }
+                let ch = layoutNode(doc, c, innerX + cursor, cy, w)
+                if inlineRun {
+                    if ch > rowHeight {
+                        rowHeight = ch
+                    }
+                    cursor += w + protocol.Advance(32u32, nd.font_scale, nd.bold)
+                } else {
+                    cy += ch
+                }
+            }
+            c = child.next_sibling
+        }
+        usedH = cy + rowHeight - innerY
+    }
+    if text.Equal(tag, b"button") && usedH < lineHeight(nd.font_scale) {
+        usedH = lineHeight(nd.font_scale)
+    }
+    var boxH = usedH + pad * 2i32
+    if nd.req_h > boxH {
+        boxH = nd.req_h
+    }
+    doc.nodes[idx as usize].lx = boxX
+    doc.nodes[idx as usize].ly = boxY
+    doc.nodes[idx as usize].lw = boxW
+    doc.nodes[idx as usize].lh = boxH
+    return boxH + m * 2i32
+}
+
+func Layout(doc: &mut Document, viewport_w: i32) -> i32 {
+    return layoutNode(doc, 0i32, 0i32, 0i32, viewport_w)
+}

@@ -1,0 +1,43 @@
+pkg meo.netbroker
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "firewall enforces SSRF and resolves redirect targets safely" {
+    var p = protocol.DefaultPolicy()
+    assert(CheckFetchUrl(&p, b"https://example.com/hello").err == 0)
+    assert(CheckFetchUrl(&p, b"http://127.0.0.1:8080/secret").err != 0)
+    assert(CheckFetchUrl(&p, b"http://169.254.169.254/latest/meta-data").err != 0)
+    var out: [512]u8
+    let n1 = ResolveRedirect(b"https://example.com/a/b", b"/login", out[..])
+    assert(text.Equal(out[0..n1], b"https://example.com/login"))
+    let n2 = ResolveRedirect(b"https://example.com/a/b", b"http://127.0.0.1/evil", out[..])
+    assert(text.Equal(out[0..n2], b"http://127.0.0.1/evil"))
+    // Redirect target must be rejected by firewall.
+    assert(CheckFetchUrl(&p, out[0..n2]).err != 0)
+    let n3 = ResolveRedirect(b"https://example.com/a/b?x=1", b"//cdn.example.com/app.js", out[..])
+    assert(text.Equal(out[0..n3], b"https://cdn.example.com/app.js"))
+    let n4 = ResolveRedirect(b"https://example.com/a/b?x=1", b"?page=2", out[..])
+    assert(text.Equal(out[0..n4], b"https://example.com/a/b?page=2"))
+    let n5 = ResolveRedirect(b"https://example.com/a/b?x=1", b"HTTPS://other.example/ok", out[..])
+    assert(text.Equal(out[0..n5], b"HTTPS://other.example/ok"))
+    var chunkOut: [128]u8
+    let dec = decodeChunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", 128, chunkOut[..])
+    assert(dec.is_some() && text.Equal(chunkOut[0..dec.val], b"hello world"))
+    assert(decodeChunked(b"5\r\nhi", 128, chunkOut[..]).is_none())
+}
+
+test "dot segments are removed only in paths, preserving query, trailing slash and fragment" {
+    var out: [256]u8
+    let base = b"http://site.test/a/b/c?q=1#old"
+    let n = ResolveRedirect(base, b".././d?u=../#../", out[..])
+    assert(text.Equal(out[0..n], b"http://site.test/a/d?u=../#../"))
+    let m = ResolveRedirect(base, b"../../../x//y/..", out[..])
+    assert(text.Equal(out[0..m], b"http://site.test/x//"))
+    let k = ResolveRedirect(base, b"#new", out[..])
+    assert(text.Equal(out[0..k], b"http://site.test/a/b/c?q=1#new"))
+    let z = ResolveRedirect(base, b"//cdn.test/a/../b/%2e", out[..])
+    assert(text.Equal(out[0..z], b"http://cdn.test/b/%2e"))
+}

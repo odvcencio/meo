@@ -1,0 +1,221 @@
+// meo.protocol — canonical Semantic & Action Graph representation (dual output
+// alongside DisplayList) exposed over WebMCP and Plan 9 9P2000.L.
+// Zero host capabilities.
+pkg meo.protocol
+
+import std.text
+
+const (
+    TAINT_UNTRUSTED_WEB: u8 = 1u8
+    TAINT_TRUSTED_CHROME: u8 = 0u8
+)
+
+struct AXNode {
+    ref_id: u32,
+    dom_node: u32,
+    depth: u16,
+    focusable: bool,
+    focused: bool,
+    checked: bool,
+    disabled: bool,
+    taint: u8,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    role_off: u32,
+    role_len: u32,
+    name_off: u32,
+    name_len: u32,
+    val_off: u32,
+    val_len: u32,
+    href_off: u32,
+    href_len: u32,
+}
+
+func hexNibble(v: u8) -> u8 {
+    return if v < 10u8 {
+        48u8 + v
+    } else {
+        97u8 + (v - 10u8)
+    }
+}
+
+func AppendJsonEscaped(mut dst: []mut u8, at: usize, src: []u8) -> usize {
+    var p = at
+    for i in 0..src.len {
+        let c = src[i]
+        if p + 6 >= dst.len {
+            break
+        }
+        if c == 34u8 {
+            dst[p] = 92u8
+            dst[p + 1] = 34u8
+            p += 2
+        } else if c == 92u8 {
+            dst[p] = 92u8
+            dst[p + 1] = 92u8
+            p += 2
+        } else if c == 10u8 {
+            dst[p] = 92u8
+            dst[p + 1] = 110u8
+            p += 2
+        } else if c == 13u8 {
+            dst[p] = 92u8
+            dst[p + 1] = 114u8
+            p += 2
+        } else if c == 9u8 {
+            dst[p] = 92u8
+            dst[p + 1] = 116u8
+            p += 2
+        } else if c < 32u8 {
+            dst[p] = 92u8
+            dst[p + 1] = 117u8
+            dst[p + 2] = 48u8
+            dst[p + 3] = 48u8
+            dst[p + 4] = hexNibble((c >> 4u8) & 15u8)
+            dst[p + 5] = hexNibble(c & 15u8)
+            p += 6
+        } else {
+            dst[p] = c
+            p += 1
+        }
+    }
+    return p
+}
+
+func appendU32Ascii(mut dst: []mut u8, at: usize, v: u32) -> usize {
+    var digs: [12]u8
+    var n: usize
+    var x = v
+    while true {
+        digs[n] = (48u32 + (x % 10u32)) as u8
+        n += 1
+        x /= 10u32
+        if x == 0u32 {
+            break
+        }
+    }
+    var p = at
+    while n > 0 && p < dst.len {
+        n -= 1
+        dst[p] = digs[n]
+        p += 1
+    }
+    return p
+}
+
+func appendI32Ascii(mut dst: []mut u8, at: usize, v: i32) -> usize {
+    var p = at
+    var uv: u32
+    if v < 0i32 {
+        if p >= dst.len {
+            return p
+        }
+        dst[p] = 45u8
+        p += 1
+        uv = (0i64 - (v as i64)) as u32
+    } else {
+        uv = v as u32
+    }
+    return appendU32Ascii(dst, p, uv)
+}
+
+func FormatAXNodesJson(nodes: []AXNode, pool: []u8, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"[")
+    for i in 0..nodes.len {
+        if p + 128 >= out.len {
+            break
+        }
+        let nd = nodes[i]
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        let role = pool[nd.role_off as usize..(nd.role_off + nd.role_len) as usize]
+        let name = pool[nd.name_off as usize..(nd.name_off + nd.name_len) as usize]
+        let val = pool[nd.val_off as usize..(nd.val_off + nd.val_len) as usize]
+        let href = pool[nd.href_off as usize..(nd.href_off + nd.href_len) as usize]
+        p = text.Put(out, p, b"{\"ref\":\"e")
+        p = appendU32Ascii(out, p, nd.ref_id)
+        p = text.Put(out, p, b"\",\"role\":\"")
+        p = AppendJsonEscaped(out, p, role)
+        p = text.Put(out, p, b"\",\"name\":\"")
+        p = AppendJsonEscaped(out, p, name)
+        p = text.Put(out, p, b"\"")
+        if val.len > 0 {
+            p = text.Put(out, p, b",\"value\":\"")
+            p = AppendJsonEscaped(out, p, val)
+            p = text.Put(out, p, b"\"")
+        }
+        if href.len > 0 {
+            p = text.Put(out, p, b",\"href\":\"")
+            p = AppendJsonEscaped(out, p, href)
+            p = text.Put(out, p, b"\"")
+        }
+        if nd.focusable {
+            p = text.Put(out, p, b",\"focusable\":true")
+        }
+        if nd.focused {
+            p = text.Put(out, p, b",\"focused\":true")
+        }
+        if nd.checked {
+            p = text.Put(out, p, b",\"checked\":true")
+        }
+        if nd.disabled {
+            p = text.Put(out, p, b",\"disabled\":true")
+        }
+        p = text.Put(out, p, b",\"box\":[")
+        p = appendI32Ascii(out, p, nd.x)
+        p = text.Put(out, p, b",")
+        p = appendI32Ascii(out, p, nd.y)
+        p = text.Put(out, p, b",")
+        p = appendI32Ascii(out, p, nd.w)
+        p = text.Put(out, p, b",")
+        p = appendI32Ascii(out, p, nd.h)
+        p = text.Put(out, p, b"],\"taint\":\"")
+        p = text.Put(out, p, if nd.taint == TAINT_UNTRUSTED_WEB {
+            b"untrusted_web"
+        } else {
+            b"chrome"
+        })
+        p = text.Put(out, p, b"\"}")
+    }
+    p = text.Put(out, p, b"]")
+    return p
+}
+
+func FormatAXNodesText(nodes: []AXNode, pool: []u8, mut out: []mut u8) -> usize {
+    var p: usize
+    for i in 0..nodes.len {
+        if p + 64 >= out.len {
+            break
+        }
+        let nd = nodes[i]
+        var d: u16
+        while d < nd.depth && d < 8u16 && p + 2 < out.len {
+            out[p] = 32u8
+            out[p + 1] = 32u8
+            p += 2
+            d += 1u16
+        }
+        let role = pool[nd.role_off as usize..(nd.role_off + nd.role_len) as usize]
+        let name = pool[nd.name_off as usize..(nd.name_off + nd.name_len) as usize]
+        let val = pool[nd.val_off as usize..(nd.val_off + nd.val_len) as usize]
+        p = text.Put(out, p, b"[e")
+        p = appendU32Ascii(out, p, nd.ref_id)
+        p = text.Put(out, p, b"] ")
+        p = text.Put(out, p, role)
+        if name.len > 0 {
+            p = text.Put(out, p, b" \"")
+            p = text.Put(out, p, name)
+            p = text.Put(out, p, b"\"")
+        }
+        if val.len > 0 {
+            p = text.Put(out, p, b" value=\"")
+            p = text.Put(out, p, val)
+            p = text.Put(out, p, b"\"")
+        }
+        p = text.Put(out, p, b"\n")
+    }
+    return p
+}

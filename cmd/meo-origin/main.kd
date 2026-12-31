@@ -1,0 +1,259 @@
+// cmd/meo-origin — zero-/fs, zero-/net, zero-/env sealed Origin Renderer Cell.
+// Runs HTML5 parsing, CSS cascade, Flex/Grid/Table layout, A11y/Semantic Graph,
+// Markdown/table extraction, MDL1 DisplayList painting, and bounded W^X script.
+pkg main
+
+import (
+    meo.engine
+    meo.protocol
+    std.cell
+    std.text
+)
+
+const MAX_IPC: usize = 524288
+
+func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
+    var out: [524300]u8
+    let n = protocol.EncodeMsg(op, 0u8, payload, out[..])
+    if n > 0 {
+        let _w = cell.WriteFrameStdio(out[0..n], MAX_IPC)
+    }
+}
+
+func rebuild(doc: &mut engine.Document, ax: &mut engine.AXGraph, vw: i32) {
+    engine.ApplyStyles(doc)
+    let _h = engine.Layout(doc, vw)
+    engine.BuildAXGraph(doc, ax)
+}
+
+func focus(doc: &mut engine.Document, target: i32) {
+    for i in 0..doc.node_count {
+        doc.nodes[i].focused = (i as i32) == target
+    }
+}
+
+func focused(doc: &engine.Document) -> i32 {
+    for i in 0..doc.node_count {
+        if doc.nodes[i].focused {
+            return i as i32
+        }
+    }
+    return -1i32
+}
+
+func editInput(doc: &mut engine.Document, idx: i32, key: u8) -> bool {
+    if idx < 0i32 || !text.Equal(engine.NodeTag(doc, idx), b"input") {
+        return false
+    }
+    let prev = engine.GetAttr(doc, idx, b"value") ?? b""
+    if key == 8u8 && prev.len > 0 {
+        var end = prev.len - 1
+        while end > 0 && (prev[end] & 192u8) == 128u8 {
+            end -= 1
+        }
+        return engine.SetAttr(doc, idx, b"value", prev[0..end])
+    }
+    var buf: [2048]u8
+    if key < 32u8 || key > 126u8 || prev.len >= buf.len {
+        return false
+    }
+    let n = text.Put(buf[..], 0, prev)
+    buf[n] = key
+    return engine.SetAttr(doc, idx, b"value", buf[0..n + 1])
+}
+
+func clampScroll(y: i32, height: i32, vh: i32) -> i32 {
+    if height <= vh || y <= 0i32 {
+        return 0i32
+    }
+    if y > height - vh {
+        return height - vh
+    }
+    return y
+}
+
+func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
+    // Optional inherited memfd shared memory on FD 3 for zero-copy DisplayList export.
+    var shm = cell.ShmAttach(3, 262144)
+    let hasShm = shm.err == 0
+    defer {
+        if hasShm {
+            cell.ShmClose(&mut shm.val)
+        }
+    }
+    var doc: engine.Document
+    engine.NewDocument(&mut doc)
+    var ax: engine.AXGraph
+    var script: engine.ScriptState
+    engine.InitScript(&mut script)
+    var ps: engine.PaintState
+    var vw: i32 = 960i32
+    var vh: i32 = 640i32
+    var rx: [524288]u8
+    var tx: [524288]u8
+    while true {
+        let nRes = cell.ReadFrameStdio(rx[..], MAX_IPC)
+        if nRes.err != 0 {
+            break
+        }
+        var hdr: protocol.MsgHeader
+        let payOpt = protocol.DecodeMsg(rx[0..nRes.val], &mut hdr)
+        if payOpt.is_none() {
+            sendResp(protocol.OP_RESP_ERR, b"bad MEO1 frame")
+            continue
+        }
+        let pay = payOpt.val
+        if hdr.op == protocol.OP_QUIT {
+            sendResp(protocol.OP_RESP_OK, b"bye")
+            break
+        }
+        if hdr.op == protocol.OP_METRICS && pay.len == protocol.advances.len {
+            let _copied = text.Put(protocol.advances[..], 0, pay)
+            sendResp(protocol.OP_RESP_OK, b"ok")
+            continue
+        }
+        if hdr.op == protocol.OP_LOAD_DOC {
+            if pay.len >= 8 {
+                let w = protocol.GetI32Le(pay, 0)
+                let h = protocol.GetI32Le(pay, 4)
+                if w >= 200i32 && w <= 1280i32 {
+                    vw = w
+                }
+                if h >= 200i32 && h <= 800i32 {
+                    vh = h
+                }
+                ps.scroll = 0i32
+                engine.InitScript(&mut script)
+                engine.ParseHtml(&mut doc, pay[8..pay.len])
+                rebuild(&mut doc, &mut ax, vw)
+                sendResp(protocol.OP_RESP_OK, b"loaded")
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"short load payload")
+            }
+            continue
+        }
+        let height = doc.nodes[0].lh
+        ps.scroll = clampScroll(ps.scroll, height, vh)
+        if hdr.op == protocol.OP_SCROLL && pay.len == 4 {
+            ps.scroll = clampScroll(protocol.GetI32Le(pay, 0), height, vh)
+            sendResp(protocol.OP_RESP_OK, b"")
+            continue
+        }
+        if hdr.op == protocol.OP_PAGE_INFO {
+            let title: []u8 = doc.pool[doc.title_off as usize..(doc.title_off + doc.title_len) as usize]
+            let n = protocol.EncodeLens(height, ps.scroll, if title.len <= 1024 {
+                title
+            } else {
+                b""
+            }, ax.nodes[..ax.count], ax.pool[..ax.pool_len], tx[..])
+            sendResp(protocol.OP_RESP_OK, tx[..n])
+            continue
+        }
+        if hdr.op == protocol.OP_QUERY_A11Y {
+            if hdr.flags == 1u8 {
+                let n = protocol.FormatAXNodesText(ax.nodes[0..ax.count], ax.pool[0..ax.pool_len], tx[..])
+                sendResp(protocol.OP_RESP_OK, tx[0..n])
+            } else {
+                let n = protocol.FormatAXNodesJson(ax.nodes[0..ax.count], ax.pool[0..ax.pool_len], tx[..])
+                sendResp(protocol.OP_RESP_OK, tx[0..n])
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_QUERY_MARKDOWN {
+            let n = engine.ExtractMarkdown(&doc, tx[..])
+            sendResp(protocol.OP_RESP_OK, tx[0..n])
+            continue
+        }
+        if hdr.op == protocol.OP_QUERY_TABLES {
+            let n = engine.ExtractTablesJson(&doc, tx[..])
+            sendResp(protocol.OP_RESP_OK, tx[0..n])
+            continue
+        }
+        if hdr.op == protocol.OP_RENDER {
+            let dn = engine.Paint(&doc, vw, vh, &mut ps, tx[..])
+            if dn == 0 {
+                sendResp(protocol.OP_RESP_ERR, b"paint overflow")
+            } else if hasShm && dn <= shm.val.size {
+                let _c = text.Put(shm.val.view, 0, tx[0..dn])
+                var meta: [4]u8
+                protocol.PutU32Le(meta[..], 0, dn as u32)
+                sendResp(protocol.OP_RESP_OK, meta[..])
+            } else {
+                sendResp(protocol.OP_RESP_OK, tx[0..dn])
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_QUERY_CONSOLE {
+            sendResp(protocol.OP_RESP_OK, script.console_buf[0..script.console_len])
+            continue
+        }
+        if hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE || hdr.op == protocol.OP_POINTER || hdr.op == protocol.OP_KEY {
+            var target = -1i32
+            var activate = true
+            if hdr.op == protocol.OP_POINTER && pay.len == 8 {
+                let hit = engine.HitTest(&ax, protocol.GetI32Le(pay, 0), protocol.GetI32Le(pay, 4) + ps.scroll)
+                target = engine.FindDomByRef(&ax, hit)
+            } else if hdr.op == protocol.OP_KEY && pay.len == 1 {
+                target = focused(&doc)
+                if pay[0] == 9u8 {
+                    target = engine.FindDomByRef(&ax, engine.FocusNext(&ax))
+                    activate = false
+                } else if pay[0] != 13u8 {
+                    if !editInput(&mut doc, target, pay[0]) {
+                        sendResp(protocol.OP_RESP_ERR, b"no editable focus")
+                        continue
+                    }
+                    activate = false
+                }
+            } else if (hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE) && pay.len >= 4 {
+                target = engine.FindDomByRef(&ax, protocol.GetU32Le(pay, 0))
+            }
+            if target < 0i32 || doc.nodes[target as usize].disabled {
+                sendResp(protocol.OP_RESP_ERR, b"unavailable control")
+                continue
+            }
+            if hdr.op == protocol.OP_ACT_TYPE {
+                if !text.Equal(engine.NodeTag(&doc, target), b"input") || pay.len > 2052 || !engine.SetAttr(&mut doc, target, b"value", pay[4..pay.len]) {
+                    sendResp(protocol.OP_RESP_ERR, b"not editable")
+                    continue
+                }
+                activate = false
+            }
+            focus(&mut doc, target)
+            var ok = true
+            if activate {
+                doc.nodes[target as usize].click_count += 1u32
+                let onclick = engine.GetAttr(&doc, target, b"onclick")
+                if onclick.is_some() {
+                    ok = engine.EvalScript(&mut script, &mut doc, onclick.val)
+                }
+            }
+            rebuild(&mut doc, &mut ax, vw)
+            let node = doc.nodes[target as usize]
+            if node.ly < ps.scroll || node.ly + node.lh > ps.scroll + vh {
+                ps.scroll = clampScroll(node.ly - vh / 3i32, doc.nodes[0].lh, vh)
+            }
+            if !ok {
+                sendResp(protocol.OP_RESP_ERR, b"unsupported handler")
+            } else if activate && text.Equal(engine.NodeTag(&doc, target), b"a") {
+                // Only the supervisor and broker can authorize navigation.
+                sendResp(protocol.OP_RESP_OK, engine.GetAttr(&doc, target, b"href") ?? b"")
+            } else {
+                sendResp(protocol.OP_RESP_OK, b"")
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_EVAL_SCRIPT {
+            let ok = engine.EvalScript(&mut script, &mut doc, pay)
+            rebuild(&mut doc, &mut ax, vw)
+            if ok {
+                sendResp(protocol.OP_RESP_OK, script.console_buf[0..script.console_len])
+            } else {
+                sendResp(protocol.OP_RESP_ERR, script.console_buf[0..script.console_len])
+            }
+            continue
+        }
+        sendResp(protocol.OP_RESP_ERR, b"unknown op")
+    }
+    return 0
+}

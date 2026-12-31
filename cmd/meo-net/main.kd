@@ -1,0 +1,95 @@
+// cmd/meo-net — sealed Network Broker Cell (zero /fs, zero /gpu, zero parsing).
+// Enforces SSRF/private-IP/metadata firewall on initial URL and every redirect.
+pkg main
+
+import (
+    meo.netbroker
+    meo.protocol
+    std.cell
+    std.text
+)
+
+const MAX_IPC: usize = 524288
+
+func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
+    var out: [524300]u8
+    let n = protocol.EncodeMsg(op, 0u8, payload, out[..])
+    if n > 0 {
+        let _w = cell.WriteFrameStdio(out[0..n], MAX_IPC)
+    }
+}
+
+func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+    var init: [524288]u8
+    let first = cell.ReadFrameStdio(init[..], MAX_IPC)
+    var header: protocol.MsgHeader
+    if first.err != 0 {
+        return 1
+    }
+    let data = protocol.DecodeMsg(init[0..first.val], &mut header)
+    if data.is_none() || header.op != protocol.OP_NET_INIT {
+        return 1
+    }
+    var pos: usize
+    let roots = protocol.ReadField(data.val, 0, &mut pos)
+    let resolvers = protocol.ReadField(data.val, pos, &mut pos)
+    if roots.is_none() || resolvers.is_none() || pos != data.val.len {
+        return 1
+    }
+    let transport = netbroker.Transport.{ roots: roots.val, resolvers: resolvers.val }
+    sendResp(protocol.OP_RESP_OK, b"ready")
+    var rx: [65536]u8
+    var body: [262144]u8
+    while true {
+        let nRes = cell.ReadFrameStdio(rx[..], 65536)
+        if nRes.err != 0 {
+            break
+        }
+        var hdr: protocol.MsgHeader
+        let payOpt = protocol.DecodeMsg(rx[0..nRes.val], &mut hdr)
+        if payOpt.is_none() {
+            sendResp(protocol.OP_RESP_ERR, b"bad MEO1 frame")
+            continue
+        }
+        let pay = payOpt.val
+        if hdr.op == protocol.OP_QUIT {
+            sendResp(protocol.OP_RESP_OK, b"bye")
+            break
+        }
+        if hdr.op == protocol.OP_NET_FETCH {
+            var policy = protocol.DefaultPolicy()
+            if (hdr.flags & 1u8) != 0u8 {
+                policy.allow_local = true
+            }
+            var next: usize
+            let urlOpt = protocol.ReadField(pay, 0, &mut next)
+            if urlOpt.is_none() {
+                sendResp(protocol.OP_RESP_ERR, b"missing url")
+                continue
+            }
+            let cookieOpt = protocol.ReadField(pay, next, &mut next)
+            if cookieOpt.is_none() || !protocol.DecodeHosts(&mut policy, pay[next..pay.len]) {
+                sendResp(protocol.OP_RESP_ERR, b"missing navigation policy")
+                continue
+            }
+            let cookie = cookieOpt.val
+            var resp: netbroker.FetchResponse
+            let fetched = netbroker.Fetch(&transport, &policy, urlOpt.val, cookie, body[..], &mut resp)
+            if fetched.err != 0 {
+                sendResp(protocol.OP_RESP_ERR, b"fetch denied or failed")
+                continue
+            }
+            var tx: [266240]u8
+            var tp: usize
+            protocol.PutU16Le(tx[..], 0, resp.status)
+            tp = 2
+            tp = protocol.PutField(tx[..], tp, resp.final_url_buf[0..resp.final_url_len])
+            tp = protocol.PutField(tx[..], tp, body[0..resp.body_len])
+            let _unused = text.Put(tx[..], 0, tx[0..0])
+            sendResp(protocol.OP_RESP_OK, tx[0..tp])
+            continue
+        }
+        sendResp(protocol.OP_RESP_ERR, b"unknown op")
+    }
+    return 0
+}

@@ -1,0 +1,138 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+const (
+    RPC_TOOL: u8 = 1u8
+    RPC_LIST: u8 = 2u8
+    RPC_INIT: u8 = 3u8
+    RPC_PING: u8 = 4u8
+)
+
+// Retain the original ID token including quotes and escape sequences.
+struct Request {
+    id: []u8,
+    params: []u8,
+    method: u8,
+    legacy: bool,
+    notification: bool,
+}
+
+func ParseRequest(body: []u8, req: &mut Request) -> i32 {
+    req.id = b"null"
+    req.params = b"{}"
+    req.legacy = false
+    req.notification = false
+    let root = json.ReadValue(body, 0)
+    if root.err != 0 || json.SkipWs(body, root.val.end) != body.len {
+        return -32700
+    }
+    if body[root.val.start] != 123u8 {
+        return -32600
+    }
+    let id = json.FindFieldValue(body, b"id")
+    let version = json.FindFieldValue(body, b"jsonrpc")
+    req.legacy = version.is_none() && id.is_none()
+    if !req.legacy {
+        var ver: [8]u8
+        let vn = jsonFindStrField(body, b"jsonrpc", ver[..])
+        if vn.is_none() || !text.Equal(ver[0..vn.val], b"2.0") {
+            return -32600
+        }
+        if id.is_some() {
+            let raw = body[id.val.start..id.val.end]
+            if raw[0] != 34u8 && raw[0] != 45u8 && (raw[0] < 48u8 || raw[0] > 57u8) && !text.Equal(raw, b"null") {
+                return -32600
+            }
+            req.id = raw
+        }
+    }
+    var method: [96]u8
+    let n = jsonFindStrField(body, b"method", method[..])
+    if n.is_none() {
+        if req.legacy && json.FindFieldValue(body, b"method").is_none() && json.FindFieldValue(body, b"name").is_some() {
+            req.method = RPC_TOOL
+            req.params = body
+            return 0
+        }
+        return -32600
+    }
+    req.notification = !req.legacy && id.is_none()
+    let m = method[0..n.val].as_str()
+    let params = json.FindFieldValue(body, b"params")
+    if params.is_some() {
+        req.params = body[params.val.start..params.val.end]
+        if req.params[0] != 123u8 {
+            return -32602
+        }
+    }
+    if m == "tools/list" {
+        req.method = RPC_LIST
+    } else if m == "tools/call" {
+        req.method = RPC_TOOL
+        if params.is_none() {
+            return -32602
+        }
+    } else if m == "initialize" {
+        req.method = RPC_INIT
+    } else if m == "ping" {
+        req.method = RPC_PING
+    } else {
+        return -32601
+    }
+    return 0
+}
+
+func RpcError(req: &Request, code: i32, mut out: []mut u8) -> usize {
+    if req.notification {
+        return 0
+    }
+    let detail = match code {
+        -32700 => b"-32700,\"message\":\"Parse error\"",
+        -32600 => b"-32600,\"message\":\"Invalid Request\"",
+        -32601 => b"-32601,\"message\":\"Method not found\"",
+        -32602 => b"-32602,\"message\":\"Invalid params\"",
+        _ => b"-32603,\"message\":\"Internal error\"",
+    }
+    var p = text.Put(out, 0, b"{\"jsonrpc\":\"2.0\",\"id\":")
+    p = text.Put(out, p, req.id)
+    p = text.Put(out, p, b",\"error\":{\"code\":")
+    p = text.Put(out, p, detail)
+    return text.Put(out, p, b"}}")
+}
+
+func RpcResult(req: &Request, result: []u8, mut out: []mut u8) -> usize {
+    if req.notification {
+        return 0
+    }
+    if !validObject(result) {
+        return RpcError(req, -32603, out)
+    }
+    if req.legacy {
+        return text.Put(out, 0, result)
+    }
+    var p = text.Put(out, 0, b"{\"jsonrpc\":\"2.0\",\"id\":")
+    p = text.Put(out, p, req.id)
+    p = text.Put(out, p, b",\"result\":")
+    if req.method == RPC_TOOL {
+        p = text.Put(out, p, b"{\"content\":[{\"type\":\"text\",\"text\":\"")
+        p = protocol.AppendJsonEscaped(out, p, result)
+        p = text.Put(out, p, b"\"}],\"structuredContent\":")
+        p = text.Put(out, p, result)
+        if str.starts_with(result.as_str(), "{\"ok\":false") {
+            p = text.Put(out, p, b",\"isError\":true")
+        }
+        p = text.Put(out, p, b"}")
+    } else {
+        p = text.Put(out, p, result)
+    }
+    p = text.Put(out, p, b"}")
+    if p > out.len {
+        return RpcError(req, -32603, out)
+    }
+    return p
+}

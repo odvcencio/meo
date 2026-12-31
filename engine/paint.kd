@@ -1,0 +1,231 @@
+// meo.engine — paints layout boxes into a bounded MDL1 DisplayList.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct PaintState {
+    scroll: i32,
+    cmd_count: usize,
+    pool_len: usize,
+    cmds: [2048]protocol.DrawCmd,
+    pool: [65536]u8,
+}
+
+func emitCmd(ps: &mut PaintState, cmd: protocol.DrawCmd) {
+    if ps.cmd_count >= ps.cmds.len {
+        return
+    }
+    ps.cmds[ps.cmd_count] = cmd
+    ps.cmd_count += 1
+}
+
+func emitText(ps: &mut PaintState, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: i32, scale: u8, bold: bool, underline: bool, color: u32, txt: []u8) {
+    if txt.len == 0 || y >= vh || y + h <= 0i32 || x >= vw {
+        return
+    }
+    var off: usize
+    while off < txt.len {
+        var chunk = txt.len - off
+        if chunk > protocol.DL_MAX_TEXT_LEN {
+            chunk = protocol.DL_MAX_TEXT_LEN
+        }
+        if ps.cmd_count >= ps.cmds.len || ps.pool_len + chunk > ps.pool.len {
+            return
+        }
+        let pOff = ps.pool_len
+        let _end = text.Put(ps.pool[..], pOff, txt[off..off + chunk])
+        ps.pool_len += chunk
+        let cw = if w > protocol.DL_MAX_DIM {
+            protocol.DL_MAX_DIM
+        } else if w < 0i32 {
+            0i32
+        } else {
+            w
+        }
+        let ch = if h > protocol.DL_MAX_DIM {
+            protocol.DL_MAX_DIM
+        } else if h < 0i32 {
+            0i32
+        } else {
+            h
+        }
+        emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_TEXT_RUN, scale: scale, bold: bold, underline: underline, x: x, y: y, w: cw, h: ch, color: color, text_off: pOff as u32, text_len: chunk as u32 })
+        off += chunk
+    }
+}
+
+func emitClippedRect(ps: &mut PaintState, kind: u8, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    var x0 = x
+    var y0 = y
+    var x1 = x + w
+    var y1 = y + h
+    if x0 < 0i32 {
+        x0 = 0i32
+    }
+    if y0 < 0i32 {
+        y0 = 0i32
+    }
+    if x1 > vw {
+        x1 = vw
+    }
+    if y1 > vh {
+        y1 = vh
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    emitCmd(ps, protocol.DrawCmd.{ kind: kind, scale: 0u8, bold: false, underline: false, x: x0, y: y0, w: x1 - x0, h: y1 - y0, color: color, text_off: 0u32, text_len: 0u32 })
+}
+
+func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) {
+    var nd = doc.nodes[idx as usize]
+    nd.ly -= ps.scroll
+    if nd.display == DISP_NONE {
+        return
+    }
+    if nd.kind == NODE_ELEM {
+        let tag = NodeTag(doc, idx)
+        if nd.has_bg && nd.lw > 0i32 && nd.lh > 0i32 {
+            emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, nd.bg)
+        }
+        if (nd.has_border || nd.focused) && nd.lw > 0i32 && nd.lh > 0i32 {
+            let bc = if nd.focused {
+                0x0038bdf8u32
+            } else {
+                nd.border_color
+            }
+            emitClippedRect(ps, protocol.CMD_STROKE_RECT, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, bc)
+        }
+        if text.Equal(tag, b"svg") {
+            paintSvg(doc, idx, vw, vh, ps)
+            return
+        }
+        if text.Equal(tag, b"input") {
+            let val = GetAttr(doc, idx, b"value")
+            let ph = GetAttr(doc, idx, b"placeholder")
+            let width = nd.lw - 2i32 * nd.pad
+            if width < protocol.GlyphAdvance(1u8) {
+                return
+            }
+            var shown: []u8 = b""
+            var color = nd.fg
+            if val.is_some() && val.val.len > 0 {
+                shown = val.val
+                var start = shown.len
+                var used: i32
+                while start > 0 {
+                    var prev = start - 1
+                    while prev > 0 && (shown[prev] & 192u8) == 128u8 {
+                        prev -= 1
+                    }
+                    used += protocol.Measure(shown[prev..start], 1u8, false)
+                    if used + 2i32 > width {
+                        break
+                    }
+                    start = prev
+                }
+                shown = shown[start..shown.len]
+            } else if ph.is_some() && !nd.focused {
+                color = 0x0094a3b8u32
+                shown = ph.val[0..protocol.Fit(ph.val, width, 1u8, false)]
+            }
+            if nd.focused {
+                let cursor = nd.lx + nd.pad + protocol.Measure(shown, 1u8, false)
+                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, cursor, nd.ly + nd.pad + 2i32, 2i32, 18i32, nd.fg)
+            }
+            emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.pad, width, nd.lh, 1u8, false, false, color, shown)
+            return
+        }
+        var c = nd.first_child
+        while c >= 0i32 {
+            paintWalk(doc, c, vw, vh, ps)
+            c = doc.nodes[c as usize].next_sibling
+        }
+        return
+    }
+    if nd.kind == NODE_TEXT {
+        let parentIdx = nd.parent
+        var fg = 0x00e2e8f0u32
+        var sc: u8 = 1u8
+        var bold = false
+        var underline = false
+        if parentIdx >= 0i32 {
+            fg = doc.nodes[parentIdx as usize].fg
+            sc = if doc.nodes[parentIdx as usize].font_scale > 0u8 {
+                doc.nodes[parentIdx as usize].font_scale
+            } else {
+                1u8
+            }
+            bold = doc.nodes[parentIdx as usize].bold
+            underline = text.Equal(NodeTag(doc, parentIdx), b"a")
+        }
+        let t = NodeText(doc, idx)
+        var pos: usize
+        var y = nd.ly
+        while pos < t.len && y < vh {
+            let end = breakLine(t, pos, nd.lw, sc, bold)
+            emitText(ps, vw, vh, nd.lx, y, nd.lw, lineHeight(sc), sc, bold, underline, fg, t[pos..end])
+            y += lineHeight(sc)
+            pos = skipSpaces(t, end)
+        }
+        return
+    }
+    var c = nd.first_child
+    while c >= 0i32 {
+        paintWalk(doc, c, vw, vh, ps)
+        c = doc.nodes[c as usize].next_sibling
+    }
+}
+
+func Paint(doc: &Document, viewport_w: i32, viewport_h: i32, ps: &mut PaintState, mut out: []mut u8) -> usize {
+    ps.cmd_count = 0
+    ps.pool_len = 0
+    // Clear viewport background.
+    emitClippedRect(ps, protocol.CMD_FILL_RECT, viewport_w, viewport_h, 0i32, 0i32, viewport_w, viewport_h, 0x000b1120u32)
+    paintWalk(doc, 0i32, viewport_w, viewport_h, ps)
+    return protocol.EncodeDisplayList(ps.cmds[0..ps.cmd_count], ps.pool[0..ps.pool_len], out)
+}
+
+// Small inline SVG subset. Resolve integer geometry inside the origin and
+// send ordinary clipped rectangles through the existing display list.
+func svgLength(doc: &Document, idx: i32, attr: []u8) -> i32 {
+    let v = GetAttr(doc, idx, attr)
+    if v.is_none() {
+        return 0i32
+    }
+    return parsePx(v.val)
+}
+
+func paintSvg(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) {
+    var box = doc.nodes[idx as usize]
+    box.ly -= ps.scroll
+    let right = box.lx + box.lw
+    let bottom = box.ly + box.lh
+    var c = box.first_child
+    while c >= 0i32 {
+        if text.Equal(NodeTag(doc, c), b"rect") && doc.nodes[c as usize].display != DISP_NONE {
+            let fill = GetAttr(doc, c, b"fill") ?? b"black"
+            let color = ParseColor(fill)
+            let x = box.lx + svgLength(doc, c, b"x")
+            let y = box.ly + svgLength(doc, c, b"y")
+            var w = svgLength(doc, c, b"width")
+            var h = svgLength(doc, c, b"height")
+            if x + w > right {
+                w = right - x
+            }
+            if y + h > bottom {
+                h = bottom - y
+            }
+            if color.is_some() {
+                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, x, y, w, h, color.val)
+            }
+        }
+        c = doc.nodes[c as usize].next_sibling
+    }
+}

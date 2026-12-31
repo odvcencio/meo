@@ -1,0 +1,46 @@
+// meo.netbroker — SSRF/private-IP/origin firewall enforced on initial URL AND
+// every HTTP redirect target.
+pkg meo.netbroker
+
+import (
+    meo.protocol
+    std.text
+)
+
+func CheckFetchUrl(policy: &protocol.PolicyEnvelope, raw_url: []u8) -> protocol.UrlParts ! protocol.PolicyErr {
+    return protocol.CheckNavigation(policy, raw_url)
+}
+
+func ResolveRedirect(base: []u8, location: []u8, mut out: []mut u8) -> usize {
+    return protocol.ResolveRedirect(base, location, out)
+}
+
+func ExtractHeader(headers: []u8, name: []u8) -> ?[]u8 {
+    var pos: usize
+    while pos < headers.len {
+        var end = pos
+        while end < headers.len && headers[end] != 10u8 {
+            end += 1
+        }
+        var line = headers[pos..end]
+        if line.len > 0 && line[line.len - 1] == 13u8 {
+            line = line[0..line.len - 1]
+        }
+        pos = end + 1
+        var colon: usize = line.len
+        for i in 0..line.len {
+            if line[i] == 58u8 {
+                colon = i
+                break
+            }
+        }
+        if colon == name.len && protocol.eqAsciiCI(line[0..colon], name) {
+            var vs = colon + 1
+            while vs < line.len && (line[vs] == 32u8 || line[vs] == 9u8) {
+                vs += 1
+            }
+            return some(line[vs..line.len])
+        }
+    }
+    return none
+}

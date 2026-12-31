@@ -1,0 +1,331 @@
+pkg main
+
+import (
+    meo.agent
+    meo.compositor
+    meo.protocol
+    std.cell
+    std.http
+    std.plan9
+    std.text
+    std.window
+)
+
+func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /proc:exec {
+    var req: agent.Request
+    let code = agent.ParseRequest(body, &mut req)
+    if code != 0 {
+        return agent.RpcError(&req, code, out)
+    }
+    if req.method == agent.RPC_LIST {
+        return agent.RpcResult(&req, agent.ToolsListJson(), out)
+    }
+    if req.method == agent.RPC_INIT {
+        return agent.RpcResult(&req, b"{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"meo\",\"version\":\"0.1.0\"}}", out)
+    }
+    if req.method == agent.RPC_PING {
+        return agent.RpcResult(&req, b"{}", out)
+    }
+    var result: [196608]u8
+    let n = handleTool(req.params, policy, origin, broker, url, urlLen, result[..], dirty)
+    if n > result.len {
+        return agent.RpcError(&req, -32603, out)
+    }
+    return agent.RpcResult(&req, result[0..n], out)
+}
+
+func serveStdio(policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> i32 uses /proc:exec, /io/stdin:ro, /io/stdout:wo {
+    var chunk: [4096]u8
+    var line: [32768]u8
+    var have: usize
+    var dirty = false
+    arena buffers(1048576) {
+        let out = buffers.alloc_zeroed(1048576)
+        while true {
+            let got = io.read_stdin_some(chunk[..])
+            if got.err != 0 || got.val == 0 {
+                break
+            }
+            for i in 0..got.val {
+                if chunk[i] == 10u8 {
+                    let n = dispatch(line[0..have], policy, origin, broker, url, urlLen, out, &mut dirty)
+                    if n > 0 {
+                        let w = io.write_stdout(out[0..n])
+                        if w.err != 0 || io.write_stdout(b"\n").err != 0 {
+                            return 1
+                        }
+                    }
+                    have = 0
+                } else if have < line.len {
+                    line[have] = chunk[i]
+                    have += 1
+                } else {
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+struct Client {
+    listener: i32,
+    fd: i32,
+    have: usize,
+    bytes: [32768]u8,
+    since: u64,
+}
+
+func disconnect(c: &mut Client) uses /net:rw {
+    if c.fd >= 0 {
+        net.close(c.fd)
+        c.fd = -1
+    }
+    c.have = 0
+}
+
+// Each turn takes at most one read per service. Keep partial frames across
+// turns, so a 9P client or a fragmented POST never owns the window loop.
+func receive(c: &mut Client, wait: i32, isHttp: bool) -> bool uses /net:rw, /clock:ro {
+    if c.fd < 0 {
+        let conn = net.accept_timeout(c.listener, wait)
+        if conn.err != 0 {
+            return false
+        }
+        c.fd = conn.val
+        c.since = clock.mono_ns()
+    }
+    if c.have == c.bytes.len || (isHttp && clock.mono_ns() - c.since > 5000000000u64) {
+        disconnect(c)
+        return false
+    }
+    let got = net.read_timeout(c.fd, c.bytes[c.have..c.bytes.len], wait)
+    if got.err == http.ERR_TIMEDOUT {
+        return false
+    }
+    if got.err != 0 || got.val == 0 {
+        disconnect(c)
+        return false
+    }
+    c.have += got.val
+    return true
+}
+
+func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, shm: &cell.ShmRegion, hasShm: bool, fb: &mut compositor.Framebuffer, mut scratch: []mut u8) -> bool uses /fs:ro, /net:rw, /proc:exec, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var w: window.Window
+    if windowMode {
+        let opened = window.Open("Mèo / Alpha Andromedae", compositor.SHELL_W, compositor.SHELL_H, true)
+        if opened.err != 0 {
+            eprintln("meo: could not open window")
+            return false
+        }
+        w = opened.val
+    }
+    defer w.Close()
+    var mcp: Client
+    var p9: Client
+    mcp.fd = -1
+    p9.fd = -1
+    mcp.listener = -1
+    p9.listener = -1
+    defer {
+        disconnect(&mut mcp)
+        disconnect(&mut p9)
+        if mcp.listener >= 0 {
+            net.close(mcp.listener)
+        }
+        if p9.listener >= 0 {
+            net.close(p9.listener)
+        }
+    }
+    if mcpAddr.len > 0 {
+        let listener = net.listen(mcpAddr)
+        if listener.err != 0 {
+            eprintln("meo: cannot listen at {}", mcpAddr)
+            return false
+        }
+        mcp.listener = listener.val
+        println("MEO_MCP_READY {}", mcpAddr)
+    }
+    if p9Addr.len > 0 {
+        let listener = net.listen(p9Addr)
+        if listener.err != 0 {
+            eprintln("meo: cannot listen at {}", p9Addr)
+            return false
+        }
+        p9.listener = listener.val
+        println("MEO_PLAN9_READY {}", p9Addr)
+    }
+    var sess: agent.P9Session
+    var frames: usize
+    var ev: window.WindowEvent
+    if windowMode && !readLens(origin) {
+        return false
+    }
+    var dirty = false
+    var nextPresent: u64
+    let wait = if windowMode {
+        2i32
+    } else {
+        10i32
+    }
+    arena buffers(3145728) {
+        let response = buffers.alloc_zeroed(1048576)
+        let png = buffers.alloc_zeroed(2000000)
+        var pngLen: usize
+        while true {
+            var chromeDirty = false
+            if windowMode {
+                if !w.Poll(&mut ev) {
+                    break
+                }
+                let action = compositor.WindowAction(&mut desk, &ev)
+                if action == compositor.QUIT || (action == compositor.CLOSE && desk.count == 1) {
+                    break
+                }
+                chromeDirty = action != compositor.STAY
+                if chromeDirty && action != compositor.REDRAW {
+                    let changed = windowStep(action, policy, origin, broker, url, urlLen)
+                    dirty = dirty || changed
+                }
+            }
+            if mcp.listener >= 0 && receive(&mut mcp, wait, true) {
+                let raw = mcp.bytes[0..mcp.have]
+                let msg = http.ParseWire(raw)
+                if msg.state < 0 || msg.chunked || (msg.state == 0 && mcp.have == mcp.bytes.len) {
+                    let _bad = http.WriteJSON(mcp.fd, 400, b"{\"error\":\"invalid request\"}")
+                    disconnect(&mut mcp)
+                } else if msg.state == 1 {
+                    if msg.method != http.METHOD_POST {
+                        let _bad = http.WriteJSON(mcp.fd, 405, b"{\"error\":\"POST required\"}")
+                    } else if text.Equal(raw[msg.path..msg.end], b"/shutdown") {
+                        let _ok = http.WriteJSON(mcp.fd, 200, b"{\"ok\":true,\"shutdown\":true}")
+                        break
+                    } else {
+                        let n = dispatch(raw[msg.body..msg.used], policy, origin, broker, url, urlLen, response, &mut dirty)
+                        if n > 0 {
+                            let _w = http.WriteJSON(mcp.fd, 200, response[0..n])
+                        } else {
+                            let _empty = http.WriteNoContent(mcp.fd)
+                        }
+                    }
+                    disconnect(&mut mcp)
+                }
+            }
+            if dirty && (windowMode || p9.listener >= 0) {
+                if !renderFrame(origin, shm, hasShm, fb, scratch) {
+                    eprintln("meo: render failed")
+                    return false
+                }
+            }
+            if dirty && windowMode && !readLens(origin) {
+                return false
+            }
+            if windowMode && (dirty || chromeDirty || smoke > 0 || clock.mono_ns() >= nextPresent) {
+                compositor.Compose(&mut surface, fb, &desk)
+                if w.Present(surface.pixels[0..surface.w * surface.h]).err != 0 {
+                    return false
+                }
+                nextPresent = clock.mono_ns() + 250000000u64
+                frames += 1
+                if smoke > 0 && frames >= smoke {
+                    break
+                }
+            }
+            dirty = false
+            if p9.listener >= 0 {
+                if p9.fd < 0 {
+                    agent.InitP9Session(&mut sess)
+                    pngLen = 0
+                }
+                let buffered = p9.have >= 4 && (protocol.GetU32Le(p9.bytes[..], 0) as usize) <= p9.have
+                if buffered || receive(&mut p9, wait, false) {
+                    pumpPlan9(&mut p9, &mut sess, origin, broker, policy, url, urlLen, fb, png, &mut pngLen, scratch, &mut dirty)
+                }
+            }
+            if windowMode {
+                w.Wait(8)
+            }
+        }
+    }
+    if windowMode {
+        println("MEO_WINDOW_OK")
+    }
+    return true
+}
+
+// Resolve the fid on each read. A PNG is a snapshot from offset zero so a
+// repaint between two small reads cannot splice different frames together.
+func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: &mut [2048]u8, urlLen: &mut usize, fb: &compositor.Framebuffer, mut png: []mut u8, pngLen: &mut usize, mut scratch: []mut u8, dirty: &mut bool) uses /net:rw, /proc:exec {
+    var tx: [8192]u8
+    var pos: usize
+    while client.have - pos >= 4 {
+        let length = protocol.GetU32Le(client.bytes[..], pos) as usize
+        if length < 7 || length > (sess.msize as usize) {
+            disconnect(client)
+            return
+        }
+        if length > client.have - pos {
+            break
+        }
+        let frame = client.bytes[pos..pos + length]
+        let q = agent.ReadQid(sess, frame)
+        var data: []u8 = b""
+        if q == agent.Q_URL {
+            data = url[0..* urlLen]
+        } else if q == agent.Q_POLICY {
+            let n = protocol.FormatPolicyJson(policy, scratch)
+            data = scratch[0..n]
+        } else if q == agent.Q_A11Y {
+            data = ipcCall(origin, protocol.OP_QUERY_A11Y, 1u8, b"", scratch) ?? b""
+        } else if q == agent.Q_MARKDOWN {
+            data = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 0u8, b"", scratch) ?? b""
+        } else if q == agent.Q_CONSOLE {
+            data = ipcCall(origin, protocol.OP_QUERY_CONSOLE, 0u8, b"", scratch) ?? b""
+        } else if q == agent.Q_SHOT {
+            let read = plan9.DecodeTread(frame)
+            if *pngLen == 0 || read.val.offset == 0u64 {
+                *pngLen = compositor.EncodePng(fb, png)
+            }
+            data = png[0..* pngLen]
+        }
+        var n: usize
+        if frame[4] == plan9.P9_TWRITE {
+            let tag = protocol.GetU16Le(frame, 5)
+            var act: agent.ToolAction
+            let action = agent.ParseWrite(sess, frame, policy, &mut act)
+            if action.is_none() {
+                n = plan9.EncodeRlerror(tx[..], tag, plan9.P9_EACCES).val
+            } else {
+                *dirty = true
+                if mutate(&act, policy, origin, broker, url, urlLen) {
+                    n = plan9.EncodeRwrite(tx[..], tag, action.val as u32).val
+                } else {
+                    n = plan9.EncodeRlerror(tx[..], tag, plan9.P9_EIO).val
+                }
+            }
+        } else {
+            n = agent.HandleFrameData(sess, frame, data, tx[..])
+        }
+        var sent: usize
+        while sent < n {
+            let written = net.write_timeout(client.fd, tx[sent..n], 200)
+            if written.err != 0 || written.val == 0 {
+                disconnect(client)
+                return
+            }
+            sent += written.val
+        }
+        pos += length
+        if *dirty {
+            // Present the update before serving a pipelined screenshot.
+            break
+        }
+    }
+    if pos > 0 {
+        client.have -= pos
+        for i in 0..client.have {
+            client.bytes[i] = client.bytes[pos + i]
+        }
+    }
+}

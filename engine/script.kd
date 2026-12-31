@@ -1,0 +1,339 @@
+// meo.engine — bounded W^X-safe pure-Kuda script interpreter (zero RWX/JIT).
+// Supports gas-bounded variable state, integer arithmetic, console.log, and
+// safe DOM mutations: document.getElementById(id).textContent = expr,
+// .value = expr, and simple click counter expressions.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct ScriptVar {
+    used: bool,
+    name_buf: [32]u8,
+    name_len: usize,
+    int_val: i64,
+}
+
+struct ScriptState {
+    vars: [32]ScriptVar,
+    steps: usize,
+    aborted: bool,
+    console_buf: [4096]u8,
+    console_len: usize,
+}
+
+func InitScript(st: &mut ScriptState) {
+    st.steps = 0
+    st.aborted = false
+    st.console_len = 0
+    for i in 0..32 {
+        st.vars[i].used = false
+    }
+}
+
+func setVarInt(st: &mut ScriptState, name: []u8, val: i64) {
+    var slot: usize = 32
+    for i in 0..32 {
+        if st.vars[i].used && text.Equal(st.vars[i].name_buf[0..st.vars[i].name_len], name) {
+            slot = i
+            break
+        }
+        if !st.vars[i].used && slot == 32 {
+            slot = i
+        }
+    }
+    if slot >= 32 || name.len == 0 || name.len > 32 {
+        return
+    }
+    st.vars[slot].used = true
+    st.vars[slot].name_len = text.Put(st.vars[slot].name_buf[..], 0, name)
+    st.vars[slot].int_val = val
+}
+
+func getVarInt(st: &ScriptState, name: []u8) -> ?i64 {
+    for i in 0..32 {
+        if st.vars[i].used && text.Equal(st.vars[i].name_buf[0..st.vars[i].name_len], name) {
+            return some(st.vars[i].int_val)
+        }
+    }
+    return none
+}
+
+func formatI64(mut dst: []mut u8, v: i64) -> usize {
+    var p: usize
+    var uv: u64
+    if v < 0i64 {
+        dst[p] = 45u8
+        p += 1
+        uv = (0i64 - v) as u64
+    } else {
+        uv = v as u64
+    }
+    var digs: [24]u8
+    var n: usize
+    while true {
+        digs[n] = (48u64 + (uv % 10u64)) as u8
+        n += 1
+        uv /= 10u64
+        if uv == 0u64 {
+            break
+        }
+    }
+    while n > 0 && p < dst.len {
+        n -= 1
+        dst[p] = digs[n]
+        p += 1
+    }
+    return p
+}
+
+struct Scanner {
+    src: []u8,
+    pos: usize,
+}
+
+func spaces(s: &mut Scanner) {
+    while s.pos < s.src.len && (s.src[s.pos] == 32u8 || s.src[s.pos] == 9u8 || s.src[s.pos] == 13u8) {
+        s.pos += 1
+    }
+}
+
+func take(s: &mut Scanner, token: []u8) -> bool {
+    spaces(s)
+    if token.len > s.src.len - s.pos || !text.Equal(s.src[s.pos..s.pos + token.len], token) {
+        return false
+    }
+    s.pos += token.len
+    return true
+}
+
+func identifier(s: &mut Scanner) -> []u8 {
+    spaces(s)
+    let start = s.pos
+    while s.pos < s.src.len {
+        let c = s.src[s.pos]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || (s.pos > start && c >= 48u8 && c <= 57u8) {
+            s.pos += 1
+        } else {
+            break
+        }
+    }
+    return s.src[start..s.pos]
+}
+
+func quoted(s: &mut Scanner, mut buf: []mut u8) -> ?usize {
+    spaces(s)
+    if s.pos >= s.src.len || (s.src[s.pos] != 39u8 && s.src[s.pos] != 34u8) {
+        return none
+    }
+    let q = s.src[s.pos]
+    s.pos += 1
+    var n: usize
+    while s.pos < s.src.len {
+        var c = s.src[s.pos]
+        s.pos += 1
+        if c == q {
+            return some(n)
+        }
+        if n >= buf.len || c == 10u8 {
+            return none
+        }
+        if c == 92u8 {
+            if s.pos >= s.src.len {
+                return none
+            }
+            c = s.src[s.pos]
+            s.pos += 1
+            if c == 110u8 {
+                c = 10u8
+            }
+        }
+        buf[n] = c
+        n += 1
+    }
+    return none
+}
+
+func domTarget(s: &mut Scanner, doc: &Document) -> i32 {
+    if !take(s, b"document.getElementById(") {
+        return -1i32
+    }
+    var id: [256]u8
+    let n = quoted(s, id[..])
+    if n.is_none() || !take(s, b")") {
+        return -1i32
+    }
+    return FindById(doc, id[0..n.val])
+}
+
+func tick(st: &mut ScriptState) -> bool {
+    if st.steps >= protocol.MAX_SCRIPT_STEPS {
+        st.aborted = true
+        return false
+    }
+    st.steps += 1
+    return true
+}
+
+// Evaluate a flat sequence of + and - expressions without recursion. Numeric
+// operands add until the first string, after which + concatenates.
+func expression(s: &mut Scanner, st: &mut ScriptState, doc: &Document, mut out: []mut u8, integer: &mut i64, numeric: &mut bool) -> ?usize {
+    var n: usize
+    var first = true
+    var minus = false
+    * numeric = true
+    * integer = 0i64
+    while tick(st) {
+        spaces(s)
+        if s.pos >= s.src.len {
+            return none
+        }
+        let c = s.src[s.pos]
+        var val: i64
+        var string = false
+        var buf: [2048]u8
+        var part: []u8 = b""
+        if c == 39u8 || c == 34u8 {
+            let len = quoted(s, buf[..])
+            if len.is_none() {
+                return none
+            }
+            part = buf[0..len.val]
+            string = true
+        } else if str.starts_with(s.src[s.pos..s.src.len].as_str(), "document.") {
+            let idx = domTarget(s, doc)
+            if idx < 0i32 || !take(s, b".value") {
+                return none
+            }
+            part = GetAttr(doc, idx, b"value") ?? b""
+            string = true
+        } else {
+            let neg = take(s, b"-")
+            let start = s.pos
+            while s.pos < s.src.len && s.src[s.pos] >= 48u8 && s.src[s.pos] <= 57u8 {
+                val = val * 10i64 + ((s.src[s.pos] - 48u8) as i64)
+                s.pos += 1
+            }
+            if s.pos == start {
+                let v = getVarInt(st, identifier(s))
+                if v.is_none() {
+                    return none
+                }
+                val = v.val
+            }
+            if neg {
+                val = 0i64 - val
+            }
+        }
+        if *numeric && !string {
+            if minus {
+                *integer -= val
+            } else {
+                *integer += val
+            }
+        } else {
+            if minus {
+                return none
+            }
+            if *numeric && !first {
+                n = formatI64(out, *integer)
+            }
+            * numeric = false
+            if !string {
+                let digits = formatI64(buf[..], val)
+                part = buf[0..digits]
+            }
+            if part.len > out.len - n {
+                return none
+            }
+            n = text.Put(out, n, part)
+        }
+        first = false
+        minus = take(s, b"-")
+        if !minus && !take(s, b"+") {
+            if *numeric {
+                n = formatI64(out, *integer)
+            }
+            return some(n)
+        }
+    }
+    return none
+}
+
+func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
+    var s = Scanner.{ src: src, pos: 0 }
+    while s.pos < src.len {
+        spaces(&mut s)
+        if s.pos == src.len || take(&mut s, b";") || take(&mut s, b"\n") {
+            continue
+        }
+        if take(&mut s, b"//") {
+            while s.pos < src.len && src[s.pos] != 10u8 {
+                s.pos += 1
+            }
+            continue
+        }
+        if !tick(st) {
+            return false
+        }
+        var target = -1i32
+        var value = false
+        var name: []u8 = b""
+        let log = take(&mut s, b"console.log(")
+        if !log {
+            if str.starts_with(src[s.pos..src.len].as_str(), "document.") {
+                target = domTarget(&mut s, doc)
+                value = take(&mut s, b".value")
+                if target < 0i32 || (!value && !take(&mut s, b".textContent")) {
+                    return false
+                }
+            } else {
+                let _declaration = take(&mut s, b"let ") || take(&mut s, b"var ") || take(&mut s, b"const ")
+                name = identifier(&mut s)
+                if name.len == 0 || name.len > 32 {
+                    return false
+                }
+            }
+            if !take(&mut s, b"=") {
+                return false
+            }
+        }
+        var tmp: [2304]u8
+        var iv: i64
+        var numeric = false
+        let n = expression(&mut s, st, doc, tmp[..], &mut iv, &mut numeric)
+        if n.is_none() || (log && !take(&mut s, b")")) {
+            return false
+        }
+        spaces(&mut s)
+        if s.pos < src.len && src[s.pos] != 59u8 && src[s.pos] != 10u8 {
+            return false
+        }
+        let result = tmp[0..n.val]
+        if log {
+            if st.console_len + result.len + 1 > st.console_buf.len {
+                return false
+            }
+            st.console_len = text.Put(st.console_buf[..], st.console_len, result)
+            st.console_len = text.Put(st.console_buf[..], st.console_len, b"\n")
+        } else if target >= 0i32 {
+            if value {
+                if !SetAttr(doc, target, b"value", result) {
+                    return false
+                }
+            } else if !SetNodeText(doc, target, result) {
+                return false
+            }
+        } else if numeric {
+            setVarInt(st, name, iv)
+            if getVarInt(st, name).is_none() {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}

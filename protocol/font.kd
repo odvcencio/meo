@@ -1,0 +1,72 @@
+pkg meo.protocol
+
+import std.text
+
+// Send advances, never the font file, to a renderer. Rows are keyed by
+// weight and scale. An all-zero row selects the built-in bitmap fallback.
+var advances: [3072]u8
+
+func FontSize(scale: u8) -> i32 {
+    return match scale {
+        2u8 => 22i32,
+        3u8 => 32i32,
+        4u8 => 56i32,
+        5u8 => 13i32,
+        6u8 => 11i32,
+        _ => 15i32,
+    }
+}
+
+func FontRow(scale: u8, bold: bool) -> usize {
+    var row = (scale as usize) - 1
+    if bold {
+        row += 6
+    }
+    return row * 256
+}
+
+func ReadChar(s: []u8, pos: &mut usize) -> u32 {
+    let cp = text.NextCodepoint(s, *pos)
+    if cp.err != 0 {
+        *pos += 1
+        return 63u32
+    }
+    * pos = cp.val.next
+    if cp.val.value < 32u32 {
+        return 32u32
+    }
+    return cp.val.value
+}
+
+func Advance(cp: u32, scale: u8, bold: bool) -> i32 {
+    let row = FontRow(scale, bold)
+    if advances[row + 32] == 0u8 {
+        return GlyphAdvance(scale)
+    }
+    if cp > 255u32 {
+        return FontSize(scale)
+    }
+    return advances[row + (cp as usize)] as i32
+}
+
+func Measure(s: []u8, scale: u8, bold: bool) -> i32 {
+    var width: i32
+    var pos: usize
+    while pos < s.len {
+        width += Advance(ReadChar(s, &mut pos), scale, bold)
+    }
+    return width
+}
+
+func Fit(s: []u8, width: i32, scale: u8, bold: bool) -> usize {
+    var pos: usize
+    var used: i32
+    while pos < s.len {
+        let before = pos
+        used += Advance(ReadChar(s, &mut pos), scale, bold)
+        if used > width {
+            return before
+        }
+    }
+    return pos
+}

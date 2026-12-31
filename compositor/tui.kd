@@ -1,0 +1,14 @@
+// meo.compositor — terminal text mode renderer (--text).
+pkg meo.compositor
+
+import std.text
+
+func RenderTui(url: []u8, markdown: []u8, a11y_text: []u8, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, "=== Mèo / ".bytes())
+    p = text.Put(out, p, url)
+    p = text.Put(out, p, b" ===\n\n")
+    p = text.Put(out, p, markdown)
+    p = text.Put(out, p, b"\n--- Semantic Refs ---\n")
+    p = text.Put(out, p, a11y_text)
+    return p
+}

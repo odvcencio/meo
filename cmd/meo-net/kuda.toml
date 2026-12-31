@@ -1,0 +1,13 @@
+[package]
+name = "meo-net"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+meo = { path = "../.." }
+
+[targets]
+enabled = ["bin"]
+
+[capabilities]
+allow = ["/net:rw", "/clock:ro", "/rand:ro", "/io/stdin:ro", "/io/stdout:wo"]

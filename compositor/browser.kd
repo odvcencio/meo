@@ -1,0 +1,572 @@
+// Trusted window state. History entries and bookmarks own their bytes.
+// Page lens strings borrow a separate MEO1 buffer until the next repaint.
+pkg meo.compositor
+
+import (
+    meo.protocol
+    std.text
+    std.window
+)
+
+const (
+    TOP: i32 = 96i32
+    PAGE_W: i32 = 960i32
+    PAGE_H: i32 = 640i32
+    SHELL_W: usize = 1264
+    SHELL_H: usize = 768
+    STAY: u8 = 0u8
+    REDRAW: u8 = 1u8
+    CLICK: u8 = 2u8
+    TYPE: u8 = 3u8
+    GO: u8 = 4u8
+    BACK: u8 = 5u8
+    FORWARD: u8 = 6u8
+    RELOAD: u8 = 7u8
+    ADD: u8 = 8u8
+    SELECT: u8 = 9u8
+    CLOSE: u8 = 10u8
+    SCROLL: u8 = 11u8
+    QUIT: u8 = 12u8
+)
+
+struct Address {
+    bytes: [2048]u8,
+    len: usize,
+}
+
+struct Tab {
+    entries: [24]Address,
+    index: usize,
+    count: usize,
+    title: [192]u8,
+    titleLen: usize,
+}
+
+struct Browser {
+    tabs: [4]Tab,
+    count: usize,
+    active: usize,
+    selected: usize,
+    saved: [24]Address,
+    savedCount: usize,
+    input: InputState,
+    address: Address,
+    editing: bool,
+    replace: bool,
+    cursor: usize,
+    key: u8,
+    mx: i32,
+    my: i32,
+    scrollTo: i32,
+    dragging: bool,
+    lens: protocol.Lens,
+    panel: usize,
+    first: usize,
+    highlight: u32,
+    note: str,
+    mcp: bool,
+    plan9: bool,
+    mutable: bool,
+    search: [96]u8,
+    query: usize,
+    searching: bool,
+    matches: [1024]usize,
+    total: usize,
+    reader: [65536]u8,
+    readerLen: usize,
+    lines: [4096]usize,
+    rowCount: usize,
+}
+
+func Current(b: &Browser) -> []u8 {
+    let t = &b.tabs[b.active]
+    return t.entries[t.index].bytes[0..t.entries[t.index].len]
+}
+
+func WriteAddress(a: &mut Address, url: []u8) {
+    if url.len <= a.bytes.len {
+        a.len = text.Put(a.bytes[..], 0, url)
+    }
+}
+
+func Visit(b: &mut Browser, url: []u8) {
+    let t = &mut b.tabs[b.active]
+    if t.count > 0 && text.Equal(t.entries[t.index].bytes[0..t.entries[t.index].len], url) {
+        return
+    }
+    if t.count > 0 {
+        t.index += 1
+    }
+    if t.index == t.entries.len {
+        for i in 1..t.entries.len {
+            t.entries[i - 1] = t.entries[i]
+        }
+        t.index -= 1
+    }
+    WriteAddress(&mut t.entries[t.index], url)
+    t.count = t.index + 1
+}
+
+func savedIndex(b: &Browser) -> usize {
+    let url = Current(b)
+    for i in 0..b.savedCount {
+        if text.Equal(url, b.saved[i].bytes[0..b.saved[i].len]) {
+            return i
+        }
+    }
+    return b.savedCount
+}
+
+func toggleSave(b: &mut Browser) -> u8 {
+    let idx = savedIndex(b)
+    if idx < b.savedCount {
+        for i in idx + 1..b.savedCount {
+            b.saved[i - 1] = b.saved[i]
+        }
+        b.savedCount -= 1
+        if b.panel == 2 && b.first > 0 && b.first >= b.savedCount {
+            b.first -= pageRows(b)
+        }
+        b.note = "Removed from saved pages"
+    } else if b.savedCount < b.saved.len {
+        let t = &b.tabs[b.active]
+        b.saved[idx] = t.entries[t.index]
+        b.savedCount += 1
+        b.note = "Saved for this session"
+    } else {
+        b.note = "Saved pages full. Remove a page to save another."
+    }
+    return REDRAW
+}
+
+func resetView(b: &mut Browser) {
+    b.editing = false
+    b.searching = false
+    b.first = 0
+    b.query = 0
+    b.highlight = 0u32
+    b.note = ""
+}
+
+func containsFold(data: []u8, key: []u8) -> bool {
+    if key.len == 0 {
+        return true
+    }
+    var i: usize
+    while i + key.len <= data.len {
+        if protocol.eqAsciiCI(data[i..i + key.len], key) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func filter(b: &mut Browser) {
+    b.total = 0
+    for i in 0..b.lens.count {
+        let item = b.lens.items[i]
+        if containsFold(item.label, b.search[0..b.query]) || containsFold(item.role, b.search[0..b.query]) {
+            b.matches[b.total] = i
+            b.total += 1
+        }
+    }
+}
+
+func UpdateLens(b: &mut Browser) {
+    let t = &mut b.tabs[b.active]
+    let title = if b.lens.title.len == 0 {
+        Current(b)
+    } else {
+        b.lens.title
+    }
+    t.titleLen = text.Put(t.title[..], 0, title[..protocol.Fit(title, 148i32, 5u8, false)])
+    if t.titleLen > t.title.len {
+        t.titleLen = 0
+    }
+    filter(b)
+    b.rowCount = 0
+    var pos: usize
+    while pos < b.readerLen && b.rowCount + 1 < b.lines.len {
+        b.lines[b.rowCount] = pos
+        b.rowCount += 1
+        let end = text.SplitNextEnd(b.reader[..b.readerLen], pos, 10u8)
+        let fit = protocol.Fit(b.reader[pos..end], 257i32, 5u8, false)
+        if pos + fit == end {
+            pos = end + 1
+        } else {
+            var cut = pos + fit
+            while cut > pos && b.reader[cut] != 32u8 {
+                cut -= 1
+            }
+            if cut == pos {
+                pos += fit
+            } else {
+                pos = cut + 1
+            }
+        }
+    }
+    b.lines[b.rowCount] = b.readerLen
+    if b.first >= panelCount(b) {
+        b.first = 0
+    }
+}
+
+func panelCount(b: &Browser) -> usize {
+    if b.panel == 1 {
+        return b.rowCount
+    }
+    if b.panel == 2 {
+        return b.savedCount
+    }
+    return b.total
+}
+
+func pageRows(b: &Browser) -> usize {
+    if b.panel == 1 {
+        return 20
+    }
+    return 8
+}
+
+func addressFocus(b: &mut Browser) -> u8 {
+    b.address = b.tabs[b.active].entries[b.tabs[b.active].index]
+    b.cursor = b.address.len
+    b.editing = true
+    b.replace = true
+    b.searching = false
+    return REDRAW
+}
+
+func selectPanel(b: &mut Browser, panel: usize) -> u8 {
+    b.panel = panel
+    b.first = 0
+    b.searching = false
+    b.query = 0
+    b.highlight = 0u32
+    filter(b)
+    return REDRAW
+}
+
+func reveal(b: &mut Browser, idx: usize) -> u8 {
+    if idx >= b.total {
+        return REDRAW
+    }
+    let el = b.lens.items[b.matches[idx]]
+    b.highlight = el.id
+    b.scrollTo = el.y - 112i32
+    b.first = idx / 8 * 8
+    return SCROLL
+}
+
+func pointerAction(b: &mut Browser) -> u8 {
+    let x = b.mx
+    let y = b.my
+    b.editing = false
+    b.searching = false
+    if y < 44i32 {
+        if x >= 118i32 && x < 118i32 + (b.count as i32) * 199i32 {
+            b.selected = ((x - 118i32) / 199i32) as usize
+            if (x - 118i32) % 199i32 >= 164i32 {
+                return CLOSE
+            }
+            return SELECT
+        }
+        let plus = 118i32 + (b.count as i32) * 199i32
+        if x >= plus && x < plus + 44i32 {
+            return ADD
+        }
+        if x >= 1136i32 {
+            return selectPanel(b, 2)
+        }
+        if x < 110i32 {
+            WriteAddress(&mut b.address, b"about:meo")
+            return GO
+        }
+    } else if y < TOP {
+        if x < 49i32 {
+            return BACK
+        }
+        if x < 88i32 {
+            return FORWARD
+        }
+        if x < 126i32 {
+            return RELOAD
+        }
+        if x < 166i32 {
+            WriteAddress(&mut b.address, b"about:meo")
+            return GO
+        }
+        if x < 1118i32 {
+            return addressFocus(b)
+        }
+        if x < 1165i32 {
+            return toggleSave(b)
+        }
+        if x < 1211i32 {
+            let _panel = selectPanel(b, 0)
+            b.searching = true
+            return REDRAW
+        }
+        WriteAddress(&mut b.address, b"about:keys")
+        return GO
+    } else if y < TOP + PAGE_H && x < PAGE_W {
+        b.highlight = 0u32
+        if x >= PAGE_W - 12i32 && b.lens.height > PAGE_H {
+            b.dragging = true
+            return dragScroll(b)
+        }
+        return CLICK
+    } else if x >= PAGE_W && y < TOP + PAGE_H {
+        if y >= 149i32 && y < 191i32 {
+            if x < 1068i32 {
+                return selectPanel(b, 0)
+            }
+            if x < 1161i32 {
+                return selectPanel(b, 1)
+            }
+            return selectPanel(b, 2)
+        }
+        if y >= 198i32 && y < 240i32 && b.panel == 0 {
+            b.searching = true
+        }
+        if y >= 245i32 && y < 677i32 {
+            let idx = b.first + ((y - 245i32) / 54i32) as usize
+            if b.panel == 0 {
+                return reveal(b, idx)
+            }
+            if b.panel == 2 && idx < b.savedCount {
+                b.address = b.saved[idx]
+                return GO
+            }
+        }
+        if y >= 683i32 {
+            let step = pageRows(b)
+            if x > 1206i32 && b.first + step < panelCount(b) {
+                b.first += step
+            } else if x >= 1157i32 && x <= 1206i32 && b.first >= step {
+                b.first -= step
+            }
+        }
+    }
+    return REDRAW
+}
+
+func dragScroll(b: &mut Browser) -> u8 {
+    let y = b.my - TOP
+    let max = b.lens.height - PAGE_H
+    let thumb = ThumbSize(b)
+    b.scrollTo = (((y - thumb / 2i32) as i64) * (max as i64) / ((PAGE_H - thumb) as i64)) as i32
+    return SCROLL
+}
+
+func ThumbSize(b: &Browser) -> i32 {
+    if b.lens.height <= PAGE_H {
+        return 0i32
+    }
+    let h = PAGE_H * PAGE_H / b.lens.height
+    if h < 32i32 {
+        return 32i32
+    }
+    return h
+}
+
+func editAddress(b: &mut Browser, key: u8, left: bool, right: bool) -> u8 {
+    if key == 13u8 {
+        b.editing = false
+        return GO
+    }
+    if left || right {
+        if left && b.cursor > 0 {
+            b.cursor -= 1
+            while b.cursor > 0 && (b.address.bytes[b.cursor] & 192u8) == 128u8 {
+                b.cursor -= 1
+            }
+        }
+        if right && b.cursor < b.address.len {
+            let _c = protocol.ReadChar(b.address.bytes[..b.address.len], &mut b.cursor)
+        }
+        b.replace = false
+    } else if key == 8u8 || (key >= 32u8 && key <= 126u8) {
+        if b.replace {
+            b.address.len = 0
+            b.cursor = 0
+            b.replace = false
+        }
+        if key == 8u8 && b.cursor > 0 {
+            let old = b.cursor
+            b.cursor -= 1
+            while b.cursor > 0 && (b.address.bytes[b.cursor] & 192u8) == 128u8 {
+                b.cursor -= 1
+            }
+            for i in old..b.address.len {
+                b.address.bytes[b.cursor + i - old] = b.address.bytes[i]
+            }
+            b.address.len -= old - b.cursor
+        } else if key != 8u8 && b.address.len < b.address.bytes.len {
+            var i = b.address.len
+            while i > b.cursor {
+                b.address.bytes[i] = b.address.bytes[i - 1]
+                i -= 1
+            }
+            b.address.bytes[b.cursor] = key
+            b.address.len += 1
+            b.cursor += 1
+        }
+    } else {
+        return STAY
+    }
+    return REDRAW
+}
+
+func edge(b: &Browser, ev: &window.WindowEvent, code: usize) -> bool {
+    return ev.keys[code] && !b.input.held[code]
+}
+
+func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
+    let moved = b.mx != ev.pointer_x || b.my != ev.pointer_y
+    b.mx = ev.pointer_x
+    b.my = ev.pointer_y
+    let click = PointerDown(&mut b.input, ev)
+    if !b.input.pressed {
+        b.dragging = false
+    }
+    if click {
+        b.note = ""
+        return pointerAction(b)
+    }
+    if b.dragging && moved {
+        return dragScroll(b)
+    }
+    let ctrl = ev.keys[37] || ev.keys[105]
+    let altDown = ev.keys[64]
+    let left = edge(b, ev, 113)
+    let right = edge(b, ev, 114)
+    let escape = edge(b, ev, 9)
+    let refresh = edge(b, ev, 71)
+    let up = edge(b, ev, 111)
+    let down = edge(b, ev, 116)
+    let prev = edge(b, ev, 112)
+    let next = edge(b, ev, 117)
+    let home = edge(b, ev, 110)
+    let end = edge(b, ev, 115)
+    var shortcut: usize
+    if ctrl {
+        for i in 10..62 {
+            if edge(b, ev, i) {
+                shortcut = i
+            }
+        }
+    }
+    let key = KeyPress(&mut b.input, ev)
+    if escape {
+        if b.editing || b.searching || b.query > 0 || b.highlight != 0u32 || b.note.len > 0 {
+            resetView(b)
+            filter(b)
+            return REDRAW
+        }
+        return QUIT
+    }
+    if shortcut == 46 {
+        return addressFocus(b)
+    }
+    if shortcut == 28 {
+        return ADD
+    }
+    if shortcut == 25 {
+        b.selected = b.active
+        return CLOSE
+    }
+    if shortcut == 23 || (shortcut >= 10 && shortcut < 10 + b.count) {
+        b.selected = if shortcut == 23 {
+            (b.active + 1) % b.count
+        } else {
+            shortcut - 10
+        }
+        return SELECT
+    }
+    if shortcut == 40 {
+        return toggleSave(b)
+    }
+    if shortcut == 56 {
+        b.editing = false
+        return selectPanel(b, 2)
+    }
+    if shortcut == 41 {
+        let _mode = selectPanel(b, 0)
+        b.editing = false
+        b.searching = true
+        return REDRAW
+    }
+    if shortcut == 38 && b.editing {
+        b.replace = true
+        return REDRAW
+    }
+    if shortcut == 27 || refresh {
+        return RELOAD
+    }
+    if altDown && (left || right) {
+        if left {
+            return BACK
+        }
+        return FORWARD
+    }
+    if b.editing {
+        return editAddress(b, key, left, right)
+    }
+    if b.searching {
+        if key == 13u8 {
+            var idx: usize
+            for i in 0..b.total {
+                if b.lens.items[b.matches[i]].id == b.highlight {
+                    idx = (i + 1) % b.total
+                    break
+                }
+            }
+            return reveal(b, idx)
+        }
+        if key == 8u8 && b.query > 0 {
+            b.query -= 1
+        } else if key >= 32u8 && key < 127u8 && b.query < b.search.len {
+            b.search[b.query] = key
+            b.query += 1
+        } else {
+            return STAY
+        }
+        b.first = 0
+        b.highlight = 0u32
+        filter(b)
+        return REDRAW
+    }
+    if up || down || prev || next || home || end {
+        var y = b.lens.scroll
+        if home {
+            y = 0i32
+        } else if end {
+            y = b.lens.height
+        } else if up || prev {
+            y -= if up {
+                54i32
+            } else {
+                548i32
+            }
+        } else {
+            y += if down {
+                54i32
+            } else {
+                548i32
+            }
+        }
+        b.scrollTo = y
+        return SCROLL
+    }
+    if key != 0u8 {
+        b.key = key
+        b.highlight = 0u32
+        return TYPE
+    }
+    if moved {
+        return REDRAW
+    }
+    return STAY
+}

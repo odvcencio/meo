@@ -1,0 +1,327 @@
+// meo.agent — Plan 9 9P2000.L control filesystem layout using std.plan9.
+// Exports /tabs/0/{url,a11y,markdown,act,shot.png,console,net,policy} for
+// direct script/agent control over a single 9P mount or TCP socket.
+pkg meo.agent
+
+import (
+    std.plan9
+    meo.protocol
+    std.text
+)
+
+const (
+    Q_ROOT: u64 = 1u64
+    Q_TABS: u64 = 2u64
+    Q_TAB0: u64 = 3u64
+    Q_URL: u64 = 10u64
+    Q_A11Y: u64 = 11u64
+    Q_MARKDOWN: u64 = 12u64
+    Q_ACT: u64 = 13u64
+    Q_SHOT: u64 = 14u64
+    Q_CONSOLE: u64 = 15u64
+    Q_NET: u64 = 16u64
+    Q_POLICY: u64 = 17u64
+)
+
+func Tab0FileCount() -> usize {
+    return 8
+}
+
+func Tab0FileName(idx: usize) -> []u8 {
+    return match idx {
+        0 => b"url",
+        1 => b"a11y",
+        2 => b"markdown",
+        3 => b"act",
+        4 => b"shot.png",
+        5 => b"console",
+        6 => b"net",
+        _ => b"policy",
+    }
+}
+
+func Tab0FileQid(idx: usize) -> u64 {
+    return match idx {
+        0 => Q_URL,
+        1 => Q_A11Y,
+        2 => Q_MARKDOWN,
+        3 => Q_ACT,
+        4 => Q_SHOT,
+        5 => Q_CONSOLE,
+        6 => Q_NET,
+        _ => Q_POLICY,
+    }
+}
+
+func LookupQid(parent: u64, name: []u8) -> u64 {
+    if parent == Q_ROOT && text.Equal(name, b"tabs") {
+        return Q_TABS
+    }
+    if parent == Q_TABS && text.Equal(name, b"0") {
+        return Q_TAB0
+    }
+    if parent == Q_TAB0 {
+        for i in 0..Tab0FileCount() {
+            if text.Equal(name, Tab0FileName(i)) {
+                return Tab0FileQid(i)
+            }
+        }
+    }
+    return 0u64
+}
+
+func IsDirQid(qid: u64) -> bool {
+    return qid == Q_ROOT || qid == Q_TABS || qid == Q_TAB0
+}
+
+func makeQid(q: u64) -> plan9.P9Qid {
+    let qt = if IsDirQid(q) {
+        plan9.P9_QTDIR
+    } else {
+        plan9.P9_QTFILE
+    }
+    return plan9.P9Qid.{ qtype: qt, version: 0u32, path: q }
+}
+
+func unwrapLen(r: !usize) -> usize {
+    if r.err != 0 {
+        return 0
+    }
+    return r.val
+}
+
+const (
+    P9_MAX_FIDS: usize = 32
+    P9_MAX_MSIZE: u32 = 8192u32
+    P9_MIN_MSIZE: u32 = 256u32
+)
+
+struct P9Session {
+    msize: u32,
+    used: [32]bool,
+    fids: [32]u32,
+    qids: [32]u64,
+}
+
+func InitP9Session(s: &mut P9Session) {
+    s.msize = P9_MAX_MSIZE
+    for i in 0..P9_MAX_FIDS {
+        s.used[i] = false
+        s.fids[i] = 0u32
+        s.qids[i] = 0u64
+    }
+}
+
+func p9FindFid(s: &P9Session, fid: u32) -> ?u64 {
+    for i in 0..P9_MAX_FIDS {
+        if s.used[i] && s.fids[i] == fid {
+            return some(s.qids[i])
+        }
+    }
+    return none
+}
+
+func p9BindFid(s: &mut P9Session, fid: u32, qid: u64) -> bool {
+    var freeIdx = P9_MAX_FIDS
+    for i in 0..P9_MAX_FIDS {
+        if s.used[i] && s.fids[i] == fid {
+            s.qids[i] = qid
+            return true
+        }
+        if !s.used[i] && freeIdx == P9_MAX_FIDS {
+            freeIdx = i
+        }
+    }
+    if freeIdx == P9_MAX_FIDS {
+        return false
+    }
+    s.used[freeIdx] = true
+    s.fids[freeIdx] = fid
+    s.qids[freeIdx] = qid
+    return true
+}
+
+func p9ClunkFid(s: &mut P9Session, fid: u32) {
+    for i in 0..P9_MAX_FIDS {
+        if s.used[i] && s.fids[i] == fid {
+            s.used[i] = false
+            s.fids[i] = 0u32
+            s.qids[i] = 0u64
+            return
+        }
+    }
+}
+
+func ReadQid(sess: &P9Session, req: []u8) -> u64 {
+    let hdr = plan9.ParseHeader(req)
+    if hdr.err != 0 || hdr.val.msg_type != plan9.P9_TREAD {
+        return 0u64
+    }
+    let read = plan9.DecodeTread(req)
+    if read.err != 0 {
+        return 0u64
+    }
+    return p9FindFid(sess, read.val.fid) ?? 0u64
+}
+
+func Handle9PFrame(sess: &mut P9Session, req: []u8, url: []u8, a11y: []u8, md: []u8, policy_json: []u8, mut out: []mut u8) -> usize {
+    let data = match ReadQid(sess, req) {
+        Q_URL => url,
+        Q_A11Y => a11y,
+        Q_MARKDOWN => md,
+        Q_POLICY => policy_json,
+        _ => b"",
+    }
+    return HandleFrameData(sess, req, data, out)
+}
+
+func HandleFrameData(sess: &mut P9Session, req: []u8, data: []u8, mut out: []mut u8) -> usize {
+    let hdrRes = plan9.ParseHeader(req)
+    if hdrRes.err != 0 {
+        return 0
+    }
+    let hdr = hdrRes.val
+    let tag = hdr.tag as u16
+    if hdr.msg_type == plan9.P9_TVERSION {
+        let vRes = plan9.DecodeVersion(req)
+        if vRes.err != 0 {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EINVAL))
+        }
+        var m = vRes.val.msize
+        if m > P9_MAX_MSIZE {
+            m = P9_MAX_MSIZE
+        }
+        if m < P9_MIN_MSIZE {
+            m = P9_MIN_MSIZE
+        }
+        InitP9Session(sess)
+        sess.msize = m
+        return unwrapLen(plan9.EncodeRversion(out, tag, sess.msize, b"9P2000.L"))
+    }
+    if hdr.msg_type == plan9.P9_TATTACH {
+        let aRes = plan9.DecodeTattach(req)
+        if aRes.err != 0 {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EINVAL))
+        }
+        if !p9BindFid(sess, aRes.val.fid, Q_ROOT) {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EIO))
+        }
+        return unwrapLen(plan9.EncodeRattach(out, tag, makeQid(Q_ROOT)))
+    }
+    if hdr.msg_type == plan9.P9_TWALK {
+        let wRes = plan9.DecodeTwalk(req)
+        if wRes.err != 0 {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EINVAL))
+        }
+        let wreq = wRes.val
+        let baseOpt = p9FindFid(sess, wreq.fid)
+        if baseOpt.is_none() {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EBADF))
+        }
+        var q = baseOpt.val
+        var qids: [16]plan9.P9Qid
+        var walked: usize
+        while walked < wreq.nwname && walked < 16 {
+            let name = plan9.WalkName(req, &wreq, walked)
+            let next = LookupQid(q, name)
+            if next == 0u64 {
+                break
+            }
+            q = next
+            qids[walked] = makeQid(q)
+            walked += 1
+        }
+        if walked == wreq.nwname {
+            if !p9BindFid(sess, wreq.newfid, q) {
+                return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EIO))
+            }
+        }
+        return unwrapLen(plan9.EncodeRwalk(out, tag, qids[0..walked]))
+    }
+    if hdr.msg_type == plan9.P9_TLOPEN {
+        let oRes = plan9.DecodeTlopen(req)
+        if oRes.err != 0 {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EINVAL))
+        }
+        let qOpt = p9FindFid(sess, oRes.val.fid)
+        if qOpt.is_none() {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EBADF))
+        }
+        let iounit = if sess.msize > 24u32 {
+            sess.msize - 24u32
+        } else {
+            256u32
+        }
+        return unwrapLen(plan9.EncodeRlopen(out, tag, makeQid(qOpt.val), iounit))
+    }
+    if hdr.msg_type == plan9.P9_TREAD {
+        let rRes = plan9.DecodeTread(req)
+        if rRes.err != 0 {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EINVAL))
+        }
+        let rreq = rRes.val
+        let qOpt = p9FindFid(sess, rreq.fid)
+        if qOpt.is_none() {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EBADF))
+        }
+        let off = rreq.offset as usize
+        if off >= data.len {
+            return unwrapLen(plan9.EncodeRread(out, tag, b""))
+        }
+        var maxData: usize = 256
+        if sess.msize > 11u32 {
+            maxData = (sess.msize - 11u32) as usize
+        }
+        var want = rreq.count as usize
+        if want > maxData {
+            want = maxData
+        }
+        var end = off + want
+        if end < off || end > data.len {
+            end = data.len
+        }
+        return unwrapLen(plan9.EncodeRread(out, tag, data[off..end]))
+    }
+    if hdr.msg_type == plan9.P9_TFLUSH {
+        return unwrapLen(plan9.EncodeRflush(out, tag))
+    }
+    if hdr.msg_type == plan9.P9_TCLUNK {
+        let cRes = plan9.DecodeTclunk(req)
+        if cRes.err == 0 {
+            p9ClunkFid(sess, cRes.val)
+        }
+        return unwrapLen(plan9.EncodeRclunk(out, tag))
+    }
+    return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_ENOSYS))
+}
+
+func HandleSimple9PFrame(req: []u8, url: []u8, a11y: []u8, md: []u8, policy_json: []u8, mut out: []mut u8, cur_qid: &mut u64) -> usize {
+    var sess: P9Session
+    InitP9Session(&mut sess)
+    let _b = p9BindFid(&mut sess, 1u32, *cur_qid)
+    let n = Handle9PFrame(&mut sess, req, url, a11y, md, policy_json, out)
+    let qOpt = p9FindFid(&sess, 1u32)
+    if qOpt.is_some() {
+        *cur_qid = qOpt.val
+    }
+    return n
+}
+
+// One complete tool call per write. The control file grants only click and
+// type, never script evaluation or arbitrary navigation.
+func ParseWrite(sess: &P9Session, frame: []u8, policy: &protocol.PolicyEnvelope, act: &mut ToolAction) -> ?usize {
+    let write = plan9.DecodeTwrite(frame)
+    if write.err != 0 || write.val.offset != 0u64 || !policy.allow_mutate {
+        return none
+    }
+    let q = p9FindFid(sess, write.val.fid)
+    if q.is_none() || q.val != Q_ACT {
+        return none
+    }
+    let body = frame[write.val.data_start..frame.len]
+    var err: []u8 = b""
+    if ParseToolCall(policy, body, act, &mut err) != MCP_OK || (act.kind != ACT_CLICK && act.kind != ACT_TYPE) {
+        return none
+    }
+    return some(body.len)
+}

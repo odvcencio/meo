@@ -70,6 +70,91 @@ func post(addr: str, path: []u8, body: []u8) -> []u8 uses /net:rw {
     return reply.val.body
 }
 
+func checkTool(addr: str, request: str, expected: str) -> !void uses /net:rw, /io/stdout:wo {
+    let result = post(addr, b"/mcp", request.bytes())
+    guard str.contains(result.as_str(), expected) else {
+        println("MCP check failed for {} ({} bytes)", request, result.len)
+        fail 11
+    }
+}
+
+// Write through 9P with a reference obtained over MCP, then click from
+// MCP and observe the new document through a second 9P file.
+func sharedPage(addr: str, fd: i32) -> !void uses /net:rw, /io/stdout:wo {
+    checkTool(addr, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", "protocolVersion")?
+    checkTool(addr, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", "get_screenshot")?
+    checkTool(addr, "{\"name\":\"get_policy\"}", "\"allow_script\":false")?
+    checkTool(addr, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"1\"}}", "script eval denied")?
+    let tree = post(addr, b"/mcp", b"{\"name\":\"get_a11y_tree\"}")
+    var field: str
+    var send: str
+    for i in 0..tree.len {
+        if !tree[i..].as_str().starts_with("{\"ref\":\"e") {
+            continue
+        }
+        let first = i + 8
+        let end = text.Find(tree[first..], b"\"")
+        guard end.is_some() && end.val <= 12 else {
+            fail 12
+        }
+        let tail = tree[first + end.val..].as_str()
+        if tail.starts_with("\",\"role\":\"textbox\",\"name\":\"Call sign\"") {
+            field = tree[first..first + end.val].as_str()
+        }
+        if tail.starts_with("\",\"role\":\"button\",\"name\":\"Send signal\"") {
+            send = tree[first..first + end.val].as_str()
+        }
+    }
+    guard field.len > 1 && send.len > 1 else {
+        fail 13
+    }
+    var tx: [512]u8
+    let act = ["tabs", "0", "act"]
+    let md = ["tabs", "0", "markdown"]
+    let w = plan9.EncodeTwalk(tx[..], 5u16, 1u32, 3u32, act[..])?
+    let _act = exchange(fd, tx[..w])?
+    let m = plan9.EncodeTwalk(tx[..], 6u16, 1u32, 4u32, md[..])?
+    let _md = exchange(fd, tx[..m])?
+    var body: [256]u8
+    var b = text.NewStringBuilder(body[..])
+    if !b.Append("{\"name\":\"type_text\",\"arguments\":{\"ref\":\"") || !b.Append(field) || !b.Append("\",\"text\":\"Orbit\"}}") {
+        fail 14
+    }
+    let n = plan9.EncodeTwrite(tx[..], 7u16, 3u32, 0u64, body[..b.count])?
+    let wrote = exchange(fd, tx[..n])?
+    let size = plan9.DecodeRwrite(rx[..wrote])?
+    guard size as usize == b.count else {
+        fail 15
+    }
+    var click = text.NewStringBuilder(body[..])
+    if !click.Append("{\"name\":\"click\",\"arguments\":{\"ref\":\"") || !click.Append(send) || !click.Append("\"}}") {
+        fail 16
+    }
+    checkTool(addr, body[..click.count].as_str(), "\"clicked\":true")?
+    let r = plan9.EncodeTread(tx[..], 8u16, 4u32, 0u64, 8181u32)?
+    let reply = exchange(fd, tx[..r])?
+    let data = plan9.DecodeRread(rx[..reply])?
+    guard str.contains(data.as_str(), "Signal received from Orbit") else {
+        fail 17
+    }
+    println("PASS policy, MCP discovery and cross-transport typing, click and Markdown")
+}
+
+func tabLimits(addr: str) -> !void uses /net:rw, /io/stdout:wo {
+    checkTool(addr, "{\"name\":\"get_page_text\"}", "Signal received from Orbit")?
+    checkTool(addr, "{\"name\":\"close_tab\",\"arguments\":{\"id\":0}}", "\"ok\":false")?
+    for i in 0..3 {
+        checkTool(addr, "{\"name\":\"new_tab\"}", "\"ok\":true")?
+    }
+    checkTool(addr, "{\"name\":\"new_tab\"}", "\"ok\":false")?
+    checkTool(addr, "{\"name\":\"close_tab\",\"arguments\":{\"id\":2}}", "\"ok\":true")?
+    checkTool(addr, "{\"name\":\"switch_tab\",\"arguments\":{\"id\":2}}", "\"ok\":false")?
+    checkTool(addr, "{\"name\":\"list_tabs\"}", "\"id\":4,\"active\":true")?
+    checkTool(addr, "{\"name\":\"switch_tab\",\"arguments\":{\"id\":0}}", "\"ok\":true")?
+    checkTool(addr, "{\"name\":\"get_page_text\"}", "Signal received from Orbit")?
+    println("PASS four isolated tabs, capacity, stable IDs, last-tab protection and state restoration")
+}
+
 func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
     let fd = net.dial_timeout(p9, 2000)?
     defer net.close(fd)
@@ -81,6 +166,7 @@ func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
     let path = ["tabs", "0", "shot.png"]
     let w = plan9.EncodeTwalk(tx[..], 3u16, 1u32, 2u32, path[..])?
     let _walk = exchange(fd, tx[..w])?
+    sharedPage(addr, fd)?
     let request = """
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_screenshot"}}
 """.bytes()
@@ -93,6 +179,10 @@ func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
         }
         if i != 2 && i != 6 {
             continue
+        }
+        if i == 2 {
+            checkTool(addr, "{\"name\":\"get_viewport\"}", "\"y\":192")?
+            checkTool(addr, "{\"name\":\"extract_tables\"}", "Renderer")?
         }
         let image = post(addr, b"/mcp", request)
         let marker = b"\"data\":\""
@@ -127,6 +217,7 @@ func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
         }
         println("PASS MCP and 9P returned the same PNG ({} bytes)", offset)
     }
+    tabLimits(addr)?
 }
 
 func main() -> i32 uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
@@ -150,7 +241,20 @@ func main() -> i32 uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/std
     }
     var input: i32
     var output: i32
-    let child = proc.start_pipes("./dist/meo", args[..count], env[..n], "", &mut input, &mut output)
+    let bin = if os.windows() {
+        ".\\meo.exe"
+    } else {
+        if os.argv(os.argc() - 1) == "--beside" {
+            "./meo"
+        } else {
+            "./dist/meo"
+        }
+    }
+    if os.windows() {
+        // Windows inherits the environment. Only Vulkan needs overrides.
+        n = 0
+    }
+    let child = proc.start_pipes(bin, args[..count], env[..n], "", &mut input, &mut output)
     if child.err != 0 {
         return 1
     }

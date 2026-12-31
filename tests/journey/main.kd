@@ -1,0 +1,184 @@
+// Test entry point for the actual browser. Only this build accepts events
+// from the scripted input cell. Production links cmd/meo/entry.kd instead.
+pkg main
+
+import (
+    meo.compositor
+    std.cell
+    std.window
+)
+
+var actor: cell.CellHandle
+
+var step: usize
+
+var complete: bool
+
+var releaseInput: bool
+
+var frames: [3]compositor.Framebuffer
+
+var captured: usize
+
+func frame() uses /gpu:rw, /window:rw, /io/stderr:wo {
+    assert(captured < frames.len && paintWindow(&fb))
+    let dest = &mut frames[captured]
+    dest.w = surface.w
+    dest.h = surface.h
+    assert(dest.w == 1264 && dest.h == 768)
+    var different: usize
+    for i in 0..surface.w * surface.h {
+        dest.pixels[i] = surface.pixels[i]
+        if captured != 0 && dest.pixels[i] != frames[captured - 1].pixels[i] {
+            different += 1
+        }
+    }
+    assert(captured == 0 || different > 10000)
+    captured += 1
+}
+
+func click(ev: &mut window.WindowEvent, x: i32, y: i32) {
+    assert(x >= 0 && x < 1264 && y >= 0 && y < 768)
+    ev.pointer_x = x
+    ev.pointer_y = y
+    ev.buttons = 1
+}
+
+func control(ev: &mut window.WindowEvent, role: str, label: str) {
+    for i in 0..desk.lens.count {
+        let item = &desk.lens.items[i]
+        if item.role.as_str() == role && item.label.as_str() == label {
+            click(ev, item.x + item.w / 2, item.y + item.h / 2 + compositor.TOP - desk.lens.scroll)
+            return
+        }
+    }
+    assert(false)
+}
+
+func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
+    let url = compositor.Current(&desk).as_str()
+    let page = desk.reader[..desk.readerLen].as_str()
+    if name == "home" {
+        assert(desk.count == 1 && url == "about:meo" && str.contains(page, "Listening for a signal"))
+    } else if name == "signal" {
+        assert(str.contains(page, "Signal received from Kuda"))
+        frame()
+    } else if name == "match" {
+        assert(desk.searching && desk.query == 6 && desk.total > 0 && desk.highlight != 0)
+    } else if name == "guide" {
+        assert(desk.count == 2 && desk.active == 1 && url == "about:guide")
+        assert(desk.panel == 1 && desk.lens.scroll == 108 && str.contains(page, "How a page works"))
+        frame()
+    } else if name == "bookmark" {
+        assert(desk.panel == 2 && desk.savedCount == 1)
+        let entry = &desk.saved[0]
+        assert(entry.bytes[..entry.len].as_str() == "about:guide")
+    } else if name == "returned" {
+        assert(url == "about:meo" && str.contains(page, "Listening for a signal"))
+    } else if name == "restored" {
+        assert(url == "about:guide" && desk.lens.scroll == 0)
+    } else if name == "destination" {
+        assert(url == "about:lab" && str.contains(page, "Destination set to Mars"))
+        frame()
+    } else if name == "preserved" {
+        assert(desk.active == 0 && str.contains(page, "Signal received from Kuda"))
+    } else if name == "finished" {
+        assert(desk.count == 1 && desk.active == 0 && desk.panel == 3 && desk.savedCount == 1)
+        assert(str.contains(page, "Signal received from Kuda") && captured == 3)
+        complete = true
+    } else {
+        return false
+    }
+    println("PASS {} tab={} url={} scroll={}", name, desk.active, url, desk.lens.scroll)
+    return true
+}
+
+func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
+    *ev = window.WindowEvent.{ focused: true, draw_cursor: true, pointer_x: desk.mx, pointer_y: desk.my }
+    if releaseInput {
+        releaseInput = false
+        return compositor.WindowAction(&mut desk, ev)
+    }
+    let ack = [step as u8]
+    assert(step < 128 && cell.WriteFrame(actor.stdin_w, ack[..], 1).err == 0)
+    var buf: [32]u8
+    let read = cell.ReadFrame(actor.stdout_r, buf[..], buf.len)
+    assert(read.err == 0 && read.val > 0)
+    step += 1
+    let name = buf[..read.val].as_str()
+    if checkpoint(name) {
+        if complete {
+            return compositor.QUIT
+        }
+        return compositor.REDRAW
+    }
+    releaseInput = true
+    if name.len == 1 {
+        ev.key_char = name[0] as i32
+    } else if name == "enter" {
+        ev.key_char = 13
+    } else if name == "escape" {
+        ev.keys[9] = true
+    } else if name == "field" {
+        control(ev, "textbox", "Call sign")
+    } else if name == "send" {
+        control(ev, "button", "Send signal")
+    } else if name == "mars" {
+        control(ev, "button", "Mars")
+    } else if name == "reader" {
+        click(ev, 1090, 170)
+    } else if name == "wheel" {
+        ev.pointer_x = 400
+        ev.pointer_y = 300
+        ev.wheel_y = -2
+    } else if name == "back" || name == "forward" {
+        ev.keys[64] = true
+        ev.keys[113] = name == "back"
+        ev.keys[114] = name == "forward"
+    } else {
+        let code = match name {
+            "find" => 41usize,
+            "address" => 46usize,
+            "new" => 28usize,
+            "save" => 40usize,
+            "saved" => 56usize,
+            "reload" => 27usize,
+            "previous" => 33usize,
+            "next" => 57usize,
+            "close" => 25usize,
+            "activity" => 44usize,
+            _ => 0usize,
+        }
+        assert(code != 0)
+        ev.keys[37] = true
+        ev.keys[code] = true
+    }
+    return compositor.WindowAction(&mut desk, ev)
+}
+
+func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 3 && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
+        eprintln("usage: journey --window --headless")
+        return 2
+    }
+    var path: [1024]u8
+    let n = resolveSibling("actor", path[..])
+    var empty: [0]str
+    let cfg = cell.CellConfig.{ binary_path: path[..n].as_str(), argv_name: "actor", args: empty[..], ro_paths: empty[..], rw_paths: empty[..], shm_fd: -1 }
+    let child = if portable() {
+        cell.SpawnPinned(cfg, @embed_bytes("actor"))
+    } else {
+        cell.Spawn(cfg)
+    }
+    assert(child.err == 0)
+    actor = child.val
+    defer cell.Close(&mut actor)
+    let rc = browser()
+    assert(rc == 0 && complete)
+    let names = ["signal.png", "guide.png", "mars.png"]
+    for i in 0..names.len {
+        assert(savePng(&frames[i], names[i]))
+    }
+    println("MEO_JOURNEY_OK {} steps={}", graphics, step)
+    return 0
+}

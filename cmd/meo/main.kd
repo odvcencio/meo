@@ -29,7 +29,7 @@ func savePng(frame: &compositor.Framebuffer, path: str) -> bool uses /fs:rw, /io
     return true
 }
 
-func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var policy = protocol.DefaultPolicy()
     var url: str = "about:meo"
     var ca: str = "/etc/ssl/certs/ca-certificates.crt"

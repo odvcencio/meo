@@ -1,7 +1,7 @@
 pkg main
 
 // Pure-Kuda build & verification driver for Mèo.
-// Usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-hardware|test-console|test-demo|test-isolation|test-workspace>
+// Usage: kuda run build.kd -- <build|desktops|e2e|check|package|test-gpu|test-hardware|test-console|test-demo|test-isolation|test-workspace>
 import (
     std.base64
     std.cell
@@ -141,6 +141,15 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /i
 
 func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let kuda = kudaBin()
+    if cmd == "e2e" {
+        if runStep("build") != 0 || runStep("desktops") != 0 {
+            return 1
+        }
+        guard buildSuite("linux-amd64", "dist", "--platform=linux/amd64", "cmd/meo/desktop.linux.kd", "") && buildSuite("darwin-arm64", "dist/darwin-arm64", "--platform=darwin/arm64", "cmd/meo/desktop.darwin.kd", "") && buildSuite("windows-amd64", "dist/windows-amd64", "--platform=windows/amd64", "cmd/meo/desktop.windows.kd", ".exe") else {
+            return 1
+        }
+        return 0
+    }
     if cmd == "desktops" {
         if !desktopBuild("darwin-arm64", "--platform=darwin/arm64", "") || !desktopBuild("windows-amd64", "--platform=windows/amd64", ".exe") {
             return 1
@@ -234,7 +243,7 @@ func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/st
     if cmd == "test-isolation" {
         return testIsolation()
     }
-    eprintln("usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-hardware|test-console|test-demo|test-isolation|test-workspace>")
+    eprintln("usage: kuda run build.kd -- <build|desktops|e2e|check|package|test-gpu|test-hardware|test-console|test-demo|test-isolation|test-workspace>")
     return 2
 }
 
@@ -432,6 +441,44 @@ func testWorkspace() -> bool uses /fs:ro, /proc:exec, /io/stdout:wo {
         println("PASS MCP image matches dist/viewport.png ({} bytes)", size.val)
     }
     return true
+}
+
+// Select the test entry point at build time. The browser, cells, event
+// loop and graphics backend use the same sources as the release build.
+func buildSuite(target: str, dir: str, platform: str, desktop: str, suffix: str) -> bool uses /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let kuda = kudaBin()
+    let names = ["actor", "live", "identity", "e2e"]
+    let sources = ["tests/actor", "tests/live.kd", "tests/identity", "tests/suite"]
+    let linux = target == "linux-amd64"
+    for i, name in names {
+        var buf: [128]u8
+        let dest = format(buf[..], "{}/{}{}", dir, name, suffix) ?? ""
+        let args = ["build", platform, "-o", dest, sources[i], "--seal"]
+        let count = if linux && i == 0 {
+            6usize
+        } else {
+            5usize
+        }
+        if !runBuild(dest, kuda, args[..count]) {
+            return false
+        }
+    }
+    var a: [128]u8
+    var b: [128]u8
+    var c: [128]u8
+    var d: [128]u8
+    let renderer = format(a[..], "renderer={}/meo-origin{}", dir, suffix) ?? ""
+    let network = format(b[..], "network={}/meo-net{}", dir, suffix) ?? ""
+    let actor = format(c[..], "actor={}/actor{}", dir, suffix) ?? ""
+    let journey = format(d[..], "{}/journey{}", dir, suffix) ?? ""
+    let args = ["build", platform, "--embed", renderer, "--embed", network, "--embed", actor, "-o", journey, "cmd/meo/main.kd", "cmd/meo/desktop.kd", "cmd/meo/draw.kd", "cmd/meo/identity.kd", "cmd/meo/local_login.kd", "cmd/meo/navigation.kd", "cmd/meo/process.kd", "cmd/meo/rpc.kd", "cmd/meo/serve.kd", "cmd/meo/tabs.kd", desktop, "tests/journey", "--direct-display"]
+    let n = if linux {
+        args.len
+    } else {
+        args.len - 1
+    }
+    let bundle = ["run", "tools/bundle.kd", "--", target, "e2e"]
+    return runBuild(journey, kuda, args[..n]) && runBuild(target, kuda, bundle[..])
 }
 
 func desktopBuild(target: str, platform: str, suffix: str) -> bool uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {

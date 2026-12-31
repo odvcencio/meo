@@ -1,0 +1,12 @@
+pkg main
+
+import std.window
+
+// The shipping executable reads only native window events.
+func nextAction(ev: &mut window.WindowEvent) -> u8 uses /window:rw {
+    return pollDesktop(ev)
+}
+
+func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    return browser()
+}

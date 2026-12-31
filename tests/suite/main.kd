@@ -1,0 +1,132 @@
+// Run alongside the unpacked binaries on the target system. The process
+// boundary here also keeps the browser's event loop on the main thread.
+pkg main
+
+import (
+    std.flate
+    std.text
+)
+
+var output: [262144]u8
+
+func run(name: str, args: []str, input: []u8, want: str) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var buf: [128]u8
+    let bin = if os.windows() {
+        format(buf[..], ".\\{}.exe", name) ?? ""
+    } else {
+        format(buf[..], "./{}", name) ?? ""
+    }
+    var n: usize
+    let status = proc.run(bin, args, input, output[..], &mut n, 90000)
+    if status.err != 0 || status.val != 0 || !str.contains(output[..n].as_str(), want) {
+        eprintln("{} failed (error {}, exit {}, {} bytes, expected {})", name, status.err, status.val, n, want)
+        return false
+    }
+    if name != "meo" {
+        print("{}", output[..n].as_str())
+    }
+    return true
+}
+
+// Mèo writes RGB8, unfiltered rows and one IDAT chunk. Only read
+// captures produced by the two child processes in this test directory.
+const rowBytes: usize = 1 + 1264 * 3
+
+const height: usize = 768
+
+var nativeRgb: [rowBytes * height]u8
+
+var refRgb: [rowBytes * height]u8
+
+func decode(png: []u8, mut buf: []mut u8) -> bool {
+    guard png.len > 64 && png[37..41].as_str() == "IDAT" else {
+        return false
+    }
+    var z: flate.Reader
+    flate.StartRaw(&mut z)
+    let n = flate.Unpack(&mut z, png[43..png.len - 20], buf)
+    return n.err == 0 && n.val == buf.len
+}
+
+// The OpenGL path blends coverage in a normalized color buffer.
+// Bound both the largest rounding error and the affected area.
+func matches(a: []u8, b: []u8) -> bool uses /io/stdout:wo {
+    if a.len <= 64 || b.len <= 64 {
+        return false
+    }
+    if !os.windows() {
+        return text.Equal(a, b)
+    }
+    guard text.Equal(a[..33], b[..33]) && decode(a, nativeRgb[..]) && decode(b, refRgb[..]) else {
+        return false
+    }
+    var changed: usize
+    var peak: i32
+    for i in 0..nativeRgb.len {
+        if i % rowBytes == 0 && (nativeRgb[i] != 0 || refRgb[i] != 0) {
+            return false
+        }
+        let delta = (nativeRgb[i] as i32) - (refRgb[i] as i32)
+        if delta != 0 {
+            changed += 1
+            if delta > peak {
+                peak = delta
+            } else if -delta > peak {
+                peak = -delta
+            }
+        }
+    }
+    println("OpenGL RGB channels changed={} max delta={}/255", changed, peak)
+    return peak <= 2 && changed * 100 <= 3 * (nativeRgb.len - height)
+}
+
+// Ask the shipping browser for both images after the same agent action.
+// Recreate each page from scratch, so the two renders share no state.
+func compare(page: str, panel: str, input: []u8) -> bool uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let gpu = ["--renderer", "gpu", "--mcp-stdio", "--allow-mutate", "--panel", panel, "--window-shot", "native.png", page]
+    let cpu = ["--renderer", "software", "--mcp-stdio", "--allow-mutate", "--panel", panel, "--window-shot", "reference.png", page]
+    guard run("meo", gpu[..], input, "\"ok\":true") && run("meo", cpu[..], input, "\"ok\":true") else {
+        return false
+    }
+    let a = fs.mmap_ro("native.png")
+    guard a.err == 0 else {
+        return false
+    }
+    defer fs.munmap(a.val)
+    let b = fs.mmap_ro("reference.png")
+    guard b.err == 0 else {
+        return false
+    }
+    defer fs.munmap(b.val)
+    guard matches(a.val, b.val) else {
+        eprintln("GPU and software images differ for {}", page)
+        return false
+    }
+    println("PASS {} GPU window matches the software reference", page)
+    return true
+}
+
+func main() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let text = ["--text", "about:keys"]
+    let readonly = ["--mcp-stdio"]
+    let script = ["--mcp-stdio", "--allow-script"]
+    let blocked = b"{\"name\":\"new_tab\"}\n"
+    let eval = b"{\"name\":\"eval_script\",\"arguments\":{\"code\":\"document.getElementById('status').textContent='Ready for orbit'\"}}\n{\"name\":\"get_page_text\"}\n"
+    guard run("meo", text[..], b"", "Keyboard shortcuts") && run("meo", readonly[..], blocked, "mutation denied") && run("meo", script[..], eval, "Ready for orbit") else {
+        return 1
+    }
+    println("PASS terminal output, default mutation denial and opt-in script evaluation")
+    let scroll = b"{\"name\":\"scroll_to\",\"arguments\":{\"y\":108}}\n"
+    let tree = b"{\"name\":\"get_a11y_tree\"}\n"
+    guard compare("about:meo", "elements", tree) && compare("about:guide", "reader", scroll) && compare("about:lab", "activity", tree) else {
+        return 1
+    }
+    let journey = ["--window", "--headless"]
+    let live = ["--window", "--beside"]
+    let identity = ["--beside"]
+    guard run("journey", journey[..], b"", "MEO_JOURNEY_OK") && run("live", live[..], b"", "MEO_LIVE_OK window=true") && run("identity", identity[..], b"", "PASS Factotum") else {
+        return 1
+    }
+    println("MEO_E2E_OK")
+    return 0
+}

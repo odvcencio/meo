@@ -96,6 +96,20 @@ func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     } else {
         "linux-amd64"
     }
+    if os.argc() == 3 && os.argv(2) == "e2e" {
+        let names = ["meo", "meo-origin", "meo-net", "actor", "journey", "live", "identity", "e2e", "meo-vault"]
+        if target == "linux-amd64" {
+            return bundleFiles("e2e-linux-amd64", "dist", names[..])
+        }
+        if target == "darwin-arm64" {
+            return bundleFiles("e2e-darwin-arm64", "dist/darwin-arm64", names[..8])
+        }
+        if target == "windows-amd64" {
+            let win = ["meo.exe", "meo-origin.exe", "meo-net.exe", "actor.exe", "journey.exe", "live.exe", "identity.exe", "e2e.exe"]
+            return bundleFiles("e2e-windows-amd64", "dist/windows-amd64", win[..])
+        }
+        return 2
+    }
     if target == "darwin-arm64" {
         let names = ["meo", "meo-origin", "meo-net"]
         return bundleFiles(target, "dist/darwin-arm64", names[..])

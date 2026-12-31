@@ -168,7 +168,7 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
     while true {
         var chromeDirty = false
         if windowMode {
-            let action = pollDesktop(&mut ev)
+            let action = nextAction(&mut ev)
             if action == compositor.QUIT || (action == compositor.CLOSE && desk.count == 1) {
                 break
             }

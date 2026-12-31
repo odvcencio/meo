@@ -43,6 +43,8 @@ var certName: str
 
 var rootsName: str
 
+var beside: bool
+
 var proofListener: i32
 
 var webListener: i32
@@ -73,18 +75,22 @@ func site() uses /net:rw, /clock:ro, /rand:ro {
 func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", origin]
     let input = b"{\"name\":\"get_page_text\"}\n{\"name\":\"get_a11y_tree\"}\n{\"name\":\"get_policy\"}\n"
-    if os.windows() {
-        par {
-            site()
-            signOnce()
-            windowsClient(args[..], input)
-        }
-        return
+    let bin = if os.windows() {
+        ".\\meo.exe"
+    } else if beside {
+        "./meo"
+    } else {
+        "./dist/meo"
     }
+    // Withhold --allow-local. Neither service should see a connection.
+    var refused: usize
+    let denied = proc.run(bin, args[1..], input, output[..], &mut refused, 5000)
+    assert(denied.err == 0 && denied.val == 1)
+    assert(str.contains(output[..refused].as_str(), "navigation refused"))
     var writer: i32
     var reader: i32
     var env: [0]str
-    let pid = proc.start_pipes("./dist/meo", args[..], env[..], "", &mut writer, &mut reader)
+    let pid = proc.start_pipes(bin, args[..], env[..], "", &mut writer, &mut reader)
     assert(pid.err == 0)
     defer proc.cell_pipe_close(reader)
     assert(proc.cell_pipe_write(writer, input).err == 0)
@@ -114,24 +120,11 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
         clock.sleep_ms(2)
     }
     assert(done && code == 0)
-    verify(n)
-}
-
-func windowsClient(args: []str, input: []u8) uses /proc:exec {
-    var n: usize
-    // Withhold --allow-local. Neither service should see a connection.
-    let denied = proc.run(".\\meo.exe", args[1..], input, output[..], &mut n, 5000)
-    assert(denied.err == 0 && denied.val == 1)
-    assert(str.contains(output[..n].as_str(), "navigation refused"))
-    n = 0
-    let result = proc.run(".\\meo.exe", args[..], input, output[..], &mut n, 12000)
-    assert(result.err == 0 && result.val == 0)
-    verify(n)
-}
-
-func verify(n: usize) {
     let response = output[..n].as_str()
-    assert(str.contains(response, "Signed in with Factotum"))
+    assert(n < output.len && str.contains(response, "Signed in with Factotum"))
+    assert(str.contains(response, "\"ok\":true,\"text\":"))
+    assert(str.contains(response, "\"ok\":true,\"a11y\":"))
+    assert(str.contains(response, "\"ok\":true,\"policy\":"))
     assert(!str.contains(response, "private-canary") && !str.contains(response, "test-leaf") && !str.contains(response, ".sock"))
 }
 
@@ -161,9 +154,15 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     assert(factotum.VaultPut(&mut signer, "test-leaf", "test", factotum.KEY_P256, client[..]).err == 0)
     let id = clock.mono_ns()
     var d: [96]u8
-    socketName = format(socketPath[..], "dist/ft-{}.sock", id) ?? ""
-    certName = format(certificatePath[..], "dist/ft-{}.der", id) ?? ""
-    rootsName = format(rootsPath[..], "dist/ft-{}.pem", id) ?? ""
+    beside = os.argc() > 1 && os.argv(1) == "--beside"
+    let dir = if beside {
+        ""
+    } else {
+        "dist/"
+    }
+    socketName = format(socketPath[..], "{}ft-{}.sock", dir, id) ?? ""
+    certName = format(certificatePath[..], "{}ft-{}.der", dir, id) ?? ""
+    rootsName = format(rootsPath[..], "{}ft-{}.pem", dir, id) ?? ""
     var localName: [32]u8
     var socketFile = socketName
     if os.windows() {

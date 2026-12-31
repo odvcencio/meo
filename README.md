@@ -34,12 +34,12 @@ On **macOS and Windows**, web navigation requires `--desktop-web`. Use trusted t
 
 ### Build from source
 
-Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/6b57817281a40013fe44a1d6e5ca5b0476e5f3c8) for direct display and desktop cells. The build driver passes `--direct-display` when compiling the Linux browser.
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/be7bfe7320655abcbf657196de8a4f0d1383b8bf) for direct display, desktop cells and Windows supervisor pipes. The build driver passes `--direct-display` when compiling the Linux browser.
 
 ```sh
 git clone https://github.com/odvcencio/kuda.git
 cd kuda
-git checkout 6b57817281a40013fe44a1d6e5ca5b0476e5f3c8
+git checkout be7bfe7320655abcbf657196de8a4f0d1383b8bf
 mkdir -p dist
 kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
 export KUDA_BIN="$PWD/dist/kuda"
@@ -164,6 +164,30 @@ To run the same identity check on Windows, cross-compile the test after building
 ```
 
 Run `"$KUDA_BIN" run build.kd -- test-gpu` after a Linux build to compare Vulkan page and window captures with software captures of three built-in pages. A Vulkan software driver such as llvmpipe can run this check on a CPU-only host.
+
+### Run the browser end to end on each OS
+
+On the Linux build host, create three self-contained test archives.
+
+```sh
+"$KUDA_BIN" run build.kd -- e2e
+```
+
+1. Copy the matching archive from `dist/` to the target computer and extract it in a private, writable directory. Use a short path such as `C:\meo` on a local Windows drive so the Factotum socket path fits.
+2. Open a terminal in the extracted folder. Allow loopback connections and use a session with access to the graphics driver. No external site or account is needed.
+3. Run the command below. A successful run prints `MEO_E2E_OK` and exits with status zero.
+
+| Archive | Run | Graphics |
+| --- | --- | --- |
+| `meo-e2e-linux-amd64.tar` | `./e2e` | Headless Vulkan. Set `KUDA_VULKAN_DEVICE=gpu` to require hardware. |
+| `meo-e2e-darwin-arm64.tar` | `./e2e` | Metal |
+| `meo-e2e-windows-amd64.tar` | `.\e2e.exe` | OpenGL |
+
+The runner checks terminal output, permission defaults, script evaluation and three window captures from the shipping browser. It compares Vulkan and Metal PNGs byte for byte with the software renderer. OpenGL can round blended edges differently. Its test permits a difference of at most 2 out of 255 in at most 3% of RGB channels. Inspect `native.png` and `reference.png` for the last comparison.
+
+A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
+
+The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service signs a mutual TLS login. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
 
 ### Emulate a Linux console with Kuda cells
 

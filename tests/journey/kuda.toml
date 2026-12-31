@@ -1,0 +1,13 @@
+[package]
+name = "meo-journey"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+meo = { path = "../.." }
+
+[targets]
+enabled = ["bin"]
+
+[capabilities]
+allow = ["/factotum:ctl", "/rand:ro", "/gpu:rw", "/fs:rw", "/net:rw", "/window:rw", "/proc:exec", "/clock:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo"]

@@ -1,0 +1,19 @@
+// One isolated desktop user. Only framed commands cross into the browser.
+pkg main
+
+import std.cell
+
+func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
+    let steps = ["home", "field", "K", "u", "d", "a", "send", "signal", "find", "b", "u", "t", "t", "o", "n", "enter", "match", "escape", "new", "address", "a", "b", "o", "u", "t", ":", "g", "u", "i", "d", "e", "enter", "reader", "wheel", "guide", "save", "saved", "bookmark", "back", "returned", "forward", "reload", "restored", "address", "a", "b", "o", "u", "t", ":", "l", "a", "b", "enter", "mars", "destination", "previous", "preserved", "next", "close", "activity", "finished"]
+    for i, step in steps {
+        var ack: [1]u8
+        let got = cell.ReadFrameStdio(ack[..], 1)
+        guard got.err == 0 && got.val == 1 && ack[0] == i as u8 else {
+            return 1
+        }
+        if cell.WriteFrameStdio(step.bytes(), 32).err != 0 {
+            return 1
+        }
+    }
+    return 0
+}

@@ -509,12 +509,18 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
         b.selected = b.active
         return CLOSE
     }
-    if shortcut == 23 || (shortcut >= 10 && shortcut < 10 + b.count) {
-        b.selected = if shortcut == 23 {
-            (b.active + 1) % b.count
+    // Linux virtual consoles cannot distinguish Ctrl+Tab from Tab.
+    if b.count > 0 && (shortcut == 23 || shortcut == 57 || shortcut == 33) {
+        let step = if shortcut == 33 {
+            b.count - 1
         } else {
-            shortcut - 10
+            1usize
         }
+        b.selected = (b.active + step) % b.count
+        return SELECT
+    }
+    if shortcut >= 10 && shortcut < 10 + b.count {
+        b.selected = shortcut - 10
         return SELECT
     }
     if shortcut == 40 {

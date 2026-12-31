@@ -171,7 +171,7 @@ func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/st
         let bOrigin: [5]str = ["build", "--seal", "-o", "dist/meo-origin", "cmd/meo-origin"]
         let bNet: [5]str = ["build", "--seal", "-o", "dist/meo-net", "cmd/meo-net"]
         let bVault: [5]str = ["build", "--seal", "-o", "dist/meo-vault", "cmd/meo-vault"]
-        let bMain: [4]str = ["build", "-o", "dist/meo", "cmd/meo"]
+        let bMain = ["build", "--direct-display", "-o", "dist/meo", "cmd/meo"]
         if !runBuild("build sealed meo-origin", kuda, bOrigin) || !runBuild("build sealed meo-net", kuda, bNet) || !runBuild("build sealed meo-vault", kuda, bVault) || !runBuild("build supervisor meo", kuda, bMain) {
             return 1
         }
@@ -417,6 +417,17 @@ func desktopBuild(target: str, platform: str, suffix: str) -> bool uses /proc:ex
         var path: [64]u8
         let dest = format(file[..], "{}/{}{}", dir, name, suffix) ?? ""
         let source = format(path[..], "cmd/{}", name) ?? ""
+        if name == "meo" {
+            var a: [128]u8
+            var b: [128]u8
+            let renderer = format(a[..], "renderer={}/meo-origin{}", dir, suffix) ?? ""
+            let network = format(b[..], "network={}/meo-net{}", dir, suffix) ?? ""
+            let pin = ["build", platform, "--embed", renderer, "--embed", network, "-o", dest, source]
+            if !runBuild(dest, kudaBin(), pin[..]) {
+                return false
+            }
+            continue
+        }
         let args = ["build", platform, "-o", dest, source]
         if !runBuild(dest, kudaBin(), args[..]) {
             return false

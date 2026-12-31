@@ -1,5 +1,5 @@
 // cmd/meo — Supervisor and compositor for Mèo.
-// Spawn the sealed origin and network workers and check the vault seal.
+// Spawn isolated origin and network cells. Linux also verifies the vault seal.
 // Parsing and script execution always stay in the origin.
 pkg main
 
@@ -29,7 +29,7 @@ func savePng(frame: &compositor.Framebuffer, path: str) -> bool uses /fs:rw, /io
     return true
 }
 
-func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /factotum:ctl, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     var policy = protocol.DefaultPolicy()
     var url: str = "about:meo"
     var ca: str = "/etc/ssl/certs/ca-certificates.crt"
@@ -42,6 +42,7 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
     var dumpMd = false
     var textMode = false
     var windowMode = os.argc() == 1 && portable()
+    var hidden: bool
     var smokeFrames: usize
     var mcpAddr: str = ""
     var plan9Addr: str = ""
@@ -52,7 +53,9 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
         if a == "--help" || a == "-h" {
             println("Mèo   meo [options] [about:meo | about:guide | about:keys | https://host/path]")
             println("  --renderer MODE           gpu (default) or software for reference captures")
-            println("  --desktop-web             Allow web content on unsealed macOS/Windows workers")
+            println("  --factotum SOCKET --client-origin https://HOST --client-cert FILE --client-key NAME")
+            println("  --headless                Use a hidden presentation surface with --window")
+            println("  --desktop-web             Allow web content on macOS/Windows cells")
             println("  --dns IP                  Use a specific DNS server")
             println("  --ca-file FILE            Use a PEM trust bundle for HTTPS")
             println("  --window                  Open the native window")
@@ -67,6 +70,20 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
             println("  --allow-mutate            Permit agent input, scrolling and tab controls")
             println("  --allow-script            Permit agent script evaluation")
             return 0
+        } else if a == "--factotum" || a == "--client-origin" || a == "--client-cert" || a == "--client-key" {
+            i += 1
+            if i >= os.argc() {
+                return 2
+            }
+            if a == "--factotum" {
+                identitySocket = os.argv(i)
+            } else if a == "--client-origin" {
+                identityOrigin = os.argv(i)
+            } else if a == "--client-cert" {
+                identityCertificate = os.argv(i)
+            } else {
+                identityKey = os.argv(i)
+            }
         } else if a == "--desktop-web" {
             desktopWeb = true
         } else if a == "--dns" && i + 1 < os.argc() {
@@ -111,6 +128,8 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
             dumpMd = true
         } else if a == "--text" {
             textMode = true
+        } else if a == "--headless" {
+            hidden = true
         } else if a == "--window" {
             windowMode = true
         } else if a == "--smoke-frames" && i + 1 < os.argc() {
@@ -152,6 +171,10 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
         }
         i += 1
     }
+    if !setupIdentity() {
+        eprintln("Mèo: supply a Factotum socket, exact HTTPS origin, public DER certificate and key name together")
+        return 2
+    }
     if stdio && (windowMode || mcpAddr.len > 0 || plan9Addr.len > 0 || dumpA11y || dumpMd || textMode) {
         eprintln("meo: stdio cannot share a listener, window or terminal output")
         return 2
@@ -167,8 +190,8 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
         eprintln("Mèo: interactive windows require native graphics")
         return 2
     }
-    if windowMode && !openDesktop(smokeFrames == 0) {
-        eprintln("Mèo: could not open window")
+    if windowMode && !openDesktop(!hidden && smokeFrames == 0) {
+        eprintln("Mèo: could not open native display. Linux requires a foreground virtual console or --headless.")
         return 1
     }
     defer closeDesktop()
@@ -188,7 +211,7 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
     let originPath = originPathBuf[0..originLen].as_str()
     let netPath = netPathBuf[0..netLen].as_str()
     let vaultPath = vaultPathBuf[0..vaultLen].as_str()
-    // Fail-closed: spawn sealed meo-origin (zero /fs, zero /net, zero /env) with memfd shm.
+    // Only Linux cells attach a shared display list.
     var shm = cell.ShmCreate(262144)
     let hasShm = shm.err == 0
     defer {
@@ -205,15 +228,15 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
     }, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
     var originRes = startWorker(originCfg)
     if originRes.err != 0 {
-        eprintln("meo: REFUSED to start: sealed meo-origin failed verification or isolation at {}", originPath)
+        eprintln("meo: REFUSED to start: meo-origin failed verification or isolation at {}", originPath)
         return 71
     }
     defer release(&mut originRes.val)
-    // Fail-closed: spawn sealed meo-net (network, clock, randomness and pipes).
+    // Grant network access only to the broker.
     let netCfg = cell.CellConfig.{ binary_path: netPath, argv_name: "meo-net", args: emptyArgs[..], allow_net: true, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 60u64, nofile: 64u64, shm_fd: -1, ro_paths: emptyPaths[..], rw_paths: emptyPaths[..] }
     var netRes = startWorker(netCfg)
     if netRes.err != 0 {
-        eprintln("meo: REFUSED to start: sealed meo-net failed verification or isolation at {}", netPath)
+        eprintln("meo: REFUSED to start: meo-net failed verification or isolation at {}", netPath)
         return 71
     }
     defer release(&mut netRes.val)
@@ -227,8 +250,6 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
             eprintln("meo: REFUSED to start: sealed meo-vault failed verification at {}", vaultPath)
             return 71
         }
-    } else if !stdio {
-        eprintln("Mèo: separate desktop workers without Linux seals. External pages require --desktop-web.")
     }
     desk.count = 1
     desk.nextId = 1u32
@@ -243,7 +264,7 @@ func main() -> i32 uses /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock
         return 1
     }
     if !navigate(url.bytes(), &policy, &mut originRes.val, &mut netRes.val, &mut curUrl, &mut curUrlLen) {
-        eprintln("meo: navigation refused or failed: {}", url)
+        eprintln("Mèo: navigation refused or failed")
         return 1
     }
     if dumpA11y {

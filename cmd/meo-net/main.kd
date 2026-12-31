@@ -1,4 +1,4 @@
-// cmd/meo-net — sealed Network Broker Cell (zero /fs, zero /gpu, zero parsing).
+// cmd/meo-net — network broker cell. No filesystem, GPU or Factotum authority.
 // Enforces SSRF/private-IP/metadata firewall on initial URL and every redirect.
 pkg main
 
@@ -37,9 +37,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
         return 1
     }
     let transport = netbroker.Transport.{ roots: roots.val, resolvers: resolvers.val }
-    if (header.flags & protocol.Replay) == 0u8 {
-        sendResp(protocol.OP_RESP_OK, b"ready")
-    }
+    sendResp(protocol.OP_RESP_OK, b"ready")
     var rx: [65536]u8
     var body: [262144]u8
     while true {
@@ -69,14 +67,14 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
                 sendResp(protocol.OP_RESP_ERR, b"missing url")
                 continue
             }
-            let cookieOpt = protocol.ReadField(pay, next, &mut next)
-            if cookieOpt.is_none() || !protocol.DecodeHosts(&mut policy, pay[next..pay.len]) {
+            let certOpt = protocol.ReadField(pay, next, &mut next)
+            if certOpt.is_none() || !protocol.DecodeHosts(&mut policy, pay[next..pay.len]) {
                 sendResp(protocol.OP_RESP_ERR, b"missing navigation policy")
                 continue
             }
-            let cookie = cookieOpt.val
+            let cert = certOpt.val
             var resp: netbroker.FetchResponse
-            let fetched = netbroker.Fetch(&transport, &policy, urlOpt.val, cookie, body[..], &mut resp)
+            let fetched = netbroker.Fetch(&transport, &policy, urlOpt.val, cert, body[..], &mut resp)
             if fetched.err != 0 {
                 sendResp(protocol.OP_RESP_ERR, b"fetch denied or failed")
                 continue

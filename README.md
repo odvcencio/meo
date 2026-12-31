@@ -6,28 +6,32 @@ Mèo is a native browser for macOS, Windows and Linux written in [Kuda](https://
 
 ## Run Mèo
 
-Extract the archive for your computer and keep the executables together. Open a terminal in the extracted folder. Start with the built-in pages, which work offline.
+[Download the archive for your computer](https://github.com/odvcencio/meo/releases/tag/v0.1.0-alpha.2). Check its SHA-256 against `SHA256SUMS`, then extract the executables together in a directory only you can change. Open a terminal in the extracted folder. Start with the built-in pages, which work offline.
 
 | Archive | Launch | Graphics |
 | --- | --- | --- |
 | `meo-darwin-arm64.tar` | `./meo --window` | Metal on Apple silicon |
 | `meo-windows-amd64.tar` | `.\meo.exe --window` | OpenGL on 64-bit Windows |
-| `meo-linux-amd64.tar` | `./meo --window` | Vulkan on x86-64 with a local X11 display |
+| `meo-linux-amd64.tar` | `./meo --window` | Direct Vulkan on an x86-64 virtual console |
 
 Mèo draws the page and browser controls with the native graphics API. Interactive windows require that API. To compare a capture against the software renderer, run `./meo --renderer software --window-shot reference.png` without `--window`.
 
-On **macOS and Windows**, workers run as ordinary child processes. They lack the Linux sandbox. External navigation is off by default. Use `--desktop-web` only with trusted test content. Supply `--dns IPv4` and `--ca-file FILE` for a DNS server and a PEM trust bundle on Windows or when system files are unavailable.
+On **Linux**, run `./meo --window` from a foreground virtual console with the keyboard connected to standard input. Press **Ctrl+Q** to quit. Mèo uses Vulkan directly, without X11 or Wayland. The driver must expose a usable `VK_KHR_display` plane and a mode at least 1264 × 768. This mode supports keyboard input only. For a display-free test, run `./meo --window --headless --smoke-frames 3` with a driver that supports `VK_EXT_headless_surface`.
 
-On **Linux**, install the Vulkan loader, a Vulkan driver, libxcb and DejaVu Sans regular and bold. Set `KUDA_VULKAN_DEVICE=gpu` to require a hardware device. User and network namespaces and Landlock ABI 3 or newer are required. Mèo exits with code 71 if it cannot start the renderer in isolation.
+Install the Vulkan loader, a Vulkan driver and DejaVu Sans regular and bold. Set `KUDA_VULKAN_DEVICE=gpu` to require a hardware device. Linux cells require user and network namespaces and Landlock ABI 3 or newer. Mèo exits with code 71 if it cannot start an isolated renderer.
+
+On **Windows**, including when launching from WSL, extract the Windows archive onto a local Windows drive. The worker cells need access to the executables there. On **macOS**, the launcher requires the system `sandbox-exec` utility.
+
+On **macOS and Windows**, web navigation requires `--desktop-web`. Use trusted test content. Supply `--dns IPv4` and `--ca-file FILE` for a DNS server and a PEM trust bundle on Windows or when system files are unavailable.
 
 ### Build from source
 
-Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/f86b2c72aa647b1b97489e890cf1122f7a2be93e) for the desktop graphics APIs. Older compilers that also report 0.24.2 may lack those APIs.
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/805024c1c6bb657659b327b416dcfd9f9f13af8e) for direct display and desktop cells. The build driver passes `--direct-display` when compiling the Linux browser.
 
 ```sh
 git clone https://github.com/odvcencio/kuda.git
 cd kuda
-git checkout f86b2c72aa647b1b97489e890cf1122f7a2be93e
+git checkout 805024c1c6bb657659b327b416dcfd9f9f13af8e
 mkdir -p dist
 kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
 export KUDA_BIN="$PWD/dist/kuda"
@@ -46,7 +50,7 @@ On macOS you can use Command for Ctrl shortcuts.
 
 1. On `about:meo`, press Tab, type `Kuda`, press Tab again and hit Enter. The page displays **Signal received from Kuda**.
 2. Press **Ctrl+F**, type `button` and press Enter. The Elements panel finds the control and outlines it on the page. Select Reader to see the Markdown an agent reads.
-3. Press **Ctrl+T** and open the agent playground. Pick Mars, then press **Ctrl+1** to return to your first tab. Your message is still there.
+3. Press **Ctrl+T** and open the agent playground. Pick Mars, then press **Ctrl+P** to return to your first tab. **Ctrl+N** cycles forward. Your message is still there.
 4. Press **Ctrl+L** to open `about:guide`, `about:keys` or a URL. A bare host uses HTTPS. Use **Alt+Left** and **Alt+Right** for history, **Ctrl+D** to save a page for this session, and **Ctrl+B** to see saved pages.
 
 For a terminal-only tour, run these commands from the checkout.
@@ -90,19 +94,36 @@ Use the `ref` fields in `result.structuredContent.a11y` for `type_text` and `cli
 
 The default policy lets agents inspect the page and call `navigate`. Use `--allow-mutate` to enable clicks, typing, tab changes, history, reload and scrolling. A click can run a compiled Kuda handler on a built-in page or an inline script on a fetched page. `--allow-script` separately enables direct script evaluation. `--allow-local` permits local HTTP fixtures. Repeat `--allow-origin HOST` to restrict requests and redirects to specific host names.
 
+## Use Factotum with a test site
+
+For a site that requests a TLS client certificate, keep the P-256 private key in a separate Kuda Factotum service. Give Mèo the service's local socket, the key name and a matching public leaf certificate in DER format. Bind the identity to one HTTPS origin, including a nonstandard port if needed. Omit the trailing slash from `--client-origin`.
+
+```sh
+./dist/meo --factotum /path/to/factotum.sock \
+  --client-origin https://account.example \
+  --client-cert /path/to/client.der --client-key meo-login \
+  --allow-origin account.example --dump https://account.example/
+```
+
+On Windows, give `--factotum` an absolute path on a local drive and use a Windows version with Unix socket support. The Windows network cell requests only `internetClient`. A local test site may be unreachable even with `--allow-local`.
+
+The supervisor asks Factotum to sign the network worker's TLS handshake for that host and port. The private key stays in Factotum. Agent tools cannot choose a key or submit a digest. Authentication fails if the server skips the certificate request or the signing service is unavailable. Mèo stops at redirects on authenticated requests.
+
+An agent can still navigate as this identity and read the returned page. Limit access with `--allow-origin` and use a test account. Mèo rejects credentials in URL authorities and discards values from password and hidden inputs. It also blocks inputs marked for passwords, one-time codes, card numbers or card security codes with `autocomplete`. This does not protect secrets displayed in page text, ordinary fields or URLs. Keep passwords out of agent prompts and browser arguments.
+
 ## How it works
 
 - A Kuda worker parses HTML and CSS, lays out the document, runs a limited set of scripts and returns a display list and accessibility tree. The cat on the start page is inline SVG rendered by the same engine as fetched pages.
 - The supervisor validates the list, caches glyph masks from TrueType outlines and records the page and browser controls as clipped shapes. Vulkan and Metal use tiled commands. OpenGL draws indexed triangles with alpha blending. Mèo requests pixels for screenshots and the 9P image file. Ordinary window presentation stays on the graphics device.
-- On Linux each tab has a renderer in a Kuda cell with only standard input and output. The supervisor checks the seals of the renderer, network worker and prototype vault. Browsing does not use the vault or persist cookies.
-- On macOS and Windows, Mèo restores each tab by replaying its saved commands in a new worker. A tab can store up to 4,096 commands or 768 KiB. Long sessions can slow down. Navigation replaces the previous document's commands.
+- Each tab keeps a renderer in a Kuda cell. The supervisor and workers exchange framed messages over pipes. Linux also supports a shared display list and checks the seals of the renderer, network worker and prototype vault. Browsing does not use the vault or persist cookies.
+- On macOS and Windows, the supervisor compares each worker with the image embedded at build time before launching it by path. Keep the installation directory trusted because these are separate operations. macOS uses a deny-by-default sandbox. Windows starts a fresh AppContainer with a one-process job. These cells lack the Linux CPU and file descriptor limits.
 - The network worker checks redirects and connects to the IPv4 address it checked against policy. The supervisor reads `/etc/resolv.conf` and looks for trust roots at `/etc/ssl/certs/ca-certificates.crt` on Linux or `/etc/ssl/cert.pem` on macOS.
 
 ## Current limits
 
 Mèo is experimental. Use it with test content and keep sensitive accounts out of it. It supports a subset of HTML, CSS, SVG and JavaScript. Many modern sites need features it lacks. Navigation is synchronous, history reloads documents, and each listener handles one connection at a time. The 9P interface supports the file operations above.
 
-The page is 960 × 640 inside a 1264 × 768 workspace. The Metal window scales that workspace on resize. Linux presentation uses X11 and creates a Vulkan swapchain per frame. Mèo supports four tabs, 24 history entries per tab and 24 saved pages per session. Keyboard support is limited, especially for non-US layouts and input methods. Scroll with the arrow keys, Page Up, Page Down, Home, End or the scrollbar.
+The page is 960 × 640 inside a 1264 × 768 workspace. The Metal window scales that workspace on resize. Linux reuses its Vulkan device, surface and swapchain across frames. Mèo supports four tabs, 24 history entries per tab and 24 saved pages per session. Keyboard support is limited, especially for non-US layouts and input methods. Scroll with the arrow keys, Page Up, Page Down, Home, End or the scrollbar.
 
 ## Verify and package
 
@@ -114,11 +135,12 @@ On Linux the Kuda build driver compiles all four commands, checks their worker s
 
 The isolation check confirms that the supervisor rejects a modified renderer. The demo checks both denied and permitted input. The workspace test operates two tabs and compares the MCP image with `dist/viewport.png`. It also produces `dist/workspace.png`, the full window shown above.
 
-For the optional live check, allow loopback sockets. The Kuda client starts Mèo on two ephemeral ports, compares MCP and 9P images before and after a tab switch, then shuts down its own browser. The second command needs an X11 display.
+For the optional live check, allow loopback sockets. The Kuda client starts Mèo on two ephemeral ports, compares MCP and 9P images before and after a tab switch, then shuts down its own browser. The second command uses a hidden Vulkan surface. On Linux and macOS the third starts a temporary Factotum service and a mutual TLS server, then checks the agent responses for credential values.
 
 ```sh
 "$KUDA_BIN" run tests/live.kd
 "$KUDA_BIN" run tests/live.kd -- --window
+"$KUDA_BIN" run tests/identity
 ```
 
 Run `"$KUDA_BIN" run build.kd -- test-gpu` after a Linux build to compare Vulkan page and window captures with software captures of three built-in pages. A Vulkan software driver such as llvmpipe can run this check on a CPU-only host.

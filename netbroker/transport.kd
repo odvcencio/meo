@@ -2,6 +2,7 @@ pkg meo.netbroker
 
 import (
     meo.protocol
+    std.cell
     std.https
     std.tls
     std.text
@@ -80,4 +81,32 @@ func handshake(c: &mut tls.Conn, fd: i32, host: []u8, roots: []u8) -> bool uses 
         }
     }
     return tls.flush(c, fd, until).err == 0
+}
+
+// The broker verifies the server and constructs the TLS transcript before
+// requesting a signature. It cannot name a key or receive a private key.
+func clientHandshake(c: &mut tls.Conn, fd: i32, host: []u8, roots: []u8, cert: []u8) -> bool uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+    var digest: [32]u8
+    guard roots.len > 0 && cert.len > 0 else {
+        return false
+    }
+    let proof = tls.ConnectMtlsBegin(c, fd, host, roots, cert, digest[..], true, 6000)
+    guard proof.err == 0 && proof.val else {
+        return false
+    }
+    var frame: [128]u8
+    let n = protocol.EncodeMsg(protocol.OP_TLS_PROOF, 0u8, digest[..], frame[..])
+    guard n != 0 && cell.WriteFrameStdio(frame[..n], frame.len).err == 0 else {
+        return false
+    }
+    let reply = cell.ReadFrameStdio(frame[..], frame.len)
+    guard reply.err == 0 else {
+        return false
+    }
+    var header: protocol.MsgHeader
+    let sig = protocol.DecodeMsg(frame[..reply.val], &mut header)
+    guard sig.is_some() && sig.val.len > 0 && header.op == protocol.OP_TLS_PROOF else {
+        return false
+    }
+    return tls.ConnectMtlsComplete(c, fd, sig.val, 6000).err == 0 && tls.IsOpen(c)
 }

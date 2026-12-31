@@ -1,0 +1,159 @@
+// A disposable issuer, a single-key Factotum and a TLS server exercise
+// the actual supervisor and sealed broker. Only public certificates go to disk.
+pkg main
+
+import (
+    std.ec
+    std.factotum
+    std.fs as files
+    std.tls
+    std.x509
+)
+
+var socketPath: [96]u8
+
+var certificatePath: [96]u8
+
+var rootsPath: [96]u8
+
+var originText: [96]u8
+
+var signer: factotum.Vault
+
+var connection: tls.Conn
+
+var serverKey: [32]u8
+
+var leaf: [2048]u8
+
+var leafLen: usize
+
+var pem: [4096]u8
+
+var pemLen: usize
+
+var output: [262144]u8
+
+var origin: str
+
+var socketName: str
+
+var certName: str
+
+var rootsName: str
+
+var proofListener: i32
+
+var webListener: i32
+
+func signOnce() uses /net:rw, /clock:ro {
+    let fd = net.accept_timeout(proofListener, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let _served = factotum.ServeConn(&mut signer, fd.val, 5000)
+}
+
+func site() uses /net:rw, /clock:ro, /rand:ro {
+    let fd = net.accept_timeout(webListener, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    let accepted = tls.AcceptMtls(&mut connection, fd.val, leaf[..leafLen], serverKey[..], pem[..pemLen], 10000)
+    assert(accepted.err == 0 && tls.IsMutualTls(&connection))
+    assert(tls.PeerCommonName(&connection) == b"test-client")
+    var request: [4096]u8
+    let n = tls.Read(&mut connection, fd.val, request[..])
+    assert(n.err == 0 && n.val > 0)
+    let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nSet-Cookie: test=private-canary\r\n\r\n<p>Signed in with Factotum</p><input type='password' value='private-canary'>"
+    assert(tls.Write(&mut connection, fd.val, reply).err == 0)
+    tls.Close(&mut connection, fd.val)
+}
+
+func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
+    let args = ["--desktop-web", "--allow-local", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", origin]
+    let input = b"{\"name\":\"get_page_text\"}\n{\"name\":\"get_a11y_tree\"}\n{\"name\":\"get_policy\"}\n"
+    var writer: i32
+    var reader: i32
+    var env: [0]str
+    let pid = proc.start_pipes("./dist/meo", args[..], env[..], "", &mut writer, &mut reader)
+    assert(pid.err == 0)
+    defer proc.cell_pipe_close(reader)
+    assert(proc.cell_pipe_write(writer, input).err == 0)
+    proc.cell_pipe_close(writer)
+    par {
+        site()
+        signOnce()
+    }
+    var n: usize
+    while n < output.len {
+        let got = proc.cell_pipe_read(reader, output[n..])
+        assert(got.err == 0)
+        if got.val == 0 {
+            break
+        }
+        n += got.val
+    }
+    var code: i32
+    var done: bool
+    for i in 0..500 {
+        let waited = proc.wait_nb(pid.val, &mut code)
+        assert(waited.err == 0)
+        if waited.val {
+            done = true
+            break
+        }
+        clock.sleep_ms(2)
+    }
+    assert(done && code == 0)
+    let response = output[..n].as_str()
+    assert(str.contains(response, "Signed in with Factotum"))
+    assert(!str.contains(response, "private-canary") && !str.contains(response, "test-leaf") && !str.contains(response, socketName))
+}
+
+func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/stdout:wo {
+    var ca: [32]u8
+    var client: [32]u8
+    assert(os.random(ca[..]).err == 0 && os.random(client[..]).err == 0 && os.random(serverKey[..]).err == 0)
+    var pub: [65]u8
+    var root: [2048]u8
+    let now = (clock.wall_ns() / 1000000000) as i64
+    let n = x509.MakeSelfSignedP256(ca[..], b"test-ca", now - 3600, now + 3600, root[..])
+    assert(n.err == 0)
+    let p = x509.DerToPem(root[..n.val], pem[..])
+    assert(p.err == 0)
+    pemLen = p.val
+    assert(ec.PublicKey(ec.Curve.P256, serverKey[..], pub[..]))
+    let server = x509.SignLeafCertP256(ca[..], b"test-ca", b"localhost", b"localhost", pub[..], now - 3600, now + 3600, true, false, leaf[..])
+    assert(server.err == 0)
+    leafLen = server.val
+    assert(ec.PublicKey(ec.Curve.P256, client[..], pub[..]))
+    var certificate: [2048]u8
+    let issued = x509.SignLeafCertP256(ca[..], b"test-ca", b"test-client", b"", pub[..], now - 3600, now + 3600, false, true, certificate[..])
+    assert(issued.err == 0)
+    factotum.VaultInit(&mut signer)
+    defer factotum.VaultWipe(&mut signer)
+    assert(factotum.VaultPut(&mut signer, "test-leaf", "test", factotum.KEY_P256, client[..]).err == 0)
+    let id = clock.mono_ns()
+    var d: [96]u8
+    socketName = format(socketPath[..], "dist/ft-{}.sock", id) ?? ""
+    certName = format(certificatePath[..], "dist/ft-{}.der", id) ?? ""
+    rootsName = format(rootsPath[..], "dist/ft-{}.pem", id) ?? ""
+    assert(files.WriteFileAtomic(certName, certificate[..issued.val]).err == 0)
+    defer fs.unlink(certName)
+    assert(files.WriteFileAtomic(rootsName, pem[..pemLen]).err == 0)
+    defer fs.unlink(rootsName)
+    let service = net.listen(format(d[..], "unix:{}", socketName) ?? "")
+    assert(service.err == 0)
+    defer fs.unlink(socketName)
+    proofListener = service.val
+    defer net.close(proofListener)
+    let web = net.listen("127.0.0.1:0")
+    assert(web.err == 0)
+    webListener = web.val
+    defer net.close(webListener)
+    let port = net.local_port(webListener)
+    assert(port.err == 0)
+    origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
+    browser()
+    println("PASS Factotum authenticated the sealed broker and MCP omitted credential values")
+    return 0
+}

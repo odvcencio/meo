@@ -1,4 +1,4 @@
-// cmd/meo-origin — zero-/fs, zero-/net, zero-/env sealed Origin Renderer Cell.
+// cmd/meo-origin — origin renderer with only framed input and output.
 // Runs HTML5 parsing, CSS cascade, Flex/Grid/Table layout, A11y/Semantic Graph,
 // Markdown/table extraction, MDL1 DisplayList painting, and bounded W^X script.
 pkg main
@@ -12,12 +12,7 @@ import (
 
 const MAX_IPC: usize = 524288
 
-var replay: bool
-
 func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
-    if replay {
-        return
-    }
     var out: [524300]u8
     let n = protocol.EncodeMsg(op, 0u8, payload, out[..])
     if n > 0 {
@@ -109,7 +104,6 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         let pay = payOpt.val
-        replay = (hdr.flags & protocol.Replay) != 0u8
         hdr.flags &= 127u8
         if hdr.op == protocol.OP_QUIT {
             sendResp(protocol.OP_RESP_OK, b"bye")

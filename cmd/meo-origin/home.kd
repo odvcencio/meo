@@ -215,7 +215,7 @@ func loadBuiltin(doc: &mut engine.Document, target: []u8) -> bool {
 <table>
 <tr><td>Ctrl + L</td><td>Edit the address. Enter opens it.</td></tr>
 <tr><td>Ctrl + T   /   Ctrl + W</td><td>Open or close a tab</td></tr>
-<tr><td>Ctrl + Tab   /   Ctrl + 1 to 4</td><td>Switch to the next tab or a numbered tab</td></tr>
+<tr><td>Ctrl + N   /   Ctrl + P</td><td>Switch to the next or previous tab</td></tr>
 <tr><td>Alt + Left   /   Alt + Right</td><td>Go back or forward</td></tr>
 <tr><td>Ctrl + R   /   F5</td><td>Reload this page</td></tr>
 <tr><td>Ctrl + D   /   Ctrl + B</td><td>Toggle a bookmark or open Saved</td></tr>

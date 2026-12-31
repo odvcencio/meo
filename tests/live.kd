@@ -129,24 +129,22 @@ func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
 }
 
 func main() -> i32 uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
-    let args = ["--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", "--window"]
+    let args = ["--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", "--window", "--headless"]
     let desktop = os.argc() > 1 && os.argv(1) == "--window"
     let count = if desktop {
-        6usize
+        7usize
     } else {
         5usize
     }
-    var display: [256]u8
-    var auth: [4096]u8
     var device: [256]u8
     var driver: [4096]u8
-    let env = [format(display[..], "DISPLAY={}", os.env("DISPLAY") ?? "") ?? "", format(auth[..], "XAUTHORITY={}", os.env("XAUTHORITY") ?? "") ?? "", format(device[..], "KUDA_VULKAN_DEVICE={}", os.env("KUDA_VULKAN_DEVICE") ?? "") ?? "", format(driver[..], "VK_ICD_FILENAMES={}", os.env("VK_ICD_FILENAMES") ?? "") ?? ""]
-    var n = 2usize
+    let env = [format(device[..], "KUDA_VULKAN_DEVICE={}", os.env("KUDA_VULKAN_DEVICE") ?? "") ?? "", format(driver[..], "VK_ICD_FILENAMES={}", os.env("VK_ICD_FILENAMES") ?? "") ?? ""]
+    var n: usize
     if (os.env("KUDA_VULKAN_DEVICE") ?? "").len > 0 {
-        n = 3
+        n = 1
     }
     if (os.env("VK_ICD_FILENAMES") ?? "").len > 0 {
-        n = 4
+        n = 2
     }
     var input: i32
     var output: i32

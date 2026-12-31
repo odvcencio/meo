@@ -1,5 +1,5 @@
 // meo.netbroker — bounded HTTP/1.1 & HTTPS (std.tls PQ TLS 1.3) fetcher with
-// redirect-by-redirect SSRF firewalling and optional Vault Cookie injection.
+// redirect-by-redirect SSRF firewalling and origin-bound keyless TLS.
 pkg meo.netbroker
 
 import (
@@ -143,7 +143,7 @@ func headerContainsCI(hdrVal: []u8, needle: []u8) -> bool {
     return false
 }
 
-func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cookie_hdr: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro {
+func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
     *next_url_len = 0
     * body_len = 0
     var parts: protocol.UrlParts
@@ -178,7 +178,11 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cookie_hdr: []u8,
     defer net.close(fd)
     var conn: tls.Conn
     defer tls.Clear(&mut conn)
-    if encrypted && !handshake(&mut conn, fd, host, config.roots) {
+    if cert.len > 0 {
+        if !encrypted || !clientHandshake(&mut conn, fd, host, config.roots, cert) {
+            fail protocol.PolicyErr.BadUrl
+        }
+    } else if encrypted && !handshake(&mut conn, fd, host, config.roots) {
         fail protocol.PolicyErr.BadUrl
     }
     var req: [4096]u8
@@ -198,11 +202,6 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cookie_hdr: []u8,
         rp = formatUint(req[..], rp, parts.port as usize)
     }
     rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: text/html,text/plain,*/*\r\nConnection: close\r\n")
-    if cookie_hdr.len > 0 && rp + cookie_hdr.len + 16 < req.len {
-        rp = text.Put(req[..], rp, b"Cookie: ")
-        rp = text.Put(req[..], rp, cookie_hdr)
-        rp = text.Put(req[..], rp, b"\r\n")
-    }
     rp = text.Put(req[..], rp, b"\r\n")
     if encrypted && tls.Write(&mut conn, fd, req[..rp]).err != 0 {
         fail protocol.PolicyErr.BadUrl
@@ -318,7 +317,7 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cookie_hdr: []u8,
     return status
 }
 
-func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8, cookie_hdr: []u8, mut body_out: []mut u8, resp: &mut FetchResponse) -> void ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro {
+func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8, cert: []u8, mut body_out: []mut u8, resp: &mut FetchResponse) -> void ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
     var cur: [2048]u8
     var curLen = text.Put(cur[..], 0, start_url)
     var hops: usize
@@ -327,8 +326,11 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
         var nextBuf: [2048]u8
         var nextLen: usize
         var bodyLen: usize
-        let status = FetchHttpOnce(config, policy.allow_local, cur[0..curLen], cookie_hdr, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen)?
+        let status = FetchHttpOnce(config, policy.allow_local, cur[0..curLen], cert, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen)?
         if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+            if cert.len > 0 {
+                fail protocol.PolicyErr.OriginDenied
+            }
             if nextLen == 0 || hops >= policy.max_redirects {
                 fail protocol.PolicyErr.TooManyRedirects
             }

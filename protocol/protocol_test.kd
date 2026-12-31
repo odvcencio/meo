@@ -101,3 +101,18 @@ test "page summary preserves title, focus and document coordinates and rejects p
     PutI32Le(buf[..], 4, -1i32)
     assert(!DecodeLens(buf[..n], &mut lens))
 }
+
+test "reject credentials in URL authority" {
+    var parts: UrlParts
+    assert(!ParseUrl(b"https://name:private-canary@example.com/", &mut parts))
+}
+
+test "only exact HTTPS origin selects a client identity" {
+    let host = b"https://account.example"
+    assert(ClientOrigin(host, b"https://ACCOUNT.example:443/inbox"))
+    assert(!ClientOrigin(host, b"https://account.example.org/"))
+    assert(!ClientOrigin(host, b"https://account.example:8443/"))
+    assert(!ClientOrigin(host, b"http://account.example:443/"))
+    assert(!ClientOrigin(host, b"https://user@account.example/"))
+    assert(!ClientOrigin(b"https://account.example/inbox", host))
+}

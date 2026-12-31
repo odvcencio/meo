@@ -4,6 +4,7 @@ import (
     meo.compositor
     meo.device
     std.selena
+    std.cell
     std.window
 )
 
@@ -82,4 +83,14 @@ func presentDesktop(page: &compositor.Framebuffer) -> bool uses /window:rw, /gpu
     }
     recordControls(page)
     return report(device.Display(&display))
+}
+
+func startWorker(cfg: cell.CellConfig) -> cell.CellHandle ! cell.CellErr uses /fs:ro, /proc:exec {
+    var pinned = cfg
+    pinned.cpu_secs = 0
+    pinned.nofile = 0
+    if cfg.allow_net {
+        return cell.SpawnPinned(pinned, @embed_bytes("network"))?
+    }
+    return cell.SpawnPinned(pinned, @embed_bytes("renderer"))?
 }

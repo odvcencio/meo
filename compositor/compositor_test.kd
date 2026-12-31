@@ -120,6 +120,31 @@ test "activity keeps the last 64 tab events in reverse chronological order" {
     assert(!b.events[0].ok && b.events[0].source == "9P")
 }
 
+test "console users can cycle tabs both ways without Ctrl+Tab" {
+    var b: Browser
+    b.count = 3
+    var prev: window.WindowEvent
+    prev.keys[37] = true
+    prev.keys[33] = true
+    assert(WindowAction(&mut b, &prev) == SELECT && b.selected == 2)
+    b.active = b.selected
+    var next: window.WindowEvent
+    next.keys[37] = true
+    next.keys[57] = true
+    assert(WindowAction(&mut b, &next) == SELECT && b.selected == 0)
+    var tab: window.WindowEvent
+    tab.key_char = 9
+    assert(WindowAction(&mut b, &tab) != SELECT)
+    var mac: window.WindowEvent
+    MacKey(&mut mac, 35, 112, true, false)
+    assert(WindowAction(&mut b, &mac) == SELECT && b.selected == 1)
+    var win: window.WindowEvent
+    win.keys[17] = true
+    win.keys[78] = true
+    WindowsKeys(&mut win)
+    assert(WindowAction(&mut b, &win) == SELECT && b.selected == 0)
+}
+
 test "Windows shortcuts and arrows use the shared keyboard map" {
     var ev: window.WindowEvent
     ev.keys[17] = true

@@ -1,0 +1,92 @@
+// Only the supervisor owns a Factotum channel. Agent requests cannot
+// name a key, select a socket, or supply a digest.
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.factotum
+    std.text
+    std.x509
+)
+
+var identityOrigin: str
+
+var identitySocket: str
+
+var identityKey: str
+
+var identityCertificate: str
+
+var publicCert: [3800]u8
+
+var publicSize: usize
+
+func setupIdentity() -> bool uses /fs:ro {
+    if identityOrigin.len + identitySocket.len + identityKey.len + identityCertificate.len == 0 {
+        return true
+    }
+    guard identitySocket.len > 0 && identityKey.len > 0 && identityKey.len <= 64 && identityCertificate.len > 0 && protocol.ClientOrigin(identityOrigin.bytes(), identityOrigin.bytes()) else {
+        return false
+    }
+    for c in identityKey {
+        if !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 45 && c != 46 && c != 95 {
+            return false
+        }
+    }
+    guard identityKey != "." && identityKey != ".." else {
+        return false
+    }
+    let file = fs.mmap_ro(identityCertificate)
+    guard file.err == 0 else {
+        return false
+    }
+    defer fs.munmap(file.val)
+    guard file.val.len <= publicCert.len && x509.Parse(file.val).err == 0 else {
+        return false
+    }
+    publicSize = text.Put(publicCert[..], 0, file.val)
+    return true
+}
+
+func signProof(digest: []u8, mut signature: []mut u8) -> usize uses /factotum:ctl, /clock:ro {
+    guard digest.len == 32 && publicSize != 0 else {
+        return 0
+    }
+    var client = factotum.ClientDialUnix(identitySocket, 5000)
+    guard client.err == 0 else {
+        return 0
+    }
+    defer factotum.ClientClose(&mut client.val)
+    let signed = factotum.ClientSignP256(&mut client.val, identityKey, digest, signature, 5000)
+    if signed.err != 0 {
+        return 0
+    }
+    return signed.val
+}
+
+// One exchange per authenticated request, only on the pinned network
+// worker's pipe. A failure sends an empty signature to release the worker.
+func authenticatedFetch(broker: &mut cell.CellHandle, flags: u8, payload: []u8, mut out: []mut u8) -> ?[]u8 uses /proc:exec, /factotum:ctl, /clock:ro {
+    var frame: [16396]u8
+    let size = protocol.EncodeMsg(protocol.OP_NET_FETCH, flags, payload, frame[..])
+    guard size != 0 && cell.WriteFrame(broker.stdin_w, frame[..size], MAX_IPC).err == 0 else {
+        return none
+    }
+    let got = cell.ReadFrame(broker.stdout_r, frame[..], MAX_IPC)
+    guard got.err == 0 else {
+        return none
+    }
+    var header: protocol.MsgHeader
+    let challenge = protocol.DecodeMsg(frame[..got.val], &mut header)
+    guard challenge.is_some() && header.op == protocol.OP_TLS_PROOF && challenge.val.len == 32 else {
+        return none
+    }
+    var signature: [80]u8
+    let n = signProof(challenge.val, signature[..])
+    let response = ipcCall(broker, protocol.OP_TLS_PROOF, 0u8, signature[..n], out)
+    if n == 0 {
+        return none
+    }
+    return response
+}

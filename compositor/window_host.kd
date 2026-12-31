@@ -1,4 +1,4 @@
-// std.window exposes Linux X11 keycodes. Dispatch presses on the rising edge
+// std.window exposes physical key positions. Dispatch presses on the rising edge
 // so holding a key or mouse button won't trigger the same action each frame.
 pkg meo.compositor
 
@@ -59,7 +59,7 @@ func KeyPress(state: &mut InputState, ev: &window.WindowEvent) -> u8 {
     return ch
 }
 
-// Translate Win32 virtual keys into the same shortcut slots as X11.
+// Translate Win32 virtual keys into the shared shortcut slots.
 // WM_CHAR still supplies text for the current keyboard layout.
 func WindowsKeys(ev: &mut window.WindowEvent) {
     let vk = ev.keys

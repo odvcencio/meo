@@ -167,3 +167,28 @@ test "reader keeps adjacent block links on distinct lines" {
     let n = ExtractMarkdown(&doc, buf[..])
     assert(text.Equal(buf[..n], b"Guide\nKeys\n"))
 }
+
+test "credential fields stay out of DOM values, script, text, accessibility and paint" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<input id='p' VALUE='private-canary' type='PassWord'><input type=hidden value=private-canary><input autocomplete='section-a one-time-code' value='private-canary'><p id='out'></p>")
+    let p = FindById(&doc, b"p")
+    assert(p >= 0 && doc.nodes[p as usize].disabled)
+    assert(GetAttr(&doc, p, b"value").is_none())
+    assert(!SetAttr(&mut doc, p, b"VALUE", b"private-canary"))
+    var st: ScriptState
+    InitScript(&mut st)
+    let _read = EvalScript(&mut st, &mut doc, b"document.getElementById('out').textContent=document.getElementById('p').value")
+    assert(!str.contains(doc.pool[..doc.pool_len].as_str(), "private-canary"))
+    ApplyStyles(&mut doc)
+    let _h = Layout(&mut doc, 800)
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    var buf: [65536]u8
+    let a = protocol.FormatAXNodesJson(ax.nodes[..ax.count], ax.pool[..ax.pool_len], buf[..])
+    assert(a > 0 && !str.contains(buf[..a].as_str(), "private-canary"))
+    let m = ExtractMarkdown(&doc, buf[..])
+    assert(!str.contains(buf[..m].as_str(), "private-canary"))
+    var ps: PaintState
+    let n = Paint(&doc, 800, 600, &mut ps, buf[..])
+    assert(n > 0 && !str.contains(buf[..n].as_str(), "private-canary"))
+}

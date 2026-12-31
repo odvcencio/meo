@@ -397,7 +397,7 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
     } else {
         rounded(f, 19, 749, 7, 7, 3, MINT)
         Label(f, 35, 744, 151, 5u8, false, MINT, if os.windows() || os.darwin() {
-            b"Desktop worker"
+            b"Pinned cell"
         } else {
             b"Sealed renderer"
         })

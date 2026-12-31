@@ -3,6 +3,7 @@ pkg main
 import (
     meo.compositor
     meo.device
+    std.cell
     std.window
 )
 
@@ -23,4 +24,8 @@ func pollDesktop(ev: &mut window.WindowEvent) -> u8 uses /window:rw {
 func presentDesktop(page: &compositor.Framebuffer) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo {
     recordControls(page)
     return report(device.Present(&mut surface))
+}
+
+func startWorker(cfg: cell.CellConfig) -> cell.CellHandle ! cell.CellErr uses /fs:ro, /proc:exec {
+    return cell.Spawn(cfg)?
 }

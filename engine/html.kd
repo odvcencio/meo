@@ -59,6 +59,7 @@ struct DomNode {
     focused: bool,
     checked: bool,
     disabled: bool,
+    privateInput: bool,
     click_count: u32,
 }
 
@@ -213,7 +214,33 @@ func NodeText(doc: &Document, idx: i32) -> []u8 {
     return doc.pool[nd.text_off as usize..(nd.text_off + nd.text_len) as usize]
 }
 
+// Treat credential fields as non-editable. Wait for the entire start tag
+// before committing an initial value so attribute order cannot expose it.
+func sensitiveAttr(name: []u8, val: []u8) -> bool {
+    let v = text.TrimAscii(val)
+    if protocol.eqAsciiCI(name, b"type") {
+        return protocol.eqAsciiCI(v, b"password") || protocol.eqAsciiCI(v, b"hidden")
+    }
+    if !protocol.eqAsciiCI(name, b"autocomplete") {
+        return false
+    }
+    var start: usize
+    for i in 0..(v.len + 1) {
+        if i == v.len || isWs(v[i]) {
+            let token = v[start..i]
+            if protocol.eqAsciiCI(token, b"current-password") || protocol.eqAsciiCI(token, b"new-password") || protocol.eqAsciiCI(token, b"one-time-code") || protocol.eqAsciiCI(token, b"cc-number") || protocol.eqAsciiCI(token, b"cc-csc") {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    return false
+}
+
 func GetAttr(doc: &Document, idx: i32, name: []u8) -> ?[]u8 {
+    if doc.nodes[idx as usize].privateInput && protocol.eqAsciiCI(name, b"value") {
+        return none
+    }
     var a = doc.nodes[idx as usize].first_attr
     while a >= 0i32 {
         let at = doc.attrs[a as usize]
@@ -227,6 +254,9 @@ func GetAttr(doc: &Document, idx: i32, name: []u8) -> ?[]u8 {
 }
 
 func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
+    if doc.nodes[idx as usize].privateInput && protocol.eqAsciiCI(name, b"value") {
+        return false
+    }
     var a = doc.nodes[idx as usize].first_attr
     while a >= 0i32 {
         let aname = doc.pool[doc.attrs[a as usize].name_off as usize..(doc.attrs[a as usize].name_off + doc.attrs[a as usize].name_len) as usize]
@@ -442,6 +472,10 @@ func ParseHtml(doc: &mut Document, html: []u8) {
             let _pt = poolAddLower(doc, rawTag, &mut to, &mut tl)
             doc.nodes[el as usize].tag_off = to
             doc.nodes[el as usize].tag_len = tl
+            let input = protocol.eqAsciiCI(rawTag, b"input")
+            var delayed: [4096]u8
+            var valueLen: usize
+            var hasValue: bool
             var selfClose = false
             while i < html.len {
                 while i < html.len && isWs(html[i]) {
@@ -496,8 +530,23 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                         aval = html[vs..i]
                     }
                 }
-                if aname.len > 0 {
+                if input && sensitiveAttr(aname, aval) {
+                    doc.nodes[el as usize].privateInput = true
+                    doc.nodes[el as usize].disabled = true
+                }
+                if input && protocol.eqAsciiCI(aname, b"value") {
+                    hasValue = aval.len <= delayed.len
+                    if hasValue {
+                        valueLen = text.Put(delayed[..], 0, aval)
+                    }
+                } else if aname.len > 0 {
                     let _sa = SetAttr(doc, el, aname, aval)
+                }
+            }
+            if input && hasValue {
+                let _initial = SetAttr(doc, el, b"value", delayed[..valueLen])
+                for k in 0..valueLen {
+                    delayed[k] = 0
                 }
             }
             let tag = NodeTag(doc, el)

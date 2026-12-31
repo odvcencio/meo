@@ -58,3 +58,26 @@ func KeyPress(state: &mut InputState, ev: &window.WindowEvent) -> u8 {
     }
     return ch
 }
+
+// Translate Win32 virtual keys into the same shortcut slots as X11.
+// WM_CHAR still supplies text for the current keyboard layout.
+func WindowsKeys(ev: &mut window.WindowEvent) {
+    let vk = ev.keys
+    for i in 0..256 {
+        ev.keys[i] = false
+    }
+    let keys = [27usize, 9usize, 17usize, 18usize, 16usize, 116usize, 36usize, 38usize, 33usize, 37usize, 39usize, 35usize, 40usize, 34usize]
+    let slots = [9usize, 23usize, 37usize, 64usize, 50usize, 71usize, 110usize, 111usize, 112usize, 113usize, 114usize, 115usize, 116usize, 117usize]
+    for i in 0..keys.len {
+        ev.keys[slots[i]] = vk[keys[i]]
+    }
+    let letters = b"1234567890    QWERTYUIOP    ASDFGHJKL     ZXCVBNM"
+    for i in 0..letters.len {
+        if letters[i] != 32u8 {
+            ev.keys[i + 10] = vk[letters[i] as usize]
+        }
+    }
+    if vk[17] || vk[18] {
+        ev.key_char = 0
+    }
+}

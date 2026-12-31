@@ -24,7 +24,14 @@ var faces: [2]Face
 var cache: [768]Glyph
 
 func LoadFonts() uses /fs:ro {
-    let paths = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+    var paths = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+    if os.windows() {
+        paths[0] = "C:/Windows/Fonts/arial.ttf"
+        paths[1] = "C:/Windows/Fonts/arialbd.ttf"
+    } else if os.darwin() {
+        paths[0] = "/System/Library/Fonts/Supplemental/Arial.ttf"
+        paths[1] = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+    }
     for i in 0..2 {
         let f = fs.mmap_ro(paths[i])
         if f.err != 0 {
@@ -184,7 +191,11 @@ func Label(fb: &mut Framebuffer, x: i32, y: i32, width: i32, sc: u8, bold: bool,
                 rasterGlyph(&mut cache[slot], &faces[weight], cp, protocol.FontSize(sc))
                 cache[slot].key = key
             }
-            drawGlyph(fb, cursor, y, &cache[slot], color)
+            if scene.recording {
+                queueGlyph(fb, cursor - 3i32, y, slot, color)
+            } else {
+                drawGlyph(fb, cursor, y, &cache[slot], color)
+            }
         }
         cursor += advance
     }

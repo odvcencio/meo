@@ -87,10 +87,12 @@ struct Browser {
     rowCount: usize,
     events: [64]Activity,
     eventCount: usize,
+    revision: usize,
 }
 
 // Keep only fixed labels, never request bodies, script source or form data.
 func Record(b: &mut Browser, source: str, label: str, tab: u32, ok: bool) {
+    b.revision += 1
     if b.eventCount < b.events.len {
         b.eventCount += 1
     }
@@ -483,7 +485,7 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
     var shortcut: usize
     if ctrl {
         for i in 10..62 {
-            if edge(b, ev, i) {
+            if i != 37 && i != 50 && edge(b, ev, i) {
                 shortcut = i
             }
         }

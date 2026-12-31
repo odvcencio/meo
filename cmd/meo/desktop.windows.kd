@@ -1,0 +1,26 @@
+pkg main
+
+import (
+    meo.compositor
+    meo.device
+    std.window
+)
+
+const graphics = "OpenGL"
+
+func openDesktop(visible: bool) -> bool uses /window:rw {
+    return openWindow(visible)
+}
+
+func closeDesktop() uses /window:rw {
+    native.Close()
+}
+
+func pollDesktop(ev: &mut window.WindowEvent) -> u8 uses /window:rw {
+    return pollWindow(ev)
+}
+
+func presentDesktop(page: &compositor.Framebuffer) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo {
+    recordControls(page)
+    return report(device.Present(&mut surface))
+}

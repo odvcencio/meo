@@ -11,31 +11,13 @@ import (
     std.window
 )
 
-func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
-    var req: agent.Request
-    let code = agent.ParseRequest(body, &mut req)
-    if code != 0 {
-        return agent.RpcError(&req, code, out)
-    }
-    if req.method == agent.RPC_LIST {
-        return agent.RpcResult(&req, agent.ToolsListJson(), out)
-    }
-    if req.method == agent.RPC_INIT {
-        return agent.RpcResult(&req, b"{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"meo\",\"version\":\"0.1.0\"}}", out)
-    }
-    if req.method == agent.RPC_PING {
-        return agent.RpcResult(&req, b"{}", out)
-    }
-    return handleTool(&req, policy, origin, broker, url, urlLen, out, dirty)
-}
-
 // The single event loop serializes replies. Keep the largest possible
 // base64 PNG outside the call stack and separate from the open 9P snapshot.
 var rpcOutput: [3145728]u8
 
 var p9Png: [2000000]u8
 
-func serveStdio(policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> i32 uses /fs:ro, /proc:exec, /io/stdin:ro, /io/stdout:wo {
+func serveStdio(policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> i32 uses /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec, /io/stdin:ro, /io/stdout:wo {
     var chunk: [4096]u8
     var line: [32768]u8
     var have: usize
@@ -116,17 +98,7 @@ func receive(c: &mut Client, wait: i32, isHttp: bool) -> bool uses /net:rw, /clo
     return true
 }
 
-func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, shm: &cell.ShmRegion, hasShm: bool, fb: &mut compositor.Framebuffer, mut scratch: []mut u8) -> bool uses /fs:ro, /net:rw, /proc:exec, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
-    var w: window.Window
-    if windowMode {
-        let opened = window.Open("Mèo / Alpha Andromedae", compositor.SHELL_W, compositor.SHELL_H, true)
-        if opened.err != 0 {
-            eprintln("meo: could not open window")
-            return false
-        }
-        w = opened.val
-    }
-    defer w.Close()
+func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, shm: &cell.ShmRegion, hasShm: bool, fb: &mut compositor.Framebuffer, mut scratch: []mut u8) -> bool uses /gpu:rw, /fs:ro, /net:rw, /proc:exec, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var mcp: Client
     var p9: Client
     mcp.fd = -1
@@ -184,7 +156,7 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
         return false
     }
     var dirty = false
-    var nextPresent: u64
+    var revision: usize
     let wait = if windowMode {
         2i32
     } else {
@@ -196,10 +168,7 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
     while true {
         var chromeDirty = false
         if windowMode {
-            if !w.Poll(&mut ev) {
-                break
-            }
-            let action = compositor.WindowAction(&mut desk, &ev)
+            let action = pollDesktop(&mut ev)
             if action == compositor.QUIT || (action == compositor.CLOSE && desk.count == 1) {
                 break
             }
@@ -233,7 +202,7 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
             }
         }
         if dirty && (windowMode || p9.listener >= 0) {
-            if !renderFrame(origin, shm, hasShm, fb, scratch) {
+            if !renderFrame(origin, shm, hasShm, fb, scratch, p9.listener >= 0) {
                 eprintln("meo: render failed")
                 return false
             }
@@ -241,12 +210,12 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
         if dirty && windowMode && !readLens(origin) {
             return false
         }
-        if windowMode && (dirty || chromeDirty || smoke > 0 || clock.mono_ns() >= nextPresent) {
-            compositor.Compose(&mut surface, fb, &desk)
-            if w.Present(surface.pixels[0..surface.w * surface.h]).err != 0 {
+        chromeDirty = chromeDirty || (desk.panel == 3 && desk.revision != revision)
+        revision = desk.revision
+        if windowMode && (dirty || chromeDirty || frames == 0 || smoke > 0) {
+            if !presentDesktop(fb) {
                 return false
             }
-            nextPresent = clock.mono_ns() + 250000000u64
             frames += 1
             if smoke > 0 && frames >= smoke {
                 break
@@ -264,7 +233,11 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
             }
         }
         if windowMode {
-            w.Wait(8)
+            if os.darwin() {
+                clock.sleep_ms(8)
+            } else {
+                native.Wait(8)
+            }
         }
     }
     if windowMode {

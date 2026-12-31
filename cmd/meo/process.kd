@@ -1,0 +1,199 @@
+// std.cell is Linux-only. Native desktop targets use separate executable
+// workers with bounded command replay over stdin. Never select this path
+// on Linux, even after a seal or namespace failure.
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.text
+)
+
+const (
+    MaxWorkers: usize = 5
+    JournalLimit: usize = 4096
+    HeaderBytes: usize = 12
+    FlagOffset: usize = 9
+    WorkerTimeoutMs: usize = 30000
+)
+
+struct Journal {
+    path: [512]u8,
+    pathLen: usize,
+    count: usize,
+    bytes: [786432]u8,
+    used: usize,
+    prefix: usize,
+}
+
+var jobs: [MaxWorkers]Journal
+
+var command: [1048576]u8
+
+var replyBytes: [524292]u8
+
+var desktopWeb: bool
+
+var resolver: str
+
+func portable() -> bool {
+    return os.darwin() || os.windows()
+}
+
+func startWorker(cfg: cell.CellConfig) -> cell.CellHandle ! cell.CellErr uses /fs:ro, /proc:exec {
+    if !portable() {
+        return cell.Spawn(cfg)?
+    }
+    for i in 0..jobs.len {
+        let j = &mut jobs[i]
+        if j.pathLen == 0 && cfg.binary_path.len > 0 && cfg.binary_path.len <= j.path.len {
+            j.pathLen = text.Put(j.path[..], 0, cfg.binary_path.bytes())
+            j.used = 0
+            j.prefix = 0
+            j.count = 0
+            return cell.CellHandle.{ pid: (i + 1) as i32, alive: true, owned: true }
+        }
+    }
+    fail cell.CellErr.Unsupported
+}
+
+func release(h: &mut cell.CellHandle) uses /proc:exec {
+    if !portable() {
+        cell.Close(h)
+    } else if h.owned && h.pid > 0i32 && h.pid <= 5i32 {
+        let job = &mut jobs[(h.pid - 1i32) as usize]
+        for i in 0..job.used {
+            job.bytes[i] = 0u8
+        }
+        job.pathLen = 0
+        h.owned = false
+    }
+}
+
+func runWorker(h: &cell.CellHandle, op: u8, flags: u8, payload: []u8, mut out: []mut u8) -> ?[]u8 uses /proc:exec {
+    if !h.owned || h.pid <= 0i32 || h.pid > 5i32 {
+        return none
+    }
+    if op == protocol.OP_QUIT {
+        return some(b"")
+    }
+    let j = &mut jobs[(h.pid - 1i32) as usize]
+    let navigation = op == protocol.OP_LOAD_DOC || op == protocol.OP_BUILTIN
+    let mutates = navigation || op == protocol.OP_METRICS || op == protocol.OP_NET_INIT || op == protocol.OP_ACT_CLICK || op == protocol.OP_ACT_TYPE || op == protocol.OP_POINTER || op == protocol.OP_KEY || op == protocol.OP_EVAL_SCRIPT || op == protocol.OP_SCROLL
+    let start = if navigation {
+        j.prefix
+    } else {
+        j.used
+    }
+    guard start <= command.len - HeaderBytes && payload.len <= command.len - HeaderBytes - start else {
+        return none
+    }
+    let end = start + HeaderBytes + payload.len
+    if mutates && (end > j.bytes.len || (!navigation && j.count >= JournalLimit)) {
+        return none
+    }
+    let _prefix = text.Put(command[..], 0, j.bytes[..start])
+    cell.putBeU32(command[start..start + 4], (payload.len + 8) as u32)
+    let n = protocol.EncodeMsg(op, flags, payload, command[start + 4..end])
+    guard n == payload.len + 8 else {
+        return none
+    }
+    var size: usize
+    var args: [0]str
+    let rc = proc.run(j.path[..j.pathLen].as_str(), args[..], command[..end], replyBytes[..], &mut size, WorkerTimeoutMs)
+    if rc.err != 0 || rc.val != 0 || size < 12 || (cell.getBeU32(replyBytes[..4]) as usize) != size - 4 {
+        return none
+    }
+    var header: protocol.MsgHeader
+    let response = protocol.DecodeMsg(replyBytes[4..size], &mut header)
+    if response.is_none() || header.op != protocol.OP_RESP_OK || response.val.len > out.len {
+        return none
+    }
+    if mutates {
+        if navigation {
+            j.count = 0
+        }
+        j.count += 1
+        j.used = text.Put(j.bytes[..], start, command[start..end])
+        // Replayed commands rebuild state without emitting intermediate replies.
+        j.bytes[start + FlagOffset] |= protocol.Replay
+        if op == protocol.OP_METRICS {
+            j.prefix = j.used
+        }
+    }
+    let len = text.Put(out, 0, response.val)
+    return some(out[..len])
+}
+
+func resolveSibling(bin_name: str, mut out: []mut u8) -> usize {
+    var self: [4096]u8
+    let exe = os.self_exe(self[..]).bytes()
+    var slash = exe.len
+    while slash > 0 && exe[slash - 1] != 47u8 && (!os.windows() || exe[slash - 1] != 92u8) {
+        slash -= 1
+    }
+    var p: usize
+    if portable() {
+        if slash == 0 {
+            return 0
+        }
+        p = text.Put(out, 0, exe[..slash])
+        p = text.Put(out, p, bin_name.bytes())
+        if os.windows() {
+            p = text.Put(out, p, b".exe")
+        }
+        return p
+    }
+    if slash > 0 && exe[0] == 47u8 {
+        p = text.Put(out, 0, exe[0..slash])
+    } else {
+        var cwdBuf: [4096]u8
+        let cwd = proc.cell_here(cwdBuf).bytes()
+        if cwd.len == 0 {
+            return 0
+        }
+        p = text.Put(out, 0, cwd)
+        if p > 0 && p < out.len && out[p - 1] != 47u8 {
+            out[p] = 47u8
+            p += 1
+        }
+        var relStart: usize
+        while relStart + 2 <= slash && exe[relStart] == 46u8 && exe[relStart + 1] == 47u8 {
+            relStart += 2
+        }
+        if slash > relStart {
+            p = text.Put(out, p, exe[relStart..slash])
+        }
+    }
+    p = text.Put(out, p, bin_name.bytes())
+    return p
+}
+
+func ipcCall(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8, mut out: []mut u8) -> ?[]u8 uses /proc:exec {
+    if portable() {
+        return runWorker(h, op, flags, payload, out)
+    }
+    var tx: [524300]u8
+    let tn = protocol.EncodeMsg(op, flags, payload, tx[..])
+    if tn == 0 {
+        return none
+    }
+    if cell.WriteFrame(h.stdin_w, tx[0..tn], MAX_IPC).err != 0 {
+        return none
+    }
+    let rn = cell.ReadFrame(h.stdout_r, tx[..], MAX_IPC)
+    if rn.err != 0 {
+        return none
+    }
+    var hdr: protocol.MsgHeader
+    let payOpt = protocol.DecodeMsg(tx[0..rn.val], &mut hdr)
+    if payOpt.is_none() || hdr.op != protocol.OP_RESP_OK {
+        return none
+    }
+    let pl = payOpt.val
+    if pl.len > out.len {
+        return none
+    }
+    let _c = text.Put(out, 0, pl)
+    return some(out[0..pl.len])
+}

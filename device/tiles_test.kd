@@ -1,0 +1,72 @@
+pkg meo.device
+
+import (
+    meo.compositor
+    meo.protocol
+)
+
+func sample(s: &compositor.Scene, columns: usize, x: usize, y: usize, layer: usize) -> u32 {
+    let tile = y / TILE * columns + x / TILE
+    let start = protocol.GetU32Le(ranges[..], (tile + 1) * 4) as usize
+    let end = protocol.GetU32Le(ranges[..], (tile + 2) * 4) as usize
+    var color: u32
+    for j in start..end {
+        let word = protocol.GetU32Le(ranges[..], j * 4) as usize
+        if word >= layer * 7 {
+            break
+        }
+        let q = &s.quads[word / 7]
+        let left = q.x as usize
+        let top = protocol.GetU32Le(records[..], word * 4 + 4) as usize
+        if x < left || x >= left + (q.w as usize) || y < top || y >= top + (q.h as usize) {
+            continue
+        }
+        if q.mask == 0 {
+            color = q.color
+        } else {
+            let a = s.atlas[q.mask + (y - top) * q.stride + x - left] as u32
+            color = compositor.mix(color, q.color, a)
+        }
+    }
+    return color
+}
+
+test "tiles retain painter order and reject coverage outside the atlas" {
+    compositor.BeginPage()
+    compositor.pushQuad(0, 0, 32, 16, 0x102030u32, 0, 0)
+    compositor.pushQuad(15, 5, 2, 1, 0xffffffu32, 1, 2)
+    compositor.scene.used = 3
+    compositor.scene.atlas[1] = 8u8
+    compositor.scene.atlas[2] = 16u8
+    assert(compositor.EndPage())
+    let s = &compositor.scene
+    assert(pack(s, 32, 16, false) == 32)
+    assert(protocol.GetU32Le(ranges[..], 4) == 4u32)
+    assert(protocol.GetU32Le(ranges[..], 8) == 6u32)
+    assert(protocol.GetU32Le(ranges[..], 12) == 8u32)
+    assert(sample(s, 2, 14, 5, 2) == 0x102030u32)
+    assert(sample(s, 2, 15, 5, 2) == 0x878f97u32)
+    assert(sample(s, 2, 16, 5, 2) == 0xffffffu32)
+    assert(pack(s, 31, 16, false) == 0)
+    compositor.scene.used = 2
+    assert(pack(&compositor.scene, 32, 16, false) == 0)
+    compositor.scene.quads[1].mask = 0xffffffffffffffffusize
+    assert(pack(&compositor.scene, 32, 16, false) == 0)
+    compositor.scene.quads[1].x = 0x7fffffff
+    assert(pack(&compositor.scene, 32, 16, false) == 0)
+}
+
+test "redrawing browser controls preserves the page and its vertical offset" {
+    compositor.BeginPage()
+    compositor.pushQuad(0, 0, 16, 16, 7u32, 0, 0)
+    assert(compositor.EndPage())
+    for i in 0..3 {
+        compositor.BeginControls()
+        compositor.pushQuad(0, 0, 16, 16, (i + 1) as u32, 0, 0)
+        compositor.scene.recording = false
+        assert(compositor.scene.count == 2)
+        assert(pack(&compositor.scene, 16, 112, true) > 0)
+        assert(sample(&compositor.scene, 1, 1, 96, 2) == 7u32)
+        assert(sample(&compositor.scene, 1, 1, 0, 2) == (i + 1) as u32)
+    }
+}

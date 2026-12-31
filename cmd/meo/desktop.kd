@@ -1,0 +1,27 @@
+pkg main
+
+import (
+    meo.compositor
+    std.window
+)
+
+var native: window.Window
+
+func openWindow(visible: bool) -> bool uses /window:rw {
+    let opened = window.Open("Mèo / Alpha Andromedae", compositor.SHELL_W, compositor.SHELL_H, visible)
+    guard opened.err == 0 else {
+        return false
+    }
+    native = opened.val
+    return true
+}
+
+func pollWindow(ev: &mut window.WindowEvent) -> u8 uses /window:rw {
+    guard native.Poll(ev) else {
+        return compositor.QUIT
+    }
+    if os.windows() {
+        compositor.WindowsKeys(ev)
+    }
+    return compositor.WindowAction(&mut desk, ev)
+}

@@ -1,0 +1,10 @@
+pkg meo.device
+
+import meo.protocol
+
+test "Vulkan module assembles without a display" {
+    var m: Module
+    assert(buildKernel(&mut m))
+    assert(m.size > 20 && m.size % 4 == 0)
+    assert(protocol.GetU32Le(m.code[..], 0) == 0x07230203u32)
+}

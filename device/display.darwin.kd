@@ -1,0 +1,141 @@
+pkg meo.device
+
+import (
+    meo.compositor
+    std.selena
+    std.text
+)
+
+// The graph owns the intermediate pixels. Six vertices cover one sample
+// in the fixed 1264 x 768 layout, scaled to the drawable at presentation.
+const displayGraph = """
+    @budget(maxSide = 2048, vram = 64MiB, commands = 2048)
+    graph Desktop(size: uvec2) {
+        uniform view: canvas
+        buffer tiles: upload(u32, 1048576)
+        buffer shapes: upload(u32, 458752)
+        buffer masks: upload(u32, 524288)
+        buffer colors: storage(vec4, 970752)
+        buffer draws: storage(u32, 4)
+        pass paint = compute canvas.paint(frame: view, spans: tiles, rects: shapes, atlas: masks, rows: colors, args: draws) dispatch(15168, 1, 1)
+        pass show = render canvas(view) indirect(colors, draws, 1) -> color(swapchain) clear(0, 0, 0, 1)
+    }
+    """
+
+const canvas = """
+    compute {
+        struct Frame { reserved: [7]vec4; }
+        @group(0) @binding(0) uniform frame: Frame;
+        @group(0) @binding(1) storage read spans: []u32;
+        @group(0) @binding(2) storage read rects: []u32;
+        @group(0) @binding(3) storage read atlas: []u32;
+        @group(0) @binding(4) storage read_write rows: []vec4;
+        @group(0) @binding(5) storage read_write args: [4]u32;
+        @workgroup(64) kernel paint(gid: global_invocation_id) {
+    """
+
+const screen = """
+            rows[i] = vec4(f32(rgb >> 16u), f32((rgb >> 8u) & 255u), f32(rgb & 255u), f32(i));
+            if i == 0u {
+                args[0u] = 6u;
+                args[1u] = 970752u;
+                args[2u] = 0u;
+                args[3u] = 0u;
+            }
+        }
+    }
+    material Canvas kind screen {
+        instance sampleData: vec4
+        varying tint: vec3
+        vertex() -> vec4 {
+            var x = f32(u32(sampleData.w) % 1264u)
+            var y = f32(u32(sampleData.w) / 1264u)
+            if vertexIndex == 1u || vertexIndex == 4u || vertexIndex == 5u { x = x + 1.0 }
+            if vertexIndex == 2u || vertexIndex == 3u || vertexIndex == 5u { y = y + 1.0 }
+            tint = sampleData.xyz / 255.0
+            return vec4(x / 632.0 - 1.0, 1.0 - y / 384.0, 0.0, 1.0)
+        }
+        surface(pixel) -> color { return pixel.tint }
+    }
+    """
+
+var session: selena.GraphSession
+
+var graph: selena.NativeGraph
+
+var code: [131072]u8
+
+var source: [8192]u8
+
+var diagnostic: selena.GraphOutput
+
+func CloseDisplay() uses /gpu:rw {
+    if session.handle != 0 {
+        let _closed = selena.CloseGraph(&mut session)
+    }
+}
+
+func compileDisplay() -> bool {
+    var b = text.NewStringBuilder(source[..])
+    if !b.Append(canvas) || !b.Append(shade) || !b.Append(screen) {
+        return false
+    }
+    let shaders = [selena.GraphShader.{ alias: "canvas", source: source[..b.count].as_str() }]
+    return selena.CompileNativeGraph(displayGraph, shaders[..], code[..], &mut graph, &mut diagnostic)
+}
+
+// Capture from the same Metal render passes as the window. The graph
+// writes RGBA8 while the PNG encoder expects top-down XRGB words.
+func snapshotDisplay(f: &mut compositor.Framebuffer) -> i32 uses /gpu:rw {
+    if f.w != compositor.SHELL_W || f.h != compositor.SHELL_H || !compileDisplay() {
+        return 1
+    }
+    let frame = selena.GraphFrame.{ width: f.w, height: f.h }
+    let bindings = [selena.GraphBinding.{ name: "tiles", bytes: ranges[..] }, selena.GraphBinding.{ name: "shapes", bytes: records[..] }, selena.GraphBinding.{ name: "masks", bytes: compositor.scene.atlas[..] }]
+    let rc = selena.RenderGraph(&graph, code[..], &frame, bindings[..], result[..4 * f.w * f.h])
+    if rc.err != 0 {
+        return rc.err
+    }
+    for i in 0..f.w * f.h {
+        let p = i * 4
+        f.pixels[i] = ((result[p] as u32) << 16u32) | ((result[p + 1] as u32) << 8u32) | (result[p + 2] as u32)
+    }
+    return 0
+}
+
+func Display(w: &selena.DisplayWindow) -> i32 uses /window:rw, /gpu:rw, /clock:ro, /io/stderr:wo {
+    let s = &compositor.scene
+    if pack(s, compositor.SHELL_W, compositor.SHELL_H, true) == 0 {
+        return 1
+    }
+    let bindings = [selena.GraphBinding.{ name: "tiles", bytes: ranges[..], perFrame: true }, selena.GraphBinding.{ name: "shapes", bytes: records[..], perFrame: true }, selena.GraphBinding.{ name: "masks", bytes: s.atlas[..], perFrame: true }]
+    if session.handle == 0 {
+        if !compileDisplay() {
+            eprintln("Metal graph line {}: {}", diagnostic.line, diagnostic.message[..diagnostic.messageBytes].as_str())
+            return 1
+        }
+        let frame = selena.GraphFrame.{ width: w.width, height: w.height }
+        let rc = selena.OpenWindowGraph(&graph, code[..], &frame, bindings[..], 1, w.handle, &mut session)
+        if rc != 0 {
+            return rc
+        }
+    } else if w.resized {
+        let rc = selena.ResizeGraph(&session, w.width, w.height)
+        if rc != 0 {
+            return rc
+        }
+    }
+    let ticket = selena.SubmitGraph(&session, bindings[..])
+    if ticket.err != 0 {
+        return ticket.err
+    }
+    var empty: [0]u8
+    while true {
+        let rc = selena.CollectGraph(&session, ticket.val, empty[..], empty[..])
+        if rc != selena.GraphPending {
+            return rc
+        }
+        clock.sleep_ms(1)
+    }
+    return 1
+}

@@ -1,0 +1,107 @@
+// Trusted draw records shared by the window and offscreen backends.
+// A second frame can reuse the page prefix and replace just the controls.
+pkg meo.compositor
+
+import std.text
+
+struct Quad {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+    mask: usize,
+    stride: usize,
+}
+
+struct Scene {
+    recording: bool,
+    overflow: bool,
+    count: usize,
+    used: usize,
+    pageCount: usize,
+    pageUsed: usize,
+    quads: [65536]Quad,
+    atlas: [2097152]u8,
+    slots: [768]usize,
+    keys: [768]usize,
+}
+
+var scene: Scene
+
+func BeginPage() {
+    scene.count = 0
+    scene.used = 1
+    scene.atlas[0] = 16u8
+    scene.overflow = false
+    scene.recording = true
+    for i in 0..scene.slots.len {
+        scene.slots[i] = 0
+    }
+}
+
+func EndPage() -> bool {
+    scene.recording = false
+    scene.pageCount = scene.count
+    scene.pageUsed = scene.used
+    return !scene.overflow
+}
+
+func BeginControls() {
+    scene.recording = true
+    scene.count = scene.pageCount
+    scene.used = scene.pageUsed
+    for i in 0..scene.slots.len {
+        if scene.slots[i] >= scene.used {
+            scene.slots[i] = 0
+        }
+    }
+}
+
+func pushQuad(x: i32, y: i32, w: i32, h: i32, color: u32, mask: usize, stride: usize) {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    if scene.count == scene.quads.len {
+        scene.overflow = true
+        return
+    }
+    scene.quads[scene.count] = Quad.{ x: x, y: y, w: w, h: h, color: color, mask: mask, stride: stride }
+    scene.count += 1
+}
+
+func queueGlyph(fb: &Framebuffer, x: i32, y: i32, slot: usize, color: u32) {
+    let g = &cache[slot]
+    let left = if x < 0i32 {
+        -x
+    } else {
+        0i32
+    }
+    let top = if y < 0i32 {
+        -y
+    } else {
+        0i32
+    }
+    var w = g.width - left
+    var h = g.height - top
+    if x + g.width > (fb.w as i32) {
+        w = (fb.w as i32) - x - left
+    }
+    if y + g.height > (fb.h as i32) {
+        h = (fb.h as i32) - y - top
+    }
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    if scene.slots[slot] == 0 || scene.keys[slot] != g.key {
+        let n = (g.width * g.height) as usize
+        if n > g.mask.len || scene.used + n > scene.atlas.len {
+            scene.overflow = true
+            return
+        }
+        scene.slots[slot] = scene.used
+        scene.keys[slot] = g.key
+        scene.used = text.Put(scene.atlas[..], scene.used, g.mask[..n])
+    }
+    pushQuad(x + left, y + top, w, h, color, scene.slots[slot] + ((top * g.width + left) as usize), g.width as usize)
+}

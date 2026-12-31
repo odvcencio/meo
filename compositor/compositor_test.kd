@@ -4,6 +4,7 @@ import (
     meo.protocol
     std.flate
     std.text
+    std.window
 )
 
 test "DisplayList rasterizes and encodes valid PNG header and IEND" {
@@ -117,4 +118,34 @@ test "activity keeps the last 64 tab events in reverse chronological order" {
     assert(panelCount(&b) == 64 && b.events[0].tab == 74u32 && b.events[63].tab == 11u32)
     Record(&mut b, "9P", "Write denied", 9u32, false)
     assert(!b.events[0].ok && b.events[0].source == "9P")
+}
+
+test "Windows shortcuts and arrows use the shared keyboard map" {
+    var ev: window.WindowEvent
+    ev.keys[17] = true
+    ev.keys[84] = true
+    ev.key_char = 20
+    WindowsKeys(&mut ev)
+    var b: Browser
+    assert(WindowAction(&mut b, &ev) == ADD)
+    assert(ev.key_char == 0)
+    var arrow: window.WindowEvent
+    arrow.keys[40] = true
+    WindowsKeys(&mut arrow)
+    assert(WindowAction(&mut b, &arrow) == SCROLL)
+    assert(b.scrollTo == 54)
+}
+
+test "Mac command shortcuts preserve text and page input" {
+    var b: Browser
+    var key: window.WindowEvent
+    MacKey(&mut key, 37, 108, true, false)
+    assert(WindowAction(&mut b, &key) == REDRAW && b.editing)
+    var letter: window.WindowEvent
+    MacKey(&mut letter, 0, 65, false, false)
+    assert(WindowAction(&mut b, &letter) == REDRAW)
+    assert(b.address.len == 1 && b.address.bytes[0] == 65)
+    var enter: window.WindowEvent
+    MacKey(&mut enter, 36, 13, false, false)
+    assert(WindowAction(&mut b, &enter) == GO)
 }

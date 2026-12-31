@@ -1,0 +1,65 @@
+pkg meo.device
+
+import (
+    std.selena
+    std.text
+)
+
+// Both Metal targets share the exact integer coverage rule with Vulkan.
+// Only the destination changes between a snapshot and a live window.
+const shade = """
+    let i = gid.x;
+    let width = spans[0u];
+    let x = i % width;
+    let y = i / width;
+    let tile = (y / 16u) * (width / 16u) + (x / 16u);
+    let stop = spans[tile + 2u];
+    var rgb = 0u;
+    for (var j = spans[tile + 1u]; j < stop; j += 1u) {
+        let base = spans[j];
+        let dx = x - rects[base];
+        let dy = y - rects[base + 1u];
+        if dx < rects[base + 2u] && dy < rects[base + 3u] {
+            let fg = rects[base + 4u];
+            let mask = rects[base + 5u];
+            var a = 16u;
+            if mask != 0u {
+                let at = mask + dy * rects[base + 6u] + dx;
+                a = (atlas[at / 4u] >> ((at % 4u) * 8u)) & 255u;
+            }
+            let inv = 16u - a;
+            let rb = (((fg & 16711935u) * a + (rgb & 16711935u) * inv) >> 4u) & 16711935u;
+            let g = (((fg & 65280u) * a + (rgb & 65280u) * inv) >> 4u) & 65280u;
+            rgb = rb | g;
+        }
+    }
+    """
+
+const snapshot = """
+    compute {
+        @group(0) @binding(0) storage read spans: []u32;
+        @group(0) @binding(1) storage read rects: []u32;
+        @group(0) @binding(2) storage read atlas: []u32;
+        @group(0) @binding(3) storage read_write pixels: []u32;
+        @workgroup(64) kernel paint(gid: global_invocation_id) {
+    """
+
+var shader: selena.ShaderOutput
+
+var compiled: bool
+
+func metal(inputs: [][]u8, size: usize) -> i32 uses /gpu:rw, /io/stderr:wo {
+    if !compiled {
+        var source: [4096]u8
+        var b = text.NewStringBuilder(source[..])
+        if !b.Append(snapshot) || !b.Append(shade) || !b.Append("pixels[i] = rgb; } }") {
+            return 1
+        }
+        if !selena.CompileShader(source[..b.count].as_str(), "", &mut shader) {
+            eprintln("Mèo Metal line {}: {}", shader.line, shader.message[..shader.messageBytes].as_str())
+            return 4
+        }
+        compiled = true
+    }
+    return selena.DispatchCompute(&shader, inputs, result[..size * 4], size, 1).err
+}

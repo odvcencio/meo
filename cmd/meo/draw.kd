@@ -1,0 +1,63 @@
+pkg main
+
+import (
+    meo.compositor
+    meo.device
+)
+
+enum Renderer {
+    Native,
+    Reference,
+}
+
+var backend: Renderer
+
+var announced: bool
+
+func report(rc: i32) -> bool uses /io/stderr:wo {
+    guard rc == 0 else {
+        eprintln("Mèo: {} submission failed ({}). Check the graphics driver.", graphics, rc)
+        return false
+    }
+    if !announced {
+        eprintln("Mèo graphics: {}", graphics)
+        announced = true
+    }
+    return true
+}
+
+func snapshot(frame: &mut compositor.Framebuffer, controls: bool) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo {
+    // Win32 owns the graphics context, even for a hidden capture.
+    if os.windows() && !native.open && !openWindow(false) {
+        return false
+    }
+    return report(device.Draw(frame, controls))
+}
+
+func paintPage(dl: []u8, page: &mut compositor.Framebuffer, readback: bool) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo {
+    if backend == Renderer.Reference {
+        return compositor.RasterizeDisplayList(dl, page, VIEW_W as usize, VIEW_H as usize)
+    }
+    compositor.BeginPage()
+    let valid = compositor.RasterizeDisplayList(dl, page, VIEW_W as usize, VIEW_H as usize)
+    let fit = compositor.EndPage()
+    guard valid && fit else {
+        return false
+    }
+    return !readback || snapshot(page, false)
+}
+
+func recordControls(page: &compositor.Framebuffer) {
+    compositor.BeginControls()
+    compositor.Compose(&mut surface, page, &desk)
+    compositor.scene.recording = false
+}
+
+func paintWindow(page: &compositor.Framebuffer) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo {
+    if backend == Renderer.Reference {
+        compositor.Compose(&mut surface, page, &desk)
+        return true
+    }
+    recordControls(page)
+    return snapshot(&mut surface, true)
+}

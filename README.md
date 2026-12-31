@@ -1,30 +1,48 @@
 # Mèo
 
-Mèo is a native Linux browser written in [Kuda](https://github.com/odvcencio/kuda). You and an agent can work in the same tab. Type a message, let an agent press the button, and watch the result appear in the window. The agent can read that change as Markdown, inspect the accessibility tree, or request the page pixels.
+Mèo is a native browser for macOS, Windows and Linux written in [Kuda](https://github.com/odvcencio/kuda). You and an agent can work in the same tab. Type a message, let an agent press the button, and watch the result appear in the window. The agent can read that change as Markdown, inspect the accessibility tree, or request the page pixels.
 
 ![Mèo showing a message sent from Kuda, two tabs and the agent's recent actions](assets/meo.png)
 
-The browser, rendering engine, built-in page handlers, network worker, agent interfaces, PNG encoder, build driver and integration tests are written in Kuda. The four executables are statically linked. The cat is inline SVG generated in the renderer. Mèo paints it with the same code it uses for fetched pages.
-
 ## Run Mèo
 
-Use Linux on amd64 with user and network namespaces and Landlock ABI 3 or newer. For the desktop window, use X11 and install DejaVu Sans regular and bold. Mèo falls back to a bitmap font if those files are missing.
+Extract the archive for your computer and keep the executables together. Open a terminal in the extracted folder. Start with the built-in pages, which work offline.
 
-If you already have the Linux bundle, extract it and run `./meo-linux-amd64/meo --window`. Keep the three workers next to `meo`. The supervisor exits with code 71 if it cannot start the renderer in isolation.
+| Archive | Launch | Graphics |
+| --- | --- | --- |
+| `meo-darwin-arm64.tar` | `./meo --window` | Metal on Apple silicon |
+| `meo-windows-amd64.tar` | `.\meo.exe --window` | OpenGL on 64-bit Windows |
+| `meo-linux-amd64.tar` | `./meo --window` | Vulkan on x86-64 with a local X11 display |
 
-To build from source, use a native Kuda compiler with `std.cell`, `std.window`, `std.textlayout`, `std.flate` and `std.tls`. The tested compiler reports Kuda 0.24.2.
+Mèo draws the page and browser controls with the native graphics API. Interactive windows require that API. To compare a capture against the software renderer, run `./meo --renderer software --window-shot reference.png` without `--window`.
+
+On **macOS and Windows**, workers run as ordinary child processes. They lack the Linux sandbox. External navigation is off by default. Use `--desktop-web` only with trusted test content. Supply `--dns IPv4` and `--ca-file FILE` for a DNS server and a PEM trust bundle on Windows or when system files are unavailable.
+
+On **Linux**, install the Vulkan loader, a Vulkan driver, libxcb and DejaVu Sans regular and bold. Set `KUDA_VULKAN_DEVICE=gpu` to require a hardware device. User and network namespaces and Landlock ABI 3 or newer are required. Mèo exits with code 71 if it cannot start the renderer in isolation.
+
+### Build from source
+
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/f86b2c72aa647b1b97489e890cf1122f7a2be93e) for the desktop graphics APIs. Older compilers that also report 0.24.2 may lack those APIs.
 
 ```sh
+git clone https://github.com/odvcencio/kuda.git
+cd kuda
+git checkout f86b2c72aa647b1b97489e890cf1122f7a2be93e
+mkdir -p dist
+kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
+export KUDA_BIN="$PWD/dist/kuda"
+cd ..
 git clone https://github.com/odvcencio/meo.git
 cd meo
-export KUDA_BIN="$(command -v kuda)"
 "$KUDA_BIN" run build.kd -- build
 ./dist/meo --window
 ```
 
-If Kuda is outside your PATH, set `KUDA_BIN` to its absolute path.
+Run `"$KUDA_BIN" run build.kd -- desktops` to cross-compile and package the macOS and Windows apps. Copy the corresponding tar archive from `dist/` to the target computer.
 
 ### Take a tour offline
+
+On macOS you can use Command for Ctrl shortcuts.
 
 1. On `about:meo`, press Tab, type `Kuda`, press Tab again and hit Enter. The page displays **Signal received from Kuda**.
 2. Press **Ctrl+F**, type `button` and press Enter. The Elements panel finds the control and outlines it on the page. Select Reader to see the Markdown an agent reads.
@@ -74,20 +92,21 @@ The default policy lets agents inspect the page and call `navigate`. Use `--allo
 
 ## How it works
 
-- Each tab has a separate renderer process. It parses HTML and CSS, lays out the document, runs a limited set of scripts, and produces a display list and accessibility tree. Its Kuda seal grants only standard input and output.
-- The supervisor draws the browser controls separately from the page. It reads TrueType outlines and passes glyph widths to the renderer. The window and PNG encoder use the same 960 × 640 page buffer.
-- A network worker handles HTTP and HTTPS, checks redirects, and connects to the IPv4 address it checked against policy. The supervisor supplies resolver settings and the PEM trust bundle from `/etc/ssl/certs/ca-certificates.crt`. Use `--ca-file FILE` to replace that bundle.
-- The build also produces a prototype vault. The supervisor verifies its seal at startup. Browsing does not use the vault or persist cookies.
+- A Kuda worker parses HTML and CSS, lays out the document, runs a limited set of scripts and returns a display list and accessibility tree. The cat on the start page is inline SVG rendered by the same engine as fetched pages.
+- The supervisor validates the list, caches glyph masks from TrueType outlines and records the page and browser controls as clipped shapes. Vulkan and Metal use tiled commands. OpenGL draws indexed triangles with alpha blending. Mèo requests pixels for screenshots and the 9P image file. Ordinary window presentation stays on the graphics device.
+- On Linux each tab has a renderer in a Kuda cell with only standard input and output. The supervisor checks the seals of the renderer, network worker and prototype vault. Browsing does not use the vault or persist cookies.
+- On macOS and Windows, Mèo restores each tab by replaying its saved commands in a new worker. A tab can store up to 4,096 commands or 768 KiB. Long sessions can slow down. Navigation replaces the previous document's commands.
+- The network worker checks redirects and connects to the IPv4 address it checked against policy. The supervisor reads `/etc/resolv.conf` and looks for trust roots at `/etc/ssl/certs/ca-certificates.crt` on Linux or `/etc/ssl/cert.pem` on macOS.
 
 ## Current limits
 
 Mèo is experimental. Use it with test content and keep sensitive accounts out of it. It supports a subset of HTML, CSS, SVG and JavaScript. Many modern sites need features it lacks. Navigation is synchronous, history reloads documents, and each listener handles one connection at a time. The 9P interface supports the file operations above.
 
-The X11 window is fixed at 1264 × 768. It supports four tabs, 24 history entries per tab and 24 saved pages per session. Keyboard input uses a US layout. Scroll with the arrow keys, Page Up, Page Down, Home, End or the scrollbar.
+The page is 960 × 640 inside a 1264 × 768 workspace. The Metal window scales that workspace on resize. Linux presentation uses X11 and creates a Vulkan swapchain per frame. Mèo supports four tabs, 24 history entries per tab and 24 saved pages per session. Keyboard support is limited, especially for non-US layouts and input methods. Scroll with the arrow keys, Page Up, Page Down, Home, End or the scrollbar.
 
 ## Verify and package
 
-The Kuda build driver compiles all four commands, checks their worker seals, runs the library tests and protocol verifier, and exercises the browser through real process boundaries.
+On Linux the Kuda build driver compiles all four commands, checks their worker seals, runs the library tests and protocol verifier, and exercises the browser through real process boundaries.
 
 ```sh
 "$KUDA_BIN" run build.kd -- check
@@ -102,4 +121,6 @@ For the optional live check, allow loopback sockets. The Kuda client starts Mèo
 "$KUDA_BIN" run tests/live.kd -- --window
 ```
 
-Run `"$KUDA_BIN" run build.kd -- package` to run the checks and produce `dist/meo-linux-amd64.tar`. The packager reads the archive back with `std.tar`, compares its four executables to the tested files and prints a SHA-256 checksum.
+Run `"$KUDA_BIN" run build.kd -- test-gpu` after a Linux build to compare Vulkan page and window captures with software captures of three built-in pages. A Vulkan software driver such as llvmpipe can run this check on a CPU-only host.
+
+Run `"$KUDA_BIN" run build.kd -- package` for the Linux checks, graphics comparisons and all three archives. The Kuda packager reads each archive back with `std.tar`, compares every executable with the build output and prints a SHA-256 checksum. Cross-compilation alone does not exercise the target computer's graphics driver.

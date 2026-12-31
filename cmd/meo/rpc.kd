@@ -1,0 +1,168 @@
+pkg main
+
+import (
+    meo.agent
+    meo.compositor
+    meo.protocol
+    std.cell
+    std.text
+)
+
+func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+    var req: agent.Request
+    let code = agent.ParseRequest(body, &mut req)
+    if code != 0 {
+        return agent.RpcError(&req, code, out)
+    }
+    if req.method == agent.RPC_LIST {
+        return agent.RpcResult(&req, agent.ToolsListJson(), out)
+    }
+    if req.method == agent.RPC_INIT {
+        return agent.RpcResult(&req, b"{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"meo\",\"version\":\"0.1.0\"}}", out)
+    }
+    if req.method == agent.RPC_PING {
+        return agent.RpcResult(&req, b"{}", out)
+    }
+    return handleTool(&req, policy, origin, broker, url, urlLen, out, dirty)
+}
+
+func toolLabel(kind: u8) -> str {
+    return match kind {
+        agent.ACT_NEW_TAB => "Open tab",
+        agent.ACT_CLOSE_TAB => "Close tab",
+        agent.ACT_SWITCH_TAB => "Switch tab",
+        agent.ACT_LIST_TABS => "List tabs",
+        agent.ACT_GET_A11Y => "Inspect elements",
+        agent.ACT_GET_TEXT => "Read page",
+        agent.ACT_GET_POLICY => "Read policy",
+        agent.ACT_VIEWPORT => "Inspect viewport",
+        agent.ACT_SCROLL => "Scroll page",
+        agent.ACT_NAVIGATE => "Open address",
+        agent.ACT_BACK => "Go back",
+        agent.ACT_FORWARD => "Go forward",
+        agent.ACT_RELOAD => "Reload page",
+        agent.ACT_TYPE => "Enter text",
+        agent.ACT_CLICK => "Click element",
+        agent.ACT_EVAL_SCRIPT => "Evaluate script",
+        agent.ACT_EXTRACT_TABLES => "Read tables",
+        _ => "Unknown request",
+    }
+}
+
+func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+    var result: [196608]u8
+    let resp_out = result[..]
+    var act: agent.ToolAction
+    var errMsg: []u8 = b""
+    let rc = agent.ParseToolCall(policy, req.params, &mut act, &mut errMsg)
+    if rc != agent.MCP_OK {
+        compositor.Record(&mut desk, "MCP", if rc == agent.MCP_ERR_DENIED {
+            "Request denied"
+        } else {
+            "Invalid request"
+        }, desk.tabs[desk.active].id, false)
+        var p = text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"")
+        p = protocol.AppendJsonEscaped(resp_out, p, errMsg)
+        p = text.Put(resp_out, p, b"\"}")
+        return agent.RpcResult(req, result[..p], out)
+    }
+    if act.kind == agent.ACT_SCREENSHOT {
+        // Always ask the active cell for a fresh in-band display list. A
+        // headless client may never have presented a frame to a window.
+        arena capture(2621440) {
+            let dl = capture.alloc_zeroed(MAX_IPC)
+            let png = capture.alloc_zeroed(2000000)
+            let reply = ipcCall(origin, protocol.OP_RENDER, 1u8, b"", dl)
+            var size: usize
+            if reply.is_some() && paintPage(reply.val, &mut fb, true) {
+                size = compositor.EncodePng(&fb, png)
+            }
+            compositor.Record(&mut desk, "MCP", "Capture page", desk.tabs[desk.active].id, size > 0)
+            return agent.RpcImage(req, png[..size], out)
+        }
+    }
+    let n = executeTool(&act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)
+    let ok = n <= resp_out.len && str.starts_with(resp_out[..n].as_str(), "{\"ok\":true")
+    let id = if act.kind == agent.ACT_CLOSE_TAB || act.kind == agent.ACT_SWITCH_TAB {
+        act.number
+    } else {
+        desk.tabs[desk.active].id
+    }
+    compositor.Record(&mut desk, "MCP", toolLabel(act.kind), id, ok)
+    if n > result.len {
+        return agent.RpcError(req, -32603, out)
+    }
+    return agent.RpcResult(req, result[..n], out)
+}
+
+func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
+    var scratch: [131072]u8
+    if act.kind >= agent.ACT_VIEWPORT && act.kind <= agent.ACT_SCROLL {
+        return workspaceTool(act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)
+    }
+    if act.kind == agent.ACT_LIST_TABS {
+        return listTabs(resp_out)
+    }
+    if act.kind == agent.ACT_GET_A11Y {
+        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 0u8, b"", scratch[..])
+        if r.is_some() {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"a11y\":")
+            p = text.Put(resp_out, p, r.val)
+            p = text.Put(resp_out, p, b"}")
+            return p
+        }
+    }
+    if act.kind == agent.ACT_GET_TEXT {
+        let r = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 0u8, b"", scratch[..])
+        if r.is_some() {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"text\":\"")
+            p = protocol.AppendJsonEscaped(resp_out, p, r.val)
+            p = text.Put(resp_out, p, b"\"}")
+            return p
+        }
+    }
+    if act.kind == agent.ACT_EXTRACT_TABLES {
+        let r = ipcCall(origin, protocol.OP_QUERY_TABLES, 0u8, b"", scratch[..])
+        if r.is_some() {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"tables\":")
+            p = text.Put(resp_out, p, r.val)
+            p = text.Put(resp_out, p, b"}")
+            return p
+        }
+    }
+    if act.kind == agent.ACT_GET_POLICY {
+        var pj: [32768]u8
+        let pn = protocol.FormatPolicyJson(policy, pj[..])
+        var p = text.Put(resp_out, 0, b"{\"ok\":true,\"policy\":")
+        p = text.Put(resp_out, p, pj[0..pn])
+        p = text.Put(resp_out, p, b"}")
+        return p
+    }
+    // A handler can change the DOM before returning an error.
+    * dirty = true
+    if act.kind == agent.ACT_NAVIGATE {
+        let target = act.arg_buf[0..act.arg_len]
+        if navigate(target, policy, origin, netCell, cur_url, cur_url_len) {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"navigated\":true,\"url\":\"")
+            p = protocol.AppendJsonEscaped(resp_out, p, cur_url[0..* cur_url_len])
+            return text.Put(resp_out, p, b"\"}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"navigate failed\"}")
+    }
+    if (act.kind == agent.ACT_CLICK || act.kind == agent.ACT_TYPE) && mutate(act, policy, origin, netCell, cur_url, cur_url_len) {
+        if act.kind == agent.ACT_CLICK {
+            return text.Put(resp_out, 0, b"{\"ok\":true,\"clicked\":true}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":true,\"typed\":true}")
+    }
+    if act.kind == agent.ACT_EVAL_SCRIPT {
+        let r = ipcCall(origin, protocol.OP_EVAL_SCRIPT, 0u8, act.arg_buf[0..act.arg_len], scratch[..])
+        if r.is_some() {
+            return text.Put(resp_out, 0, b"{\"ok\":true,\"eval\":true}")
+        }
+    }
+    return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"action failed\"}")
+}
+
+// Single supervisor, single surface. Keep the 4 MiB pixel buffer out of
+// the stack shared with IPC frames, PNG encoding and the live listeners.

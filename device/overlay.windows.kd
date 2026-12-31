@@ -1,0 +1,119 @@
+pkg meo.device
+
+import (
+    meo.compositor
+    meo.protocol
+)
+
+// Windows accepts straight-alpha indexed triangles in painter order.
+// Combine runs of equal coverage. The GPU blends every translucent edge.
+const batch: usize = 8192
+
+var vertices: [batch * 24]f32
+
+var indices: [batch * 6]u16
+
+var capture: [compositor.SHELL_W * compositor.SHELL_H]u32
+
+var pending: usize
+
+func flushMesh() -> bool uses /window:rw {
+    if pending == 0 {
+        return true
+    }
+    let n = pending
+    pending = 0
+    return window.overlay(vertices[..n * 24], indices[..n * 6])
+}
+
+func rectangle(x: usize, y: usize, w: usize, h: usize, alpha: u8, rgb: u32) -> bool uses /window:rw {
+    if pending == batch && !flushMesh() {
+        return false
+    }
+    let a = pending * 4
+    for i in 0..4 {
+        let p = (a + i) * 6
+        vertices[p] = ((rgb >> 16u32) & 255u32) as f32 / 255.0
+        vertices[p + 1] = ((rgb >> 8u32) & 255u32) as f32 / 255.0
+        vertices[p + 2] = (rgb & 255u32) as f32 / 255.0
+        vertices[p + 3] = (alpha as f32) / 16.0
+        vertices[p + 4] = (x + (i % 2) * w) as f32
+        vertices[p + 5] = (y + (i / 2) * h) as f32
+    }
+    let order = [0usize, 1usize, 2usize, 2usize, 1usize, 3usize]
+    for i in 0..6 {
+        indices[pending * 6 + i] = (a + order[i]) as u16
+    }
+    pending += 1
+    return true
+}
+
+func draw(f: &mut compositor.Framebuffer, controls: bool, live: bool) -> i32 uses /window:rw {
+    let s = &compositor.scene
+    guard pack(s, f.w, f.h, controls) != 0 && window.accelerate() else {
+        return 2
+    }
+    pending = 0
+    let count = if controls {
+        s.count
+    } else {
+        s.pageCount
+    }
+    for i in 0..count {
+        let q = &s.quads[i]
+        let x = q.x as usize
+        let y = protocol.GetU32Le(records[..], i * 28 + 4) as usize
+        let w = q.w as usize
+        let h = q.h as usize
+        if q.mask == 0 {
+            guard rectangle(x, y, w, h, 16, q.color) else {
+                return 4
+            }
+            continue
+        }
+        for row in 0..h {
+            var left: usize
+            var coverage: u8
+            for col in 0..w + 1 {
+                let a = if col < w {
+                    s.atlas[q.mask + row * q.stride + col]
+                } else {
+                    0u8
+                }
+                if a != coverage {
+                    if coverage != 0 && !rectangle(x + left, y + row, col - left, 1, coverage, q.color) {
+                        return 4
+                    }
+                    left = col
+                    coverage = a
+                }
+            }
+        }
+    }
+    if !flushMesh() {
+        return 4
+    }
+    if live {
+        if !window.flip() {
+            return 5
+        }
+    } else {
+        if !window.readback(capture[..]) {
+            return 6
+        }
+        for row in 0..f.h {
+            for col in 0..f.w {
+                f.pixels[row * f.w + col] = capture[row * compositor.SHELL_W + col]
+            }
+        }
+    }
+    return 0
+}
+
+func Draw(f: &mut compositor.Framebuffer, controls: bool) -> i32 uses /window:rw {
+    return draw(f, controls, false)
+}
+
+func Present(f: &mut compositor.Framebuffer) -> i32 uses /window:rw {
+    return draw(f, true, true)
+}

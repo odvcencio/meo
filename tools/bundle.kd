@@ -1,14 +1,12 @@
 pkg main
 
-// Produce a reproducible Linux bundle from an explicit list. No source
+// Produce a reproducible native bundle from an explicit list. No source
 // tree traversal, host filenames, timestamps or external archive tools.
 import (
     std.fs as files
     std.tar
     std.text
 )
-
-const output: str = "dist/meo-linux-amd64.tar"
 
 func octal(mut field: []mut u8, value: usize) {
     var n = value
@@ -48,7 +46,7 @@ func entry(mut buf: []mut u8, name: str, data: []u8) -> usize {
 }
 
 // Check the archive with an independent reader before publishing the file.
-func verify(bytes: []u8, names: []str) -> bool uses /fs:ro {
+func verify(bytes: []u8, names: []str, target: str, dir: str) -> bool uses /fs:ro {
     var t: tar.Reader
     tar.Start(&mut t)
     var pos: usize
@@ -65,7 +63,7 @@ func verify(bytes: []u8, names: []str) -> bool uses /fs:ro {
                 return false
             }
             var name: [128]u8
-            let path = format(name[..], "meo-linux-amd64/{}", names[index]) ?? ""
+            let path = format(name[..], "meo-{}/{}", target, names[index]) ?? ""
             if !text.Equal(tar.Path(&t), path.bytes()) {
                 return false
             }
@@ -74,7 +72,7 @@ func verify(bytes: []u8, names: []str) -> bool uses /fs:ro {
             index += 1
         } else if step.val.event == tar.Event.Data {
             var file: [128]u8
-            let path = format(file[..], "dist/{}", names[index - 1]) ?? ""
+            let path = format(file[..], "{}/{}", dir, names[index - 1]) ?? ""
             let src = fs.mmap_ro(path)
             if src.err != 0 {
                 return false
@@ -93,15 +91,37 @@ func verify(bytes: []u8, names: []str) -> bool uses /fs:ro {
 }
 
 func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    let target = if os.argc() > 1 {
+        os.argv(1)
+    } else {
+        "linux-amd64"
+    }
+    if target == "darwin-arm64" {
+        let names = ["meo", "meo-origin", "meo-net"]
+        return bundleFiles(target, "dist/darwin-arm64", names[..])
+    }
+    if target == "windows-amd64" {
+        let names = ["meo.exe", "meo-origin.exe", "meo-net.exe"]
+        return bundleFiles(target, "dist/windows-amd64", names[..])
+    }
+    if target != "linux-amd64" {
+        return 2
+    }
     let names = ["meo", "meo-origin", "meo-net", "meo-vault"]
+    return bundleFiles(target, "dist", names[..])
+}
+
+func bundleFiles(target: str, dir: str, names: []str) -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var out: [128]u8
+    let output = format(out[..], "dist/meo-{}.tar", target) ?? ""
     arena bundle(4194304) {
         let bytes = bundle.alloc_zeroed(4194304)
         var pos: usize
         for name in names {
             var pathBuf: [128]u8
             var entryBuf: [128]u8
-            let path = format(pathBuf[..], "dist/{}", name) ?? ""
-            let filename = format(entryBuf[..], "meo-linux-amd64/{}", name) ?? ""
+            let path = format(pathBuf[..], "{}/{}", dir, name) ?? ""
+            let filename = format(entryBuf[..], "meo-{}/{}", target, name) ?? ""
             let src = fs.mmap_ro(path)
             if src.err != 0 {
                 eprintln("missing executable {}", path)
@@ -116,7 +136,7 @@ func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
             pos += n
         }
         pos += 1024
-        if !verify(bytes[..pos], names[..]) {
+        if !verify(bytes[..pos], names, target, dir) {
             eprintln("bundle contents differ from the tested executables")
             return 1
         }

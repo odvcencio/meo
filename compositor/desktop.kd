@@ -1,0 +1,53 @@
+pkg meo.compositor
+
+import std.window
+
+// Convert a single physical macOS key press to a browser shortcut. Text
+// comes from AppKit's active layout. Command and Control share shortcuts.
+func MacKey(ev: &mut window.WindowEvent, code: u32, character: u32, shortcut: bool, option: bool) {
+    let slot = match code {
+        53 => 9usize,
+        18 => 10usize,
+        19 => 11usize,
+        20 => 12usize,
+        21 => 13usize,
+        48 => 23usize,
+        13 => 25usize,
+        15 => 27usize,
+        17 => 28usize,
+        0 => 38usize,
+        2 => 40usize,
+        3 => 41usize,
+        38 => 44usize,
+        37 => 46usize,
+        11 => 56usize,
+        96 => 71usize,
+        115 => 110usize,
+        126 => 111usize,
+        116 => 112usize,
+        123 => 113usize,
+        124 => 114usize,
+        119 => 115usize,
+        125 => 116usize,
+        121 => 117usize,
+        _ => 0usize,
+    }
+    ev.keys[37] = shortcut
+    ev.keys[64] = option
+    if slot != 0 && (shortcut || slot == 9 || slot >= 71) {
+        ev.keys[slot] = true
+    }
+    if !shortcut && !option {
+        let ch = if character < 127 {
+            character as i32
+        } else {
+            0i32
+        }
+        ev.key_char = match code {
+            51 => 8i32,
+            48 => 9i32,
+            36 | 76 => 13i32,
+            _ => ch,
+        }
+    }
+}

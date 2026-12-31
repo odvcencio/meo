@@ -1,0 +1,46 @@
+pkg meo.device
+
+import (
+    meo.compositor
+    meo.protocol
+)
+
+var result: [4096000]u8
+
+func vulkan(f: &mut compositor.Framebuffer, controls: bool, live: bool) -> i32 uses /gpu:rw, /window:rw {
+    let s = &compositor.scene
+    let n = pack(s, f.w, f.h, controls)
+    if n == 0 {
+        return 1
+    }
+    let count = if controls {
+        s.count
+    } else {
+        s.pageCount
+    }
+    let size = f.w * f.h
+    let inputs: [3][]u8 = [ranges[..n], records[..count * 28], s.atlas[..((s.used + 3) / 4) * 4]]
+    let strides = [4usize, 4usize, 4usize, 4usize]
+    if kernel.size == 0 && !buildKernel(&mut kernel) {
+        return 1
+    }
+    if live {
+        return gpu.present_spirv(kernel.code[..kernel.size], "main", inputs[..], strides[..], size / 64, 64)
+    }
+    let rc = gpu.dispatch_spirv(kernel.code[..kernel.size], "main", inputs[..], result[..size * 4], strides[..], size / 64, 64, 1)
+    if rc != 0 {
+        return rc
+    }
+    for i in 0..size {
+        f.pixels[i] = protocol.GetU32Le(result[..], i * 4)
+    }
+    return 0
+}
+
+func Draw(f: &mut compositor.Framebuffer, controls: bool) -> i32 uses /window:rw, /gpu:rw {
+    return vulkan(f, controls, false)
+}
+
+func Present(f: &mut compositor.Framebuffer) -> i32 uses /window:rw, /gpu:rw {
+    return vulkan(f, true, true)
+}

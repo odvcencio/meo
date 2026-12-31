@@ -1,7 +1,7 @@
 pkg main
 
 // Pure-Kuda build & verification driver for Mèo.
-// Usage: kuda run build.kd -- <build|check|package|test-demo|test-isolation|test-workspace>
+// Usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-demo|test-isolation|test-workspace>
 import (
     std.base64
     std.cell
@@ -126,6 +126,9 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /i
         }
         println("MEO_CHECK_OK")
         if cmd == "package" {
+            guard graphicsCheck() && runStep("desktops") == 0 else {
+                return 1
+            }
             let bundle = ["run", "tools/bundle.kd"]
             if !runBuild("package Linux amd64", kudaBin(), bundle[..]) {
                 return 1
@@ -138,6 +141,20 @@ func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /i
 
 func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let kuda = kudaBin()
+    if cmd == "desktops" {
+        if !desktopBuild("darwin-arm64", "--platform=darwin/arm64", "") || !desktopBuild("windows-amd64", "--platform=windows/amd64", ".exe") {
+            return 1
+        }
+        return 0
+    }
+    if cmd == "test-gpu" {
+        if !graphicsCheck() {
+            eprintln("MEO_GPU_FAILED")
+            return 1
+        }
+        println("MEO_GPU_OK")
+        return 0
+    }
     if cmd == "test-workspace" {
         if !testWorkspace() {
             eprintln("MEO_WORKSPACE_FAILED")
@@ -188,7 +205,7 @@ func runStep(cmd: str) -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/st
     if cmd == "test-isolation" {
         return testIsolation()
     }
-    eprintln("usage: kuda run build.kd -- <build|check|package|test-demo|test-isolation|test-workspace>")
+    eprintln("usage: kuda run build.kd -- <build|desktops|check|package|test-gpu|test-demo|test-isolation|test-workspace>")
     return 2
 }
 
@@ -384,6 +401,58 @@ func testWorkspace() -> bool uses /fs:ro, /proc:exec, /io/stdout:wo {
             return false
         }
         println("PASS MCP image matches dist/viewport.png ({} bytes)", size.val)
+    }
+    return true
+}
+
+func desktopBuild(target: str, platform: str, suffix: str) -> bool uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var buf: [64]u8
+    let dir = format(buf[..], "dist/{}", target) ?? ""
+    if files.EnsureDir(dir).err != 0 {
+        return false
+    }
+    let commands = ["meo-origin", "meo-net", "meo"]
+    for name in commands {
+        var file: [128]u8
+        var path: [64]u8
+        let dest = format(file[..], "{}/{}{}", dir, name, suffix) ?? ""
+        let source = format(path[..], "cmd/{}", name) ?? ""
+        let args = ["build", platform, "-o", dest, source]
+        if !runBuild(dest, kudaBin(), args[..]) {
+            return false
+        }
+    }
+    let bundle = ["run", "tools/bundle.kd", "--", target]
+    return runBuild(target, kudaBin(), bundle[..])
+}
+
+func identical(a: str, b: str) -> bool uses /fs:ro {
+    let left = fs.mmap_ro(a)
+    if left.err != 0 {
+        return false
+    }
+    defer fs.munmap(left.val)
+    let right = fs.mmap_ro(b)
+    if right.err != 0 {
+        return false
+    }
+    defer fs.munmap(right.val)
+    return left.val.len > 64 && text.Equal(left.val, right.val)
+}
+
+func graphicsCheck() -> bool uses /proc:exec, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let pages = ["about:meo", "about:guide", "about:lab"]
+    let panels = ["elements", "reader", "activity"]
+    for i in 0..pages.len {
+        let cpu = ["--renderer", "software", "--shot", "dist/reference.png", "--window-shot", "dist/reference-window.png", "--panel", panels[i], pages[i]]
+        let gpuArgs = ["--renderer", "gpu", "--shot", "dist/gpu.png", "--window-shot", "dist/gpu-window.png", "--panel", panels[i], pages[i]]
+        if !runBuild(pages[i], "./dist/meo", cpu[..]) || !runBuild(panels[i], "./dist/meo", gpuArgs[..]) {
+            return false
+        }
+        if !identical("dist/reference.png", "dist/gpu.png") || !identical("dist/reference-window.png", "dist/gpu-window.png") {
+            return false
+        }
+        println("PASS {} page and window match the software reference", pages[i])
     }
     return true
 }

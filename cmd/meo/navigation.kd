@@ -1,0 +1,174 @@
+pkg main
+
+import (
+    meo.agent
+    meo.compositor
+    meo.protocol
+    std.cell
+    std.text
+)
+
+func loadHtml(origin: &mut cell.CellHandle, html: []u8, mut scratch: []mut u8) -> bool uses /proc:exec {
+    var payload: [262152]u8
+    if html.len + 8 > payload.len {
+        return false
+    }
+    protocol.PutI32Le(payload[..], 0, VIEW_W)
+    protocol.PutI32Le(payload[..], 4, VIEW_H)
+    let _c = text.Put(payload[..], 8, html)
+    return ipcCall(origin, protocol.OP_LOAD_DOC, 0u8, payload[0..8 + html.len], scratch).is_some()
+}
+
+func renderFrame(origin: &mut cell.CellHandle, shm: &cell.ShmRegion, has_shm: bool, fb: &mut compositor.Framebuffer, mut dl_buf: []mut u8, readback: bool) -> bool uses /io/stderr:wo, /gpu:rw, /window:rw, /proc:exec {
+    let respOpt = ipcCall(origin, protocol.OP_RENDER, 0u8, b"", dl_buf)
+    if respOpt.is_none() {
+        return false
+    }
+    let resp = respOpt.val
+    if has_shm && resp.len == 4 {
+        let dlLen = protocol.GetU32Le(resp, 0) as usize
+        if dlLen > 0 && dlLen <= shm.size && dlLen <= dl_buf.len {
+            // Validate and rasterize the same immutable snapshot.
+            let _copy = text.Put(dl_buf, 0, shm.view[0..dlLen])
+            return paintPage(dl_buf[0..dlLen], fb, readback)
+        }
+        return false
+    }
+    return paintPage(resp, fb, readback)
+}
+
+func initBroker(h: &mut cell.CellHandle, ca: str) -> bool uses /fs:ro, /proc:exec {
+    var buf: [524272]u8
+    var n: usize
+    let roots = fs.mmap_ro(ca)
+    if roots.err == 0 {
+        defer fs.munmap(roots.val)
+        n = protocol.PutField(buf[..], 0, roots.val)
+    } else if ca == "/etc/ssl/certs/ca-certificates.crt" || ca == "/etc/ssl/cert.pem" {
+        n = protocol.PutField(buf[..], 0, b"")
+    }
+    if n == 0 {
+        return false
+    }
+    let dns = fs.mmap_ro("/etc/resolv.conf")
+    if resolver.len > 0 {
+        if dns.err == 0 {
+            fs.munmap(dns.val)
+        }
+        var line: [96]u8
+        let server = format(line[..], "nameserver {}\n", resolver) ?? ""
+        n = protocol.PutField(buf[..], n, server.bytes())
+    } else if dns.err == 0 {
+        defer fs.munmap(dns.val)
+        n = protocol.PutField(buf[..], n, dns.val)
+    } else {
+        n = protocol.PutField(buf[..], n, b"")
+    }
+    var result: [16]u8
+    return n != 0 && ipcCall(h, protocol.OP_NET_INIT, 0u8, buf[..n], result[..]).is_some()
+}
+
+func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /proc:exec {
+    *final_url_len = 0
+    if protocol.CheckNavigation(policy, url).err != 0 {
+        return none
+    }
+    var req: [8192]u8
+    var rp = protocol.PutField(req[..], 0, url)
+    rp = protocol.PutField(req[..], rp, b"")
+    rp = protocol.EncodeHosts(policy, req[..], rp)
+    if rp == 0 {
+        return none
+    }
+    var flags: u8
+    if policy.allow_local {
+        flags = 1u8
+    }
+    var respBuf: [266240]u8
+    let respOpt = ipcCall(netCell, protocol.OP_NET_FETCH, flags, req[0..rp], respBuf[..])
+    if respOpt.is_none() {
+        return none
+    }
+    let resp = respOpt.val
+    if resp.len < 6 {
+        return none
+    }
+    var next: usize = 2
+    let finalUrl = protocol.ReadField(resp, next, &mut next)
+    let bodyOpt = protocol.ReadField(resp, next, &mut next)
+    if finalUrl.is_none() || protocol.CheckNavigation(policy, finalUrl.val).err != 0 || bodyOpt.is_none() || bodyOpt.val.len > body_out.len {
+        return none
+    }
+    if finalUrl.val.len > final_url_out.len {
+        return none
+    }
+    * final_url_len = text.Put(final_url_out, 0, finalUrl.val)
+    let _c = text.Put(body_out, 0, bodyOpt.val)
+    return some(body_out[0..bodyOpt.val.len])
+}
+
+func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /proc:exec {
+    if !loadTarget(target, policy, origin, broker, url, urlLen) {
+        return false
+    }
+    compositor.Visit(&mut desk, url[0..* urlLen])
+    resetPanel()
+    return true
+}
+
+func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /proc:exec {
+    var status: [256]u8
+    if str.starts_with(target.as_str(), "about:") {
+        if ipcCall(origin, protocol.OP_BUILTIN, 0u8, target, status[..]).is_none() {
+            return false
+        }
+        * urlLen = text.Put(url[..], 0, target)
+        return true
+    }
+    if portable() && !desktopWeb {
+        return false
+    }
+    var body: [262144]u8
+    var finalUrl: [2048]u8
+    var finalLen: usize
+    let html = fetchViaNetBroker(broker, policy, target, body[..], finalUrl[..], &mut finalLen)
+    if html.is_none() || !loadHtml(origin, html.val, status[..]) {
+        return false
+    }
+    * urlLen = text.Put(url[..], 0, finalUrl[0..finalLen])
+    return true
+}
+
+func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /proc:exec {
+    var href: [2048]u8
+    let reply = ipcCall(origin, op, 0u8, payload, href[..])
+    if reply.is_none() {
+        return false
+    }
+    if reply.val.len == 0 {
+        return true
+    }
+    if str.starts_with(reply.val.as_str(), "about:") {
+        return navigate(reply.val, policy, origin, broker, url, urlLen)
+    }
+    var target: [2048]u8
+    let n = protocol.ResolveRedirect(url[0..* urlLen], reply.val, target[..])
+    return n > 0 && navigate(target[0..n], policy, origin, broker, url, urlLen)
+}
+
+func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /proc:exec {
+    if !policy.allow_mutate {
+        return false
+    }
+    var pay: [2052]u8
+    protocol.PutU32Le(pay[..], 0, act.ref_id)
+    if act.kind == agent.ACT_CLICK {
+        return interact(protocol.OP_ACT_CLICK, pay[0..4], policy, origin, broker, url, urlLen)
+    }
+    if act.kind == agent.ACT_TYPE {
+        let n = text.Put(pay[..], 4, act.arg_buf[0..act.arg_len])
+        var status: [64]u8
+        return ipcCall(origin, protocol.OP_ACT_TYPE, 0u8, pay[0..n], status[..]).is_some()
+    }
+    return false
+}

@@ -1,0 +1,100 @@
+pkg meo.device
+
+import (
+    meo.compositor
+    meo.protocol
+)
+
+// A tile owns a contiguous range of primitive indices in painter's order.
+// The GPU visits only the rectangles touching its 16 x 16 work region.
+const (
+    TILE: usize = 16
+    MaxTiles: usize = 4000
+    RecordBytes: usize = 28
+)
+
+var starts: [MaxTiles + 1]usize
+
+var ranges: [4194304]u8
+
+var records: [1835008]u8
+
+func pack(s: &compositor.Scene, w: usize, h: usize, controls: bool) -> usize {
+    if s.overflow || w == 0 || h == 0 || w % TILE != 0 || h % TILE != 0 || w > compositor.MAX_FB_W || h > compositor.MAX_FB_H {
+        return 0
+    }
+    let columns = w / TILE
+    let tiles = columns * (h / TILE)
+    let count = if controls {
+        s.count
+    } else {
+        s.pageCount
+    }
+    guard count > 0 && count <= s.quads.len && tiles <= MaxTiles && s.used > 0 && s.used <= s.atlas.len else {
+        return 0
+    }
+    for i in 0..tiles + 1 {
+        starts[i] = 0
+    }
+    protocol.PutU32Le(ranges[..], 0, w as u32)
+    for pass in 0..2 {
+        var total = tiles + 2
+        for i in 0..count {
+            let q = &s.quads[i]
+            let top = if controls && i < s.pageCount {
+                compositor.TOP
+            } else {
+                0i32
+            }
+            guard q.x >= 0 && q.y >= 0 && q.w > 0 && q.h > 0 && q.x <= (w as i32) - q.w && q.y <= (h as i32) - top - q.h else {
+                return 0
+            }
+            let x = q.x as usize
+            let y = (q.y + top) as usize
+            let right = (x + (q.w as usize) + TILE - 1) / TILE
+            let bottom = (y + (q.h as usize) + TILE - 1) / TILE
+            if pass == 0 {
+                if q.mask > 0 {
+                    let span = q.w as usize
+                    guard q.mask <= s.used && span <= s.used - q.mask && q.stride >= span && q.stride <= s.used else {
+                        return 0
+                    }
+                    guard ((q.h - 1) as usize) <= (s.used - q.mask - span) / q.stride else {
+                        return 0
+                    }
+                }
+                let p = i * RecordBytes
+                protocol.PutU32Le(records[..], p, x as u32)
+                protocol.PutU32Le(records[..], p + 4, y as u32)
+                protocol.PutU32Le(records[..], p + 8, q.w as u32)
+                protocol.PutU32Le(records[..], p + 12, q.h as u32)
+                protocol.PutU32Le(records[..], p + 16, q.color)
+                protocol.PutU32Le(records[..], p + 20, q.mask as u32)
+                protocol.PutU32Le(records[..], p + 24, q.stride as u32)
+                total += (right - x / TILE) * (bottom - y / TILE)
+                if total > ranges.len / 4 {
+                    return 0
+                }
+            }
+            for row in y / TILE..bottom {
+                for col in x / TILE..right {
+                    let t = row * columns + col
+                    if pass == 1 {
+                        protocol.PutU32Le(ranges[..], starts[t] * 4, (i * 7) as u32)
+                    }
+                    starts[t] += 1
+                }
+            }
+        }
+        if pass == 0 {
+            var offset = tiles + 2
+            for i in 0..tiles + 1 {
+                let n = starts[i]
+                starts[i] = offset
+                protocol.PutU32Le(ranges[..], 4 + i * 4, offset as u32)
+                offset += n
+            }
+        }
+    }
+    return starts[tiles] * 4
+}

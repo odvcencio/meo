@@ -364,10 +364,12 @@ func side(f: &mut Framebuffer, b: &Browser) {
 func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
     f.w = SHELL_W
     f.h = SHELL_H
-    for y in 0..page.h {
-        let base = (y + (TOP as usize)) * SHELL_W
-        for x in 0..page.w {
-            f.pixels[base + x] = page.pixels[y * page.w + x]
+    if !scene.recording {
+        for y in 0..page.h {
+            let base = (y + (TOP as usize)) * SHELL_W
+            for x in 0..page.w {
+                f.pixels[base + x] = page.pixels[y * page.w + x]
+            }
         }
     }
     if b.highlight != 0u32 {
@@ -394,7 +396,11 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
         Label(f, 18, 744, 920, 5u8, false, AMBER, b.note.bytes())
     } else {
         rounded(f, 19, 749, 7, 7, 3, MINT)
-        Label(f, 35, 744, 151, 5u8, false, MINT, b"Sealed renderer")
+        Label(f, 35, 744, 151, 5u8, false, MINT, if os.windows() || os.darwin() {
+            b"Desktop worker"
+        } else {
+            b"Sealed renderer"
+        })
         Label(f, 190, 744, 287, 5u8, false, MUTED, if b.mutable {
             b"Agent input enabled"
         } else {
@@ -407,5 +413,11 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
             Label(f, 530, 744, 50, 5u8, true, LILAC, b"9P")
         }
     }
-    Label(f, 1060, 744, 190, 5u8, false, MUTED, b"Built in Kuda   /   Linux")
+    Label(f, 1060, 744, 190, 5u8, false, MUTED, if os.darwin() {
+        b"Built in Kuda   /   macOS"
+    } else if os.windows() {
+        b"Built in Kuda   /   Windows"
+    } else {
+        b"Built in Kuda   /   Linux"
+    })
 }

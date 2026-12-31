@@ -37,7 +37,9 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
         return 1
     }
     let transport = netbroker.Transport.{ roots: roots.val, resolvers: resolvers.val }
-    sendResp(protocol.OP_RESP_OK, b"ready")
+    if (header.flags & protocol.Replay) == 0u8 {
+        sendResp(protocol.OP_RESP_OK, b"ready")
+    }
     var rx: [65536]u8
     var body: [262144]u8
     while true {

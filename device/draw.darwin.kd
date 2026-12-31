@@ -1,0 +1,34 @@
+pkg meo.device
+
+import (
+    meo.compositor
+    meo.protocol
+)
+
+var result: [4096000]u8
+
+func Draw(f: &mut compositor.Framebuffer, controls: bool) -> i32 uses /gpu:rw, /io/stderr:wo {
+    let s = &compositor.scene
+    let n = pack(s, f.w, f.h, controls)
+    if n == 0 {
+        return 1
+    }
+    let count = if controls {
+        s.count
+    } else {
+        s.pageCount
+    }
+    let size = f.w * f.h
+    let inputs: [3][]u8 = [ranges[..n], records[..count * 28], s.atlas[..((s.used + 3) / 4) * 4]]
+    if controls {
+        return snapshotDisplay(f)
+    }
+    let rc = metal(inputs[..], size)
+    if rc != 0 {
+        return rc
+    }
+    for i in 0..size {
+        f.pixels[i] = protocol.GetU32Le(result[..], i * 4)
+    }
+    return 0
+}

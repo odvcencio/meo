@@ -1,0 +1,85 @@
+pkg main
+
+import (
+    meo.compositor
+    meo.device
+    std.selena
+    std.window
+)
+
+const graphics = "Metal"
+
+var display: selena.DisplayWindow
+
+var suspended: bool
+
+func openDesktop(visible: bool) -> bool uses /window:rw, /gpu:rw {
+    let mode = if visible {
+        selena.WindowForeground
+    } else {
+        selena.WindowHidden
+    }
+    let opened = selena.OpenGraphWindowMode("Mèo", compositor.SHELL_W, compositor.SHELL_H, mode | selena.WindowLockAspect)
+    guard opened.err == 0 else {
+        return false
+    }
+    display = opened.val
+    return true
+}
+
+func closeDesktop() uses /window:rw, /gpu:rw, /io/stderr:wo {
+    if display.handle == 0 {
+        return
+    }
+    device.CloseDisplay()
+    if selena.CloseGraphWindow(&mut display).err != 0 {
+        eprintln("Mèo: failed to close the Metal window")
+    }
+}
+
+func pollDesktop(ev: &mut window.WindowEvent) -> u8 uses /window:rw {
+    let polled = selena.PollDesktopWindow(&mut display)
+    guard polled.err == 0 && !display.closed else {
+        return compositor.QUIT
+    }
+    if display.minimized || display.width == 0 || display.height == 0 {
+        suspended = true
+        return compositor.STAY
+    }
+    let input = polled.val
+    * ev = window.WindowEvent.{  }
+    ev.pointer_x = input.x * compositor.SHELL_W as i32 / (display.width as i32)
+    ev.pointer_y = input.y * compositor.SHELL_H as i32 / (display.height as i32)
+    if input.pressed {
+        ev.buttons = 1
+    }
+    if input.keyPressed {
+        // AppKit supplies individual key-down events including repeats.
+        for i in 0..desk.input.held.len {
+            desk.input.held[i] = false
+        }
+        compositor.MacKey(ev, input.keyCode, input.character, input.command || input.control, input.option)
+    }
+    let action = compositor.WindowAction(&mut desk, ev)
+    let resized = suspended || display.resized
+    suspended = false
+    if action != compositor.STAY && action != compositor.REDRAW {
+        return action
+    }
+    if display.scrollY != 0 {
+        desk.scrollTo = desk.lens.scroll + display.scrollY
+        return compositor.SCROLL
+    }
+    if resized {
+        return compositor.REDRAW
+    }
+    return action
+}
+
+func presentDesktop(page: &compositor.Framebuffer) -> bool uses /window:rw, /gpu:rw, /clock:ro, /io/stderr:wo {
+    if suspended {
+        return true
+    }
+    recordControls(page)
+    return report(device.Display(&display))
+}

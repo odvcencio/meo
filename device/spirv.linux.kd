@@ -1,0 +1,225 @@
+// Lower the bounded tile compositor to Vulkan 1.0 compute instructions.
+// The module has three readonly buffers (tile ranges, quads, coverage)
+// and one write-only XRGB8888 buffer. No external shader compiler.
+pkg meo.device
+
+import meo.protocol
+
+struct Module {
+    code: [8192]u8,
+    size: usize,
+    next: u32,
+}
+
+var kernel: Module
+
+func word(m: &mut Module, value: u32) {
+    protocol.PutU32Le(m.code[..], m.size, value)
+    m.size += 4
+}
+
+func fresh(m: &mut Module) -> u32 {
+    m.next += 1u32
+    return m.next
+}
+
+func op(m: &mut Module, kind: u32, args: []u32) {
+    word(m, (((args.len + 1) as u32) << 16u32) | kind)
+    for x in args {
+        word(m, x)
+    }
+}
+
+func pair(m: &mut Module, code: u32, a: u32, b: u32) {
+    let args = [a, b]
+    op(m, code, args[..])
+}
+
+func triple(m: &mut Module, code: u32, a: u32, b: u32, c: u32) {
+    let args = [a, b, c]
+    op(m, code, args[..])
+}
+
+func quad(m: &mut Module, code: u32, a: u32, b: u32, c: u32, d: u32) {
+    let args = [a, b, c, d]
+    op(m, code, args[..])
+}
+
+func constant(m: &mut Module, x: u32) -> u32 {
+    let id = fresh(m)
+    triple(m, 43, 3, id, x)
+    return id
+}
+
+func binary(m: &mut Module, code: u32, a: u32, b: u32) -> u32 {
+    let id = fresh(m)
+    quad(m, code, if code == 176u32 || code == 167u32 || code == 170u32 {
+        2u32
+    } else {
+        3u32
+    }, id, a, b)
+    return id
+}
+
+func add(m: &mut Module, a: u32, b: u32) -> u32 {
+    return binary(m, 128, a, b)
+}
+
+func mul(m: &mut Module, a: u32, b: u32) -> u32 {
+    return binary(m, 132, a, b)
+}
+
+func load(m: &mut Module, binding: u32, index: u32) -> u32 {
+    let addr = fresh(m)
+    let args = [9u32, addr, binding, 16u32, index]
+    op(m, 65, args[..])
+    let id = fresh(m)
+    triple(m, 61, 3, id, addr)
+    return id
+}
+
+func blend(m: &mut Module, fg: u32, bg: u32, a: u32, inv: u32, mask: u32) -> u32 {
+    let f = mul(m, binary(m, 199, fg, mask), a)
+    let b = mul(m, binary(m, 199, bg, mask), inv)
+    return binary(m, 199, binary(m, 194, add(m, f, b), 20), mask)
+}
+
+func label(m: &mut Module, id: u32) {
+    word(m, 0x000200f8u32)
+    word(m, id)
+}
+
+func jump(m: &mut Module, id: u32) {
+    word(m, 0x000200f9u32)
+    word(m, id)
+}
+
+func buildKernel(m: &mut Module) -> bool {
+    m.size = 0
+    m.next = 15u32
+    word(m, 0x07230203u32)
+    word(m, 0x00010000u32)
+    word(m, 0)
+    word(m, 0)
+    word(m, 0)
+    word(m, 0x00020011u32)
+    word(m, 1) // Shader capability
+    pair(m, 14, 0, 1)
+    let entry = [5u32, 15u32, 0x6e69616du32, 0u32, 10u32]
+    op(m, 15, entry[..])
+    let local = [15u32, 17u32, 64u32, 1u32, 1u32]
+    op(m, 16, local[..])
+    triple(m, 71, 10, 11, 28) // GlobalInvocationId
+    triple(m, 71, 6, 6, 4) // ArrayStride
+    quad(m, 72, 7, 0, 35, 0)
+    pair(m, 71, 7, 3) // BufferBlock
+    for i in 0..4 {
+        let id = 11u32 + (i as u32)
+        triple(m, 71, id, 34, 0)
+        triple(m, 71, id, 33, i as u32)
+        pair(m, 71, id, if i == 3 {
+            25u32
+        } else {
+            24u32
+        })
+    }
+    word(m, 0x00020013u32)
+    word(m, 1)
+    word(m, 0x00020014u32)
+    word(m, 2)
+    triple(m, 21, 3, 32, 0)
+    triple(m, 23, 4, 3, 3)
+    triple(m, 32, 5, 1, 4)
+    pair(m, 29, 6, 3)
+    pair(m, 30, 7, 6)
+    triple(m, 32, 8, 2, 7)
+    triple(m, 32, 9, 2, 3)
+    triple(m, 59, 5, 10, 1)
+    for i in 0..4 {
+        triple(m, 59, 8, 11u32 + (i as u32), 2)
+    }
+    // IDs 16..24 are the integers 0..8.
+    for i in 0..9 {
+        let _id = constant(m, i as u32)
+    }
+    let full = constant(m, 16)
+    let rb = constant(m, 0xff00ffu32)
+    let green = constant(m, 0xff00u32)
+    let byteMask = constant(m, 255)
+    let functionType = fresh(m)
+    pair(m, 33, functionType, 1)
+    quad(m, 54, 1, 15, 0, functionType)
+    let first = fresh(m)
+    label(m, first)
+    let gid = fresh(m)
+    triple(m, 61, 4, gid, 10)
+    let pixel = fresh(m)
+    quad(m, 81, 3, pixel, gid, 0)
+    let width = load(m, 11, 16)
+    let x = binary(m, 137, pixel, width)
+    let y = binary(m, 134, pixel, width)
+    let row = mul(m, binary(m, 194, y, 20), binary(m, 194, width, 20))
+    let tile = add(m, row, binary(m, 194, x, 20))
+    let start = load(m, 11, add(m, tile, 17))
+    let end = load(m, 11, add(m, tile, 18))
+    let loopId = fresh(m)
+    let body = fresh(m)
+    let shade = fresh(m)
+    let merge = fresh(m)
+    let step = fresh(m)
+    let finish = fresh(m)
+    let idx = fresh(m)
+    let next = fresh(m)
+    let color = fresh(m)
+    let updated = fresh(m)
+    jump(m, loopId)
+    label(m, loopId)
+    let cursorPhi = [3u32, idx, start, first, next, step]
+    let rgbPhi = [3u32, color, 16u32, first, updated, step]
+    op(m, 245, cursorPhi[..])
+    op(m, 245, rgbPhi[..])
+    let more = binary(m, 176, idx, end)
+    triple(m, 246, finish, step, 0)
+    triple(m, 250, more, body, finish)
+    label(m, body)
+    let base = load(m, 11, idx)
+    let dx = binary(m, 130, x, load(m, 12, base))
+    let dy = binary(m, 130, y, load(m, 12, add(m, base, 17)))
+    let insideX = binary(m, 176, dx, load(m, 12, add(m, base, 18)))
+    let insideY = binary(m, 176, dy, load(m, 12, add(m, base, 19)))
+    let inside = binary(m, 167, insideX, insideY)
+    pair(m, 247, merge, 0)
+    triple(m, 250, inside, shade, merge)
+    label(m, shade)
+    let fg = load(m, 12, add(m, base, 20))
+    let mask = load(m, 12, add(m, base, 21))
+    let stride = load(m, 12, add(m, base, 22))
+    let offset = add(m, mask, add(m, dx, mul(m, dy, stride)))
+    let alphaAt = fresh(m)
+    let select = [3u32, alphaAt, binary(m, 170, mask, 16), 16u32, offset]
+    op(m, 169, select[..])
+    let packed = load(m, 13, binary(m, 194, alphaAt, 18))
+    let shift = mul(m, binary(m, 199, alphaAt, 19), 24)
+    let a = binary(m, 199, binary(m, 194, packed, shift), byteMask)
+    let inv = binary(m, 130, full, a)
+    let redBlue = blend(m, fg, color, a, inv, rb)
+    let g = blend(m, fg, color, a, inv, green)
+    let shaded = binary(m, 197, redBlue, g)
+    jump(m, merge)
+    label(m, merge)
+    let resultPhi = [3u32, updated, color, body, shaded, shade]
+    op(m, 245, resultPhi[..])
+    jump(m, step)
+    label(m, step)
+    quad(m, 128, 3, next, idx, 17)
+    jump(m, loopId)
+    label(m, finish)
+    let dest = fresh(m)
+    let address = [9u32, dest, 14u32, 16u32, pixel]
+    op(m, 65, address[..])
+    pair(m, 62, dest, color)
+    word(m, 0x000100fdu32)
+    word(m, 0x00010038u32)
+    protocol.PutU32Le(m.code[..], 12, m.next + 1u32)
+    return m.size <= m.code.len
+}

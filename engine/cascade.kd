@@ -1,0 +1,162 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct CustomProperty {
+    name: [64]u8,
+    nameLen: usize,
+    value: [256]u8,
+    length: usize,
+    previous: usize,
+}
+
+var properties: [2048]CustomProperty
+
+var propertyCount: usize
+
+// A long universal rule or a selector list can repeat the same bytes
+// across the entire DOM. Bound that work independently of sheet size.
+var declarationBudget: usize
+
+var scope: [4096]usize
+
+func defineProperty(idx: usize, key: []u8, val: []u8) {
+    if propertyCount == properties.len || key.len > 64 || val.len > 256 {
+        return
+    }
+    let entry = &mut properties[propertyCount]
+    entry.nameLen = text.Put(entry.name[..], 0, key)
+    entry.length = text.Put(entry.value[..], 0, val)
+    entry.previous = scope[idx]
+    propertyCount += 1
+    scope[idx] = propertyCount
+}
+
+func lookupProperty(idx: usize, name: []u8) -> ?[]u8 {
+    var link = scope[idx]
+    while link > 0 {
+        let entry = &properties[link - 1]
+        if text.Equal(entry.name[..entry.nameLen], name) {
+            return some(entry.value[..entry.length])
+        }
+        link = entry.previous
+    }
+    return none
+}
+
+// Resolve references in shorthands as well as individual values. Cap
+// total substitutions per value, including fallbacks and circular aliases.
+func substitute(idx: usize, raw: []u8, mut out: []mut u8, budget: &mut usize) -> ?usize {
+    var pos: usize
+    var n: usize
+    while pos < raw.len {
+        let offset = text.Find(raw[pos..], b"var(")
+        let end = if offset.is_some() {
+            pos + offset.val
+        } else {
+            raw.len
+        }
+        if end - pos > out.len - n {
+            return none
+        }
+        n = text.Put(out, n, raw[pos..end])
+        if end == raw.len {
+            break
+        }
+        if *budget == 0 {
+            return none
+        }
+        * budget -= 1
+        let close = delimiter(raw, end + 4, 41, 41)
+        if close == raw.len {
+            return none
+        }
+        let args = raw[end + 4..close]
+        let comma = delimiter(args, 0, 44, 44)
+        let value = lookupProperty(idx, text.TrimAscii(args[..comma]))
+        if value.is_none() && comma == args.len {
+            return none
+        }
+        let resolved = if value.is_some() {
+            value.val
+        } else {
+            text.TrimAscii(args[comma + 1..])
+        }
+        let size = substitute(idx, resolved, out[n..], budget)
+        if size.is_none() {
+            return none
+        }
+        n += size.val
+        pos = close + 1
+    }
+    return some(n)
+}
+
+func declarations(doc: &mut Document, idx: i32, owner: i32, decls: []u8, custom: bool, important: bool) {
+    if decls.len > declarationBudget {
+        return
+    }
+    declarationBudget -= decls.len
+    var pos: usize
+    while pos < decls.len {
+        let semi = delimiter(decls, pos, 59, 59)
+        let part = text.TrimAscii(decls[pos..semi])
+        pos = semi + 1
+        if part.as_str().starts_with("--") != custom {
+            continue
+        }
+        let colon = text.FindByte(part, 58)
+        if colon.is_none() {
+            continue
+        }
+        let prop = text.TrimAscii(part[..colon.val])
+        var val = text.TrimAscii(part[colon.val + 1..])
+        let bang = text.FindByte(val, 33)
+        let priority = bang.is_some() && protocol.eqAsciiCI(text.TrimAscii(val[bang.val + 1..]), b"important")
+        if priority != important {
+            continue
+        }
+        if priority {
+            val = text.TrimAscii(val[..bang.val])
+        }
+        if custom {
+            defineProperty(idx as usize, prop, val)
+        } else if text.Find(val, b"var(").is_some() {
+            var buf: [512]u8
+            var budget = 16usize
+            let n = substitute(idx as usize, val, buf[..], &mut budget)
+            if n.is_some() {
+                applyProperty(doc, idx, owner, prop, text.TrimAscii(buf[..n.val]))
+            }
+        } else {
+            applyProperty(doc, idx, owner, prop, val)
+        }
+    }
+}
+
+func cascade(doc: &mut Document, idx: i32) {
+    var matched: [2048]usize
+    var count: usize
+    for i in 0..ruleCount {
+        let r = &rules[order[i]]
+        if matchSelector(doc, idx, sheet[r.start..r.end], &r.selector) {
+            matched[count] = order[i]
+            count += 1
+        }
+    }
+    let inlineStyle = GetAttr(doc, idx, b"style") ?? b""
+    // Complete the custom property cascade first. Then an earlier use
+    // can refer to a later definition on the same element.
+    for pass in 0..4 {
+        let custom = pass < 2
+        let important = pass == 1 || pass == 3
+        for i in 0..count {
+            let rule = &rules[matched[i]]
+            declarations(doc, idx, rule.owner, sheet[rule.body..rule.stop], custom, important)
+        }
+        declarations(doc, idx, 0, inlineStyle, custom, important)
+    }
+}

@@ -14,11 +14,13 @@ struct PageLoad {
     count: usize,
     active: usize,
     cursor: usize,
+    viewport: i32,
+    backgroundCursor: usize,
     pending: u8,
     node: i32,
 }
 
-func resourceKind(doc: &Document, node: i32) -> u8 {
+func resourceKind(doc: &Document, node: i32, viewport: i32) -> u8 {
     let tag = NodeTag(doc, node)
     if text.Equal(tag, b"img") {
         return protocol.IMAGE
@@ -31,7 +33,7 @@ func resourceKind(doc: &Document, node: i32) -> u8 {
     }
     if text.Equal(tag, b"link") && protocol.eqAsciiCI(GetAttr(doc, node, b"rel") ?? b"", b"stylesheet") {
         let medium = GetAttr(doc, node, b"media") ?? b"all"
-        if protocol.eqAsciiCI(medium, b"all") || protocol.eqAsciiCI(medium, b"screen") {
+        if medium.len == 0 || mediaMatches(medium, viewport) {
             return protocol.STYLE
         }
     }
@@ -62,15 +64,16 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         }
     } else if data.len == 0 {
         return
-    } else if load.pending == protocol.STYLE && data.len <= 65536 {
-        var off: u32
-        var length: u32
-        if poolAdd(doc, data, &mut off, &mut length) {
-            doc.nodes[load.node as usize].text_off = off
-            doc.nodes[load.node as usize].text_len = length
-        }
+    } else if load.pending == protocol.STYLE && data.len <= 262144 && data.len <= doc.sheets.len - doc.sheetBytes {
+        doc.nodes[load.node as usize].sheetStart = doc.sheetBytes
+        doc.nodes[load.node as usize].sheetSize = data.len
+        doc.sheetBytes = text.Put(doc.sheets[..], doc.sheetBytes, data)
     } else if load.pending == protocol.IMAGE {
-        let _decoded = DecodePng(doc, load.node, data) || DecodeJpeg(doc, load.node, data) || DecodeWebP(doc, load.node, data)
+        let decoded = DecodePng(doc, load.node, data) || DecodeJpeg(doc, load.node, data) || DecodeWebP(doc, load.node, data) || DecodeSvg(doc, load.node, data)
+        if decoded && load.backgroundCursor > 0 {
+            let nd = &mut doc.nodes[load.node as usize]
+            nd.imageKey = nd.backgroundKey
+        }
     } else if load.pending == protocol.SCRIPT {
         let _ran = EvalScript(st, doc, data)
         if st.fetchLen == 0 {
@@ -110,7 +113,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             continue
         }
         let node = i as i32
-        let kind = resourceKind(doc, node)
+        let kind = resourceKind(doc, node, load.viewport)
         if kind == 0 {
             continue
         }
@@ -153,7 +156,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             // Leave room for later styles and scripts on image-heavy pages.
             let pathEnd = text.FindByte(ref, 63) ?? ref.len
             let file = ref[..pathEnd].as_str()
-            if file.ends_with(".gif") || file.ends_with(".svg") || file.ends_with(".avif") {
+            if file.ends_with(".gif") || file.ends_with(".avif") {
                 continue
             }
         }
@@ -161,6 +164,12 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         load.pending = kind
         out[0] = kind
         return text.Put(out, 1, ref)
+    }
+    if load.baseLen > 0 {
+        let size = backgroundRequest(load, doc, out)
+        if size > 0 {
+            return size
+        }
     }
     st.loading = false
     return 0

@@ -63,7 +63,7 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     if name == "home" {
         assert(desk.count == 1 && url == "about:meo" && str.contains(page, "Listening for a signal"))
     } else if name == "iana" {
-        assert(url == "https://www.iana.org/" && str.contains(page, "Internet Assigned Numbers Authority"))
+        assert(url == "https://www.iana.org/" && str.contains(page, "Domain Names") && str.contains(page, "Root Zone Management"))
         frame()
     } else if name == "root-page" {
         assert(desk.panel == 1 && url == "https://www.iana.org/domains/root")
@@ -73,7 +73,7 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
         assert(desk.lens.scroll > 0)
     } else if name == "back-home" || name == "restored-site" || name == "web-done" {
         assert(desk.active == 0 && url == "https://www.iana.org/")
-        assert(str.contains(page, "Internet Assigned Numbers Authority"))
+        assert(str.contains(page, "Domain Names") && str.contains(page, "Number Resources"))
         if name == "web-done" {
             assert(desk.count == 1 && captured == 3)
             complete = true
@@ -81,6 +81,17 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     } else if name == "news" {
         assert(desk.active == 1 && desk.count == 2 && url == "https://news.ycombinator.com/")
         assert(str.contains(page, "Hacker News") && str.contains(page, "comments"))
+        // A valid Reader snapshot can coexist with a collapsed table.
+        // Require several usable headline targets in the first viewport.
+        var headlines: usize
+        for i in 0..desk.lens.count {
+            let item = &desk.lens.items[i]
+            if item.role.as_str() == "link" && item.w >= 150 && item.h > 0 && item.h <= 60 && item.x >= 0 && item.x + item.w <= 960 && item.y >= 0 && item.y + item.h <= 640 {
+                headlines += 1
+            }
+        }
+        assert(headlines >= 4)
+        println("PASS {} wide headline links visible", headlines)
         frame()
     } else if name == "signal" {
         assert(str.contains(page, "Signal received from Kuda"))

@@ -1,0 +1,110 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct Backdrop {
+    owner: i32,
+    requested: i32,
+    path: [1024]u8,
+    length: usize,
+}
+
+func backgroundKey(doc: &mut Document, owner: i32, val: []u8) -> usize {
+    if !val.as_str().starts_with("url(") {
+        return 0
+    }
+    let end = delimiter(val, 4, 41, 41)
+    if end == val.len {
+        return 0
+    }
+    var path = text.TrimAscii(val[4..end])
+    if path.len >= 2 && (path[0] == 34 || path[0] == 39) && path[0] == path[path.len - 1] {
+        path = path[1..path.len - 1]
+    }
+    if path.len == 0 || path.len > 1024 || path[0] == 35 || path.as_str().starts_with("data:") {
+        return 0
+    }
+    for i in 0..doc.backgroundCount {
+        let entry = &doc.backgrounds[i]
+        if entry.owner == owner && text.Equal(entry.path[..entry.length], path) {
+            return i + 1
+        }
+    }
+    if doc.backgroundCount >= doc.backgrounds.len {
+        return 0
+    }
+    let entry = &mut doc.backgrounds[doc.backgroundCount]
+    entry.owner = owner
+    entry.requested = 0
+    entry.length = text.Put(entry.path[..], 0, path)
+    doc.backgroundCount += 1
+    return doc.backgroundCount
+}
+
+func applyProperty(doc: &mut Document, idx: i32, owner: i32, prop: []u8, value: []u8) {
+    if protocol.eqAsciiCI(prop, b"background") || protocol.eqAsciiCI(prop, b"background-image") {
+        let key = backgroundKey(doc, owner, value)
+        doc.nodes[idx as usize].backgroundKey = key
+    }
+    applyValue(doc, idx, prop, value)
+}
+
+func visibleBox(doc: &Document, idx: i32) -> bool {
+    var p = idx
+    while p > 0 {
+        if doc.nodes[p as usize].display == DISP_NONE {
+            return false
+        }
+        p = doc.nodes[p as usize].parent
+    }
+    return p == 0
+}
+
+// Resolve only winning declarations, relative to the sheet that supplied
+// them. The supervisor independently checks the URL and total page budget.
+func backgroundRequest(load: &mut PageLoad, doc: &mut Document, mut out: []mut u8) -> usize {
+    if load.backgroundCursor == 0 {
+        ApplyStylesAt(doc, load.viewport)
+        load.backgroundCursor = 1
+    }
+    while load.backgroundCursor < doc.node_count {
+        let idx = load.backgroundCursor
+        load.backgroundCursor += 1
+        let node = &doc.nodes[idx]
+        if node.backgroundKey == 0 || text.Equal(NodeTag(doc, idx as i32), b"img") || !visibleBox(doc, idx as i32) {
+            continue
+        }
+        let entry = &doc.backgrounds[node.backgroundKey - 1]
+        if entry.requested > 0 {
+            let first = doc.nodes[entry.requested as usize]
+            if first.imageKey == node.backgroundKey {
+                doc.nodes[idx].imageOffset = first.imageOffset
+                doc.nodes[idx].samples = first.samples
+                doc.nodes[idx].imageKey = first.imageKey
+            }
+            continue
+        }
+        var base: [2048]u8
+        var source = load.base[..load.baseLen]
+        if entry.owner > 0 {
+            let ref = GetAttr(doc, entry.owner, b"href") ?? b""
+            let n = protocol.ResourceUrl(source, ref, base[..])
+            if n == 0 {
+                continue
+            }
+            source = base[..n]
+        }
+        let size = protocol.ResourceUrl(source, entry.path[..entry.length], out[1..])
+        if size > 0 {
+            doc.backgrounds[node.backgroundKey - 1].requested = idx as i32
+            load.pending = protocol.IMAGE
+            load.node = idx as i32
+            out[0] = protocol.IMAGE
+            return size + 1
+        }
+    }
+    return 0
+}

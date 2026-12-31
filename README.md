@@ -125,7 +125,8 @@ The default policy lets agents inspect the page and call `navigate`. Use `--allo
 
 Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and startup JSON requests against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. The network worker requires a 200 response with the matching media type and no content compression. It rejects redirects for these resources. A page can request up to 16 resources with a combined body limit of 1 MiB. Mèo stops starting requests after 15 seconds.
 
-- Linked stylesheets up to 64 KiB participate in the cascade alongside embedded styles. Use simple tag, class and ID selectors.
+- Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries.
+- Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
 - Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
 - The Kuda interpreter supports selectors, text and class changes, input and click listeners, template strings, simple functions, and list construction with `for…of` and `createElement`. Top-level `await fetch` reads a same-origin JSON object up to 4 KiB during startup.
 - Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules of 32 KiB each. Cycles, dynamic imports and general promise chains are unsupported.
@@ -253,7 +254,7 @@ Run this optional check in the extracted test directory. It contacts three publi
 
 The shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one.
 
-A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png` and `news.png`. It checks URLs and page content, so site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
+A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png` and `news.png`. It checks URLs, page content, visible headline links and the header and text pixels in the Go and Hacker News captures. Site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
 
 ### Emulate a Linux console with Kuda cells
 

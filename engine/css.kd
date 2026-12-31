@@ -1,20 +1,10 @@
-// meo.engine — CSS parser & cascade (tag, .class, #id, inline style,
-// colors, display block/flex/grid/none, padding, margin, gap, border).
+// CSS presentation hints, defaults and computed values.
 pkg meo.engine
 
 import (
     meo.protocol
     std.text
 )
-
-const MAX_RULES: usize = 128
-
-struct CssRule {
-    sel_buf: [64]u8,
-    sel_len: usize,
-    decl_buf: [512]u8,
-    decl_len: usize,
-}
 
 func hexNibble(c: u8) -> i32 {
     if c >= 48u8 && c <= 57u8 {
@@ -79,7 +69,7 @@ func ParseColor(raw: []u8) -> ?u32 {
     if protocol.eqAsciiCI(s, b"slate") {
         return some(0x000f172au32)
     }
-    return none
+    return functionalColor(s)
 }
 
 func parsePx(raw: []u8) -> i32 {
@@ -141,103 +131,117 @@ func parseGridCols(raw: []u8) -> u8 {
     return cols
 }
 
-func applyDecl(doc: &mut Document, idx: i32, decls: []u8) {
-    var pos: usize
-    while pos < decls.len {
-        var semi = pos
-        while semi < decls.len && decls[semi] != 59u8 {
-            semi += 1
-        }
-        let part = text.TrimAscii(decls[pos..semi])
-        pos = semi + 1
-        if part.len == 0 {
-            continue
-        }
-        var colon = part.len
-        for i in 0..part.len {
-            if part[i] == 58u8 {
-                colon = i
-                break
+func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
+    let node = &mut doc.nodes[idx as usize]
+    let em = protocol.FontSize(node.font_scale)
+    if protocol.eqAsciiCI(prop, b"fill") {
+        vectorFill(doc, idx, val)
+    } else if protocol.eqAsciiCI(prop, b"position") {
+        node.fixed = text.Equal(val, b"fixed")
+    } else if protocol.eqAsciiCI(prop, b"right") {
+        node.rightEdge = cssLength(val, em) == 0
+    } else if protocol.eqAsciiCI(prop, b"clip") {
+        node.clipped = text.Equal(val, b"rect(0 0 0 0)") || text.Equal(val, b"rect(0, 0, 0, 0)")
+    } else if protocol.eqAsciiCI(prop, b"transform") {
+        node.shift = 0
+        if val.len >= 12 && val.as_str().starts_with("translateX(") && val[val.len - 1] == 41 {
+            let amount = val[11..val.len - 1]
+            if text.Equal(amount, b"100%") {
+                node.shift = 1
+            } else if text.Equal(amount, b"-100%") {
+                node.shift = -1
             }
         }
-        if colon >= part.len {
-            continue
+    } else if protocol.eqAsciiCI(prop, b"flex") {
+        node.intrinsicFlex = text.Equal(val, b"none")
+    } else if protocol.eqAsciiCI(prop, b"align-items") {
+        node.centerItems = text.Equal(val, b"center")
+    } else if protocol.eqAsciiCI(prop, b"display") {
+        if protocol.eqAsciiCI(val, b"none") {
+            doc.nodes[idx as usize].display = DISP_NONE
+        } else if protocol.eqAsciiCI(val, b"flex") || protocol.eqAsciiCI(val, b"inline-flex") {
+            doc.nodes[idx as usize].display = DISP_FLEX
+        } else if protocol.eqAsciiCI(val, b"grid") {
+            doc.nodes[idx as usize].display = DISP_GRID
+            if doc.nodes[idx as usize].grid_cols == 0u8 {
+                doc.nodes[idx as usize].grid_cols = 2u8
+            }
+        } else if protocol.eqAsciiCI(val, b"inline") {
+            doc.nodes[idx as usize].display = DISP_INLINE
+        } else if protocol.eqAsciiCI(val, b"block") {
+            doc.nodes[idx as usize].display = DISP_BLOCK
         }
-        let prop = text.TrimAscii(part[0..colon])
-        let val = text.TrimAscii(part[colon + 1..part.len])
-        if protocol.eqAsciiCI(prop, b"display") {
-            if protocol.eqAsciiCI(val, b"none") {
-                doc.nodes[idx as usize].display = DISP_NONE
-            } else if protocol.eqAsciiCI(val, b"flex") {
-                doc.nodes[idx as usize].display = DISP_FLEX
-                doc.nodes[idx as usize].flex_row = true
-            } else if protocol.eqAsciiCI(val, b"grid") {
-                doc.nodes[idx as usize].display = DISP_GRID
-                if doc.nodes[idx as usize].grid_cols == 0u8 {
-                    doc.nodes[idx as usize].grid_cols = 2u8
-                }
-            } else if protocol.eqAsciiCI(val, b"inline") {
-                doc.nodes[idx as usize].display = DISP_INLINE
-            } else {
-                doc.nodes[idx as usize].display = DISP_BLOCK
-            }
-        } else if protocol.eqAsciiCI(prop, b"flex-direction") {
-            doc.nodes[idx as usize].flex_row = !protocol.eqAsciiCI(val, b"column")
-        } else if protocol.eqAsciiCI(prop, b"grid-template-columns") {
-            let cols = parseGridCols(val)
-            if cols > 0u8 {
-                doc.nodes[idx as usize].grid_cols = cols
-            }
-        } else if protocol.eqAsciiCI(prop, b"background") || protocol.eqAsciiCI(prop, b"background-color") {
-            let c = ParseColor(val)
-            if c.is_some() {
-                doc.nodes[idx as usize].bg = c.val
-                doc.nodes[idx as usize].has_bg = true
-            }
-        } else if protocol.eqAsciiCI(prop, b"color") {
-            let c = ParseColor(val)
-            if c.is_some() {
-                doc.nodes[idx as usize].fg = c.val
-            }
-        } else if protocol.eqAsciiCI(prop, b"border") {
-            doc.nodes[idx as usize].has_border = true
-            let hashOpt = text.FindByte(val, 35u8)
-            if hashOpt.is_some() {
-                let c = ParseColor(val[hashOpt.val..val.len])
-                if c.is_some() {
-                    doc.nodes[idx as usize].border_color = c.val
-                }
-            }
-        } else if protocol.eqAsciiCI(prop, b"border-color") {
-            let c = ParseColor(val)
+    } else if protocol.eqAsciiCI(prop, b"flex-direction") {
+        doc.nodes[idx as usize].flex_row = !protocol.eqAsciiCI(val, b"column")
+    } else if protocol.eqAsciiCI(prop, b"grid-template-columns") {
+        let cols = parseGridCols(val)
+        if cols > 0u8 {
+            doc.nodes[idx as usize].grid_cols = cols
+        }
+    } else if protocol.eqAsciiCI(prop, b"background") || protocol.eqAsciiCI(prop, b"background-color") {
+        let c = ParseColor(val)
+        if c.is_some() {
+            doc.nodes[idx as usize].bg = c.val
+            doc.nodes[idx as usize].has_bg = true
+        }
+    } else if protocol.eqAsciiCI(prop, b"color") {
+        let c = ParseColor(val)
+        if c.is_some() {
+            doc.nodes[idx as usize].fg = c.val
+        }
+    } else if protocol.eqAsciiCI(prop, b"border") {
+        node.has_border = !text.Equal(val, b"none") && !text.Equal(val, b"0") && !text.Equal(val, b"0px")
+        let hashOpt = text.FindByte(val, 35u8)
+        if hashOpt.is_some() {
+            let c = ParseColor(val[hashOpt.val..val.len])
             if c.is_some() {
                 doc.nodes[idx as usize].border_color = c.val
-                doc.nodes[idx as usize].has_border = true
             }
-        } else if protocol.eqAsciiCI(prop, b"padding") {
-            doc.nodes[idx as usize].pad = parsePx(val)
-        } else if protocol.eqAsciiCI(prop, b"margin") || protocol.eqAsciiCI(prop, b"margin-bottom") {
-            doc.nodes[idx as usize].margin = parsePx(val)
-        } else if protocol.eqAsciiCI(prop, b"gap") {
-            doc.nodes[idx as usize].gap = parsePx(val)
-        } else if protocol.eqAsciiCI(prop, b"width") {
-            doc.nodes[idx as usize].req_w = parsePx(val)
-        } else if protocol.eqAsciiCI(prop, b"height") {
-            doc.nodes[idx as usize].req_h = parsePx(val)
-        } else if protocol.eqAsciiCI(prop, b"font-size") {
-            let px = parsePx(val)
-            doc.nodes[idx as usize].font_scale = if px >= 56i32 {
+        }
+    } else if protocol.eqAsciiCI(prop, b"border-color") {
+        let c = ParseColor(val)
+        if c.is_some() {
+            doc.nodes[idx as usize].border_color = c.val
+            doc.nodes[idx as usize].has_border = true
+        }
+    } else if prop.as_str().starts_with("padding") || prop.as_str().starts_with("margin") {
+        spacing(node, prop, val, em)
+    } else if protocol.eqAsciiCI(prop, b"text-decoration") || protocol.eqAsciiCI(prop, b"text-decoration-line") {
+        node.underline = text.Find(val, b"underline").is_some()
+    } else if protocol.eqAsciiCI(prop, b"gap") {
+        let px = cssLength(val, em)
+        if px >= 0 {
+            node.gap = px
+        }
+    } else if protocol.eqAsciiCI(prop, b"width") {
+        node.req_w = widthRequest(val, em)
+    } else if protocol.eqAsciiCI(prop, b"min-width") {
+        node.minWidth = widthRequest(val, em)
+    } else if protocol.eqAsciiCI(prop, b"max-width") {
+        node.maxWidth = widthRequest(val, em)
+    } else if protocol.eqAsciiCI(prop, b"height") {
+        node.req_h = cssLength(val, em)
+    } else if protocol.eqAsciiCI(prop, b"font-size") {
+        let parent = doc.nodes[node.parent as usize].font_scale
+        let base = protocol.FontSize(parent)
+        let px = resolveWidth(widthRequest(val, base), base)
+        if px > 0 {
+            node.font_scale = if px >= 48 {
                 4u8
-            } else if px >= 40i32 {
+            } else if px >= 28 {
                 3u8
-            } else if px >= 24i32 {
+            } else if px >= 19 {
                 2u8
+            } else if px <= 11 {
+                6u8
+            } else if px <= 14 {
+                5u8
             } else {
                 1u8
             }
-        } else if protocol.eqAsciiCI(prop, b"font-weight") {
-            doc.nodes[idx as usize].bold = protocol.eqAsciiCI(val, b"bold") || parsePx(val) >= 600i32
         }
+    } else if protocol.eqAsciiCI(prop, b"font-weight") {
+        node.bold = protocol.eqAsciiCI(val, b"bold") || parsePx(val) >= 600i32
     }
 }
 
@@ -258,76 +262,15 @@ func hasClass(clsAttr: []u8, want: []u8) -> bool {
     return false
 }
 
-func selectorMatches(doc: &Document, idx: i32, sel: []u8) -> bool {
-    let s = text.TrimAscii(sel)
-    if s.len == 0 {
-        return false
-    }
-    if s[0] == 46u8 {
-        let cls = GetAttr(doc, idx, b"class")
-        return cls.is_some() && hasClass(cls.val, s[1..s.len])
-    }
-    if s[0] == 35u8 {
-        let id = GetAttr(doc, idx, b"id")
-        return id.is_some() && text.Equal(id.val, s[1..s.len])
-    }
-    return protocol.eqAsciiCI(NodeTag(doc, idx), s)
-}
-
-func parseStylesheet(css: []u8, rules: &mut [128]CssRule, count: &mut usize) {
-    var i: usize
-    while i < css.len && *count < MAX_RULES {
-        if css[i] <= 32 {
-            i += 1
-            continue
-        }
-        if css[i..].as_str().starts_with("/*") {
-            let end = text.Find(css[i + 2..], b"*/")
-            if end.is_none() {
-                break
-            }
-            i += 4 + end.val
-            continue
-        }
-        let openOpt = text.FindByte(css[i..css.len], 123u8)
-        if openOpt.is_none() {
-            break
-        }
-        let open = i + openOpt.val
-        let closeOpt = text.FindByte(css[open + 1..css.len], 125u8)
-        if closeOpt.is_none() {
-            break
-        }
-        let close = open + 1 + closeOpt.val
-        let selList = text.TrimAscii(css[i..open])
-        let body = text.TrimAscii(css[open + 1..close])
-        // Split comma-separated selectors.
-        var sp: usize
-        while sp < selList.len && *count < MAX_RULES {
-            var comma = sp
-            while comma < selList.len && selList[comma] != 44u8 {
-                comma += 1
-            }
-            let one = text.TrimAscii(selList[sp..comma])
-            sp = comma + 1
-            if one.len > 0 && one.len <= 64 && body.len <= 512 {
-                let slot = *count
-                rules[slot].sel_len = text.Put(rules[slot].sel_buf[..], 0, one)
-                rules[slot].decl_len = text.Put(rules[slot].decl_buf[..], 0, body)
-                * count += 1
-            }
-        }
-        i = close + 1
-    }
-}
-
-func applyUADefaults(doc: &mut Document, idx: i32) {
+func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
     let tag = NodeTag(doc, idx)
     if text.Equal(tag, b"head") || text.Equal(tag, b"style") || text.Equal(tag, b"script") || text.Equal(tag, b"title") || text.Equal(tag, b"meta") || text.Equal(tag, b"link") {
         doc.nodes[idx as usize].display = DISP_NONE
         return
     }
-    if text.Equal(tag, b"body") {
+    if text.Equal(tag, b"body") && linked {
+        doc.nodes[idx as usize].margin = 8
+    } else if text.Equal(tag, b"body") {
         doc.nodes[idx as usize].pad = 24i32
         doc.nodes[idx as usize].fg = 0x00e2e8f0u32
         doc.nodes[idx as usize].bg = 0x000b1120u32
@@ -358,17 +301,28 @@ func applyUADefaults(doc: &mut Document, idx: i32) {
         doc.nodes[idx as usize].pad = 6i32
         doc.nodes[idx as usize].margin = 4i32
     } else if text.Equal(tag, b"a") {
-        doc.nodes[idx as usize].fg = 0x0038bdf8u32
+        doc.nodes[idx as usize].fg = if linked {
+            0x000000eeu32
+        } else {
+            0x0038bdf8u32
+        }
+        doc.nodes[idx as usize].underline = true
         doc.nodes[idx as usize].display = DISP_INLINE
-    } else if text.Equal(tag, b"span") || text.Equal(tag, b"strong") || text.Equal(tag, b"em") || text.Equal(tag, b"code") {
+    } else if text.Equal(tag, b"b") || text.Equal(tag, b"i") || text.Equal(tag, b"small") || text.Equal(tag, b"span") || text.Equal(tag, b"strong") || text.Equal(tag, b"em") || text.Equal(tag, b"code") {
         doc.nodes[idx as usize].display = DISP_INLINE
-        if text.Equal(tag, b"strong") {
+        if text.Equal(tag, b"b") || text.Equal(tag, b"strong") {
             doc.nodes[idx as usize].bold = true
         }
     } else if text.Equal(tag, b"tr") {
         doc.nodes[idx as usize].display = DISP_FLEX
         doc.nodes[idx as usize].flex_row = true
-        doc.nodes[idx as usize].gap = 8i32
+        var parent = doc.nodes[idx as usize].parent
+        while parent > 0 && !text.Equal(NodeTag(doc, parent), b"table") {
+            parent = doc.nodes[parent as usize].parent
+        }
+        if parent > 0 {
+            doc.nodes[idx as usize].gap = parsePx(GetAttr(doc, parent, b"cellspacing") ?? b"8")
+        }
     } else if text.Equal(tag, b"td") || text.Equal(tag, b"th") {
         doc.nodes[idx as usize].pad = 6i32
         doc.nodes[idx as usize].border_color = 0x00334155u32
@@ -376,6 +330,7 @@ func applyUADefaults(doc: &mut Document, idx: i32) {
         var parent = doc.nodes[idx as usize].parent
         while parent >= 0 {
             if text.Equal(NodeTag(doc, parent), b"table") {
+                doc.nodes[idx as usize].pad = parsePx(GetAttr(doc, parent, b"cellpadding") ?? b"6")
                 let border = GetAttr(doc, parent, b"border")
                 if border.is_some() && text.Equal(border.val, b"0") {
                     doc.nodes[idx as usize].has_border = false
@@ -391,76 +346,91 @@ func applyUADefaults(doc: &mut Document, idx: i32) {
 }
 
 func ApplyStyles(doc: &mut Document) {
-    var rules: [128]CssRule
-    var ruleCount: usize
-    // Keep linked and embedded sheets in document order.
-    for i in 1..doc.node_count {
-        if doc.nodes[i].kind == NODE_ELEM && text.Equal(NodeTag(doc, i as i32), b"link") {
-            parseStylesheet(NodeText(doc, i as i32), &mut rules, &mut ruleCount)
-        }
-        if doc.nodes[i].kind == NODE_ELEM && text.Equal(NodeTag(doc, i as i32), b"style") {
-            var c = doc.nodes[i].first_child
-            while c >= 0i32 {
-                if doc.nodes[c as usize].kind == NODE_TEXT {
-                    parseStylesheet(NodeText(doc, c), &mut rules, &mut ruleCount)
-                }
-                c = doc.nodes[c as usize].next_sibling
-            }
-        }
+    ApplyStylesAt(doc, 960)
+}
+
+func ApplyStylesAt(doc: &mut Document, width: i32) {
+    let linked = collectSheets(doc, width)
+    propertyCount = 0
+    declarationBudget = 33554432
+    for i in 0..doc.node_count {
+        scope[i] = 0
     }
-    // Stable order within each supported selector class. Apply less
-    // specific declarations first so unrelated properties still cascade.
-    var order: [128]usize
-    var count: usize
-    for rank in 0..3 {
-        for r in 0..ruleCount {
-            let c = rules[r].sel_buf[0]
-            let priority: usize = if c == 35u8 {
-                2
-            } else if c == 46u8 {
-                1
-            } else {
-                0
-            }
-            if rank == priority {
-                order[count] = r
-                count += 1
-            }
-        }
+    doc.nodes[0].bg = if linked {
+        0xffffffu32
+    } else {
+        0x0b1120u32
     }
-    // Apply UA defaults, stylesheet rules, and inline style="..." with inheritance for fg.
     for i in 1..doc.node_count {
-        if doc.nodes[i].kind != NODE_ELEM {
+        let node = &mut doc.nodes[i]
+        if node.kind != NODE_ELEM || node.parent < 0 {
             continue
         }
-        doc.nodes[i].display = DISP_BLOCK
-        doc.nodes[i].has_bg = false
-        doc.nodes[i].has_border = false
-        doc.nodes[i].pad = 0i32
-        doc.nodes[i].margin = 0i32
-        doc.nodes[i].gap = 0i32
-        doc.nodes[i].req_h = 0i32
-        doc.nodes[i].req_w = 0i32
-        doc.nodes[i].grid_cols = 0u8
-        let parentIdx = doc.nodes[i].parent
-        if parentIdx >= 0i32 {
-            let pidx = parentIdx as usize
-            doc.nodes[i].fg = doc.nodes[pidx].fg
-            doc.nodes[i].font_scale = doc.nodes[pidx].font_scale
-            doc.nodes[i].bold = doc.nodes[pidx].bold
+        let parent = doc.nodes[node.parent as usize]
+        scope[i] = scope[node.parent as usize]
+        node.display = DISP_BLOCK
+        node.has_bg = false
+        node.has_border = false
+        node.border_color = 0xcbd5e1
+        node.pad = 0
+        node.margin = 0
+        node.gap = 0
+        node.req_h = 0
+        node.req_w = 0
+        node.grid_cols = 0
+        node.minWidth = 0
+        node.maxWidth = 0
+        node.centerBox = false
+        node.clipped = false
+        node.fixed = false
+        node.shift = 0
+        node.centerItems = false
+        node.intrinsicFlex = false
+        node.rightEdge = false
+        node.backgroundKey = 0
+        node.skipFill = parent.skipFill
+        node.flex_row = true
+        node.fg = parent.fg
+        node.font_scale = parent.font_scale
+        node.bold = parent.bold
+        node.underline = parent.underline
+        let idx = i as i32
+        applyUADefaults(doc, idx, linked)
+        node.padTop = node.pad
+        node.padRight = node.pad
+        node.padBottom = node.pad
+        node.marginTop = node.margin
+        node.marginRight = node.margin
+        node.marginBottom = node.margin
+        let tag = NodeTag(doc, idx)
+        node.ariaHidden = protocol.eqAsciiCI(GetAttr(doc, idx, b"aria-hidden") ?? b"", b"true")
+        // Provide the conventional disclosure glyph when the optional
+        // Material Icons ligature font is unavailable.
+        node.disclosure = node.ariaHidden && node.first_child > 0 && node.first_child == node.last_child && hasClass(GetAttr(doc, idx, b"class") ?? b"", b"material-icons") && text.Equal(NodeText(doc, node.first_child), b"arrow_drop_down")
+        if text.Equal(tag, b"table") || text.Equal(tag, b"td") || text.Equal(tag, b"th") || text.Equal(tag, b"img") {
+            node.req_w = widthRequest(GetAttr(doc, idx, b"width") ?? b"", 16)
+            node.req_h = parsePx(GetAttr(doc, idx, b"height") ?? b"")
+            node.centerBox = text.Equal(NodeTag(doc, node.parent), b"center")
         }
-        applyUADefaults(doc, i as i32)
-        for k in 0..count {
-            let r = order[k]
-            let sel = rules[r].sel_buf[0..rules[r].sel_len]
-            if selectorMatches(doc, i as i32, sel) {
-                let decl = rules[r].decl_buf[0..rules[r].decl_len]
-                applyDecl(doc, i as i32, decl)
+        let fill = GetAttr(doc, idx, b"fill")
+        if fill.is_some() {
+            vectorFill(doc, idx, fill.val)
+        }
+        let color = GetAttr(doc, idx, b"bgcolor")
+        if color.is_some() {
+            applyValue(doc, idx, b"background", color.val)
+        }
+        if GetAttr(doc, idx, b"hidden").is_some() || text.Equal(tag, b"template") {
+            node.display = DISP_NONE
+        }
+        cascade(doc, idx)
+        if node.clipped || (node.fixed && ((node.rightEdge && node.shift == 1) || (!node.rightEdge && node.shift == -1))) {
+            node.display = DISP_NONE
+        }
+        if text.Equal(tag, b"html") || text.Equal(tag, b"body") {
+            if node.has_bg {
+                doc.nodes[0].bg = node.bg
             }
-        }
-        let inlineStyle = GetAttr(doc, i as i32, b"style")
-        if inlineStyle.is_some() {
-            applyDecl(doc, i as i32, inlineStyle.val)
         }
     }
 }

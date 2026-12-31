@@ -241,7 +241,7 @@ func accepts(kind: u8, raw: []u8) -> bool {
     }
     return match kind {
         protocol.STYLE => protocol.eqAsciiCI(mime, b"text/css"),
-        protocol.IMAGE => protocol.eqAsciiCI(mime, b"image/png") || protocol.eqAsciiCI(mime, b"image/jpeg") || protocol.eqAsciiCI(mime, b"image/webp"),
+        protocol.IMAGE => protocol.eqAsciiCI(mime, b"image/png") || protocol.eqAsciiCI(mime, b"image/jpeg") || protocol.eqAsciiCI(mime, b"image/webp") || protocol.eqAsciiCI(mime, b"image/svg+xml"),
         protocol.SCRIPT => protocol.eqAsciiCI(mime, b"application/javascript") || protocol.eqAsciiCI(mime, b"text/javascript"),
         protocol.JSON_DATA => protocol.eqAsciiCI(mime, b"application/json"),
         _ => false,

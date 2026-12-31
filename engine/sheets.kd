@@ -1,0 +1,236 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct CssRule {
+    selector: Selector,
+    owner: i32,
+    start: usize,
+    end: usize,
+    body: usize,
+    stop: usize,
+}
+
+// One page per origin cell. Rebuild these indexes from the live DOM on
+// each cascade. No borrowed slices survive a call to ApplyStylesAt.
+var sheet: [786432]u8
+
+var rules: [2048]CssRule
+
+var order: [2048]usize
+
+var ruleCount: usize
+
+func mediaFeature(raw: []u8, width: i32) -> bool {
+    let s = text.TrimAscii(raw)
+    let colon = text.FindByte(s, 58)
+    if colon.is_some() {
+        let key = text.TrimAscii(s[..colon.val])
+        let val = text.TrimAscii(s[colon.val + 1..])
+        if protocol.eqAsciiCI(key, b"prefers-color-scheme") {
+            return protocol.eqAsciiCI(val, b"light")
+        }
+        let px = cssLength(val, 16)
+        if px < 0 {
+            return false
+        }
+        return (protocol.eqAsciiCI(key, b"max-width") && width <= px) || (protocol.eqAsciiCI(key, b"min-width") && width >= px) || (protocol.eqAsciiCI(key, b"width") && width == px)
+    }
+    if !s.as_str().starts_with("width") {
+        return false
+    }
+    var i = skipSpaces(s, 5)
+    if i == s.len {
+        return false
+    }
+    let op = s[i]
+    i += 1
+    let inclusive = i < s.len && s[i] == 61
+    if inclusive {
+        i += 1
+    }
+    let px = cssLength(s[i..], 16)
+    return px >= 0 && ((op == 60 && width < px) || (op == 62 && width > px) || ((inclusive || op == 61) && width == px))
+}
+
+func screenQuery(s: []u8, width: i32) -> bool {
+    var pos = skipSpaces(s, 0)
+    var matched = false
+    while pos < s.len {
+        if s[pos] == 40 {
+            let close = text.FindByte(s[pos..], 41)
+            if close.is_none() || !mediaFeature(s[pos + 1..pos + close.val], width) {
+                return false
+            }
+            matched = true
+            pos += close.val + 1
+        } else {
+            let start = pos
+            while pos < s.len && !isWs(s[pos]) && s[pos] != 40 {
+                pos += 1
+            }
+            let token = s[start..pos]
+            if protocol.eqAsciiCI(token, b"all") || protocol.eqAsciiCI(token, b"screen") {
+                matched = true
+            } else if !protocol.eqAsciiCI(token, b"and") && !protocol.eqAsciiCI(token, b"only") {
+                return false
+            }
+        }
+        pos = skipSpaces(s, pos)
+    }
+    return matched
+}
+
+func mediaMatches(s: []u8, width: i32) -> bool {
+    var pos: usize
+    while pos < s.len {
+        let end = pos + (text.FindByte(s[pos..], 44) ?? (s.len - pos))
+        if screenQuery(s[pos..end], width) {
+            return true
+        }
+        pos = end + 1
+    }
+    return false
+}
+
+// Find a delimiter outside strings, functions, attributes and nested blocks.
+func delimiter(s: []u8, start: usize, a: u8, b: u8) -> usize {
+    var quote: u8
+    var depth: usize
+    var i = start
+    while i < s.len {
+        let ch = s[i]
+        if ch == 92 {
+            i += 2
+            continue
+        }
+        if quote != 0 {
+            if ch == quote {
+                quote = 0
+            }
+        } else if ch == 34 || ch == 39 {
+            quote = ch
+        } else if depth == 0 && (ch == a || ch == b) {
+            return i
+        } else if ch == 40 || ch == 91 || ch == 123 {
+            depth += 1
+        } else if depth > 0 && (ch == 41 || ch == 93 || ch == 125) {
+            depth -= 1
+        }
+        i += 1
+    }
+    return s.len
+}
+
+func parseRules(owner: i32, start: usize, end: usize, width: i32, depth: usize) {
+    let css = sheet[..end]
+    var pos = skipSpaces(css, start)
+    while pos < end && ruleCount < rules.len {
+        let open = delimiter(css, pos, 123, 59)
+        if open == end {
+            break
+        }
+        if css[open] == 59 {
+            pos = skipSpaces(css, open + 1)
+            continue
+        }
+        let close = delimiter(css, open + 1, 125, 125)
+        if close == end {
+            break
+        }
+        if css[pos] == 64 {
+            let at = css[pos..open]
+            if depth < 8 && at.as_str().starts_with("@media") && mediaMatches(at[6..], width) {
+                parseRules(owner, open + 1, close, width, depth + 1)
+            }
+        } else {
+            while pos < open && ruleCount < rules.len {
+                let comma = delimiter(css[..open], pos, 44, 44)
+                var sel: Selector
+                if comma - pos <= 256 && compileSelector(css[pos..comma], &mut sel) {
+                    rules[ruleCount] = CssRule.{ owner: owner, selector: sel, start: pos, end: comma, body: open + 1, stop: close }
+                    var rank = ruleCount
+                    while rank > 0 && rules[order[rank - 1]].selector.specificity > sel.specificity {
+                        order[rank] = order[rank - 1]
+                        rank -= 1
+                    }
+                    order[rank] = ruleCount
+                    ruleCount += 1
+                }
+                pos = comma + 1
+            }
+        }
+        pos = skipSpaces(css, close + 1)
+    }
+}
+
+func addSheet(owner: i32, src: []u8, start: usize, width: i32) -> usize {
+    if src.len > sheet.len - start {
+        return start
+    }
+    var quote: u8
+    var i: usize
+    var end = start
+    while i < src.len {
+        let ch = src[i]
+        if quote != 0 {
+            if ch == 92 && i + 1 < src.len {
+                sheet[end] = ch
+                end += 1
+                i += 1
+            } else if ch == quote {
+                quote = 0
+            }
+        } else if ch == 34 || ch == 39 {
+            quote = ch
+        } else if ch == 47 && i + 1 < src.len && src[i + 1] == 42 {
+            let stop = text.Find(src[i + 2..], b"*/")
+            if stop.is_none() {
+                break
+            }
+            i += stop.val + 4
+            continue
+        }
+        sheet[end] = src[i]
+        end += 1
+        i += 1
+    }
+    parseRules(owner, start, end, width, 0)
+    return end
+}
+
+func collectSheets(doc: &Document, width: i32) -> bool {
+    ruleCount = 0
+    var end: usize
+    var linked = false
+    for i in 1..doc.node_count {
+        let nd = &doc.nodes[i]
+        if nd.kind != NODE_ELEM {
+            continue
+        }
+        let tag = NodeTag(doc, i as i32)
+        if !text.Equal(tag, b"link") && !text.Equal(tag, b"style") {
+            continue
+        }
+        let media = GetAttr(doc, i as i32, b"media") ?? b""
+        if media.len > 0 && !mediaMatches(media, width) {
+            continue
+        }
+        if nd.sheetSize > 0 {
+            end = addSheet(i as i32, doc.sheets[nd.sheetStart..nd.sheetStart + nd.sheetSize], end, width)
+            linked = true
+        } else if text.Equal(tag, b"style") {
+            var c = nd.first_child
+            while c >= 0 {
+                if doc.nodes[c as usize].kind == NODE_TEXT {
+                    end = addSheet(0, NodeText(doc, c), end, width)
+                }
+                c = doc.nodes[c as usize].next_sibling
+            }
+        }
+    }
+    return linked
+}

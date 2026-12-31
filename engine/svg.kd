@@ -1,0 +1,179 @@
+pkg meo.engine
+
+import std.text
+
+// This tree is never attached to the page. It has no script state, no
+// resource loader and no event handlers. Only retained pixels cross over.
+var vectorDoc: Document
+
+func vectorFill(doc: &mut Document, idx: i32, value: []u8) {
+    var color = ParseColor(value)
+    if value.as_str().starts_with("url(#") && value[value.len - 1] == 41 {
+        // Approximate local paint servers with the first color stop.
+        let id = FindById(doc, value[5..value.len - 1])
+        if id > 0 {
+            var child = doc.nodes[id as usize].first_child
+            while child > 0 {
+                if text.Equal(NodeTag(doc, child), b"stop") {
+                    let style = GetAttr(doc, child, b"style") ?? b""
+                    let hash = text.FindByte(style, 35)
+                    if hash.is_some() {
+                        let token = style[hash.val..]
+                        color = ParseColor(token[..text.FindByte(token, 59) ?? token.len])
+                    } else {
+                        color = ParseColor(GetAttr(doc, child, b"stop-color") ?? b"")
+                    }
+                    break
+                }
+                child = doc.nodes[child as usize].next_sibling
+            }
+        }
+    }
+    if color.is_some() {
+        doc.nodes[idx as usize].skipFill = false
+        doc.nodes[idx as usize].fg = color.val
+    } else if text.Equal(value, b"none") {
+        doc.nodes[idx as usize].skipFill = true
+    }
+}
+
+func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize) -> bool {
+    let node = &vectorDoc.nodes[idx as usize]
+    if node.display == DISP_NONE || node.kind != NODE_ELEM {
+        return true
+    }
+    let tag = NodeTag(&vectorDoc, idx)
+    if !text.Equal(tag, b"svg") && !text.Equal(tag, b"g") && !text.Equal(tag, b"path") {
+        return true
+    }
+    let oldLeft = r.left
+    let oldTop = r.top
+    let transform = GetAttr(&vectorDoc, idx, b"transform") ?? b""
+    if transform.len > 0 {
+        if !transform.as_str().starts_with("translate(") {
+            return false
+        }
+        var pos = 10usize
+        let x = coordinate(transform, &mut pos)
+        let y = coordinate(transform, &mut pos) ?? 0.0
+        if x.is_none() || pos + 1 != transform.len || transform[pos] != 41 {
+            return false
+        }
+        r.left -= x.val
+        r.top -= y
+    }
+    let rule = GetAttr(&vectorDoc, idx, b"fill-rule")
+    let evenOdd = if rule.is_some() {
+        text.Equal(rule.val, b"evenodd")
+    } else {
+        parity
+    }
+    if text.Equal(tag, b"path") && !node.skipFill {
+        let path = GetAttr(&vectorDoc, idx, b"d") ?? b""
+        if !fillPath(r, path, node.fg, evenOdd) {
+            return false
+        }
+        * drawn += 1
+    }
+    var c = node.first_child
+    while c >= 0 {
+        if !vectorShapes(r, c, evenOdd, drawn) {
+            return false
+        }
+        c = vectorDoc.nodes[c as usize].next_sibling
+    }
+    r.left = oldLeft
+    r.top = oldTop
+    return true
+}
+
+// Average the four coverage samples in premultiplied space, then store
+// straight RGBA for the compositor. The scan converter emits opaque fills.
+func reduceVector(width: usize, height: usize) {
+    for y in 0..height {
+        for x in 0..width {
+            var count: u32
+            var red: u32
+            var green: u32
+            var blue: u32
+            for j in 0..2 {
+                for i in 0..2 {
+                    let sample = canvas[(2 * y + j) * 2 * width + 2 * x + i]
+                    if sample != 0 {
+                        count += 1
+                        red += (sample >> 16u32) & 255u32
+                        green += (sample >> 8u32) & 255u32
+                        blue += sample & 255u32
+                    }
+                }
+            }
+            var color: u32
+            if count > 0 {
+                color = (((count * 255 + 2) / 4) << 24u32) | ((red / count) << 16u32) | ((green / count) << 8u32) | (blue / count)
+            }
+            canvas[y * width + x] = color
+        }
+    }
+}
+
+func DecodeSvg(doc: &mut Document, node: i32, data: []u8) -> bool {
+    guard data.len <= 131072 && text.Find(data, b"<svg").is_some() else {
+        return false
+    }
+    ParseHtml(&mut vectorDoc, data)
+    let root = vectorDoc.nodes[0].first_child
+    if root <= 0 || !text.Equal(NodeTag(&vectorDoc, root), b"svg") || vectorDoc.node_count > 1024 {
+        return false
+    }
+    let box = GetAttr(&vectorDoc, root, b"viewbox") ?? b""
+    var w = svgLength(&vectorDoc, root, b"width")
+    var h = svgLength(&vectorDoc, root, b"height")
+    var bounds: [4]f64
+    if box.len > 0 {
+        var pos: usize
+        for i in 0..4 {
+            let v = coordinate(box, &mut pos)
+            if v.is_none() {
+                return false
+            }
+            bounds[i] = v.val
+        }
+        if w == 0 || h == 0 {
+            w = (bounds[2] + 0.5) as i32
+            h = (bounds[3] + 0.5) as i32
+        }
+    } else {
+        bounds[2] = w as f64
+        bounds[3] = h as f64
+    }
+    guard w > 0 && h > 0 && bounds[2] > 0.0 && bounds[3] > 0.0 else {
+        return false
+    }
+    var width = w as usize
+    var height = h as usize
+    while width > 256 || height > 256 || width * height > MaxSamples {
+        if width > 1 {
+            width = width * 9 / 10
+        }
+        if height > 1 {
+            height = height * 9 / 10
+        }
+    }
+    var raster = PathRaster.{ left: bounds[0], top: bounds[1], sx: width as f64 * 2.0 / bounds[2], sy: height as f64 * 2.0 / bounds[3], width: 2 * width, height: 2 * height, remaining: 4194304 }
+    for i in 0..raster.width * raster.height {
+        canvas[i] = 0
+    }
+    vectorDoc.nodes[0].fg = 0
+    ApplyStylesAt(&mut vectorDoc, w)
+    var drawn: usize
+    guard vectorShapes(&mut raster, root, false, &mut drawn) && drawn > 0 else {
+        return false
+    }
+    reduceVector(width, height)
+    guard retainImage(doc, node, width, height) else {
+        return false
+    }
+    doc.nodes[node as usize].imageWidth = w
+    doc.nodes[node as usize].imageHeight = h
+    return true
+}

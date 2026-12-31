@@ -78,7 +78,7 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
         return
     }
     let nd = doc.nodes[idx as usize]
-    if nd.display == DISP_NONE {
+    if nd.display == DISP_NONE || nd.ariaHidden {
         return
     }
     var nextDepth = depth
@@ -106,7 +106,7 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
                     nameLen = text.Put(nameBuf[..], 0, ph.val)
                 }
             } else if text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"p") || text.Equal(tag, b"th") || text.Equal(tag, b"td") || text.Equal(tag, b"li") {
-                nameLen = CollectText(doc, idx, nameBuf[..], 0)
+                nameLen = collectLabel(doc, idx, nameBuf[..], 0, true)
             }
             let valAttr = GetAttr(doc, idx, b"value")
             let hrefAttr = GetAttr(doc, idx, b"href")
@@ -191,7 +191,7 @@ func FocusNext(g: &AXGraph) -> u32 {
 func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
     var p = at
     let nd = doc.nodes[idx as usize]
-    if nd.display == DISP_NONE || p + 64 >= out.len {
+    if nd.display == DISP_NONE || nd.ariaHidden || p + 64 >= out.len {
         return p
     }
     if nd.kind == NODE_ELEM {

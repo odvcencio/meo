@@ -27,13 +27,19 @@ const page = """
 
 const style = """
 /* External theme */
-body { background: #102c40; color: #f1f6f5; padding: 24px; }
+:root { --theme: #102c40; --success: #11675b; }
+body { background: var(--theme); color: #f1f6f5; margin: 0; padding: 1.5rem; }
 h1 { color: #ffe4bb; }
 .stop { background: #164559; color: #ffdfaf; padding: 8px; margin: 4px; }
 .extra { background: #164559; color: #ffffff; width: 150px; }
 #stops, #options { display: flex; gap: 8px; }
 button { background: #fcb379; color: #112c40; width: 180px; padding: 10px; }
-.ready { background: #11675b; color: #ffffff; padding: 12px; }
+@media screen and (min-width: 48rem) {
+    body > p.ready { background: var(--success); color: #ffffff; padding: 12px; }
+}
+@media (width < 768px) {
+    body > p.ready { background: #ff0000; }
+}
 """
 
 const app = """

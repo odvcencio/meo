@@ -21,6 +21,8 @@ struct Module {
 
 func BeginLoad(load: &mut PageLoad, base: []u8) {
     load.cursor = 1
+    load.backgroundCursor = 0
+    load.viewport = 960
     load.pending = 0
     load.active = 0
     load.count = 0

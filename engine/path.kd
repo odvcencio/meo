@@ -1,0 +1,247 @@
+pkg meo.engine
+
+// Paths are work-bounded independently of the image byte and pixel limits.
+// Each scan line records edge crossings in increasing x order, including
+// their direction for the nonzero winding rule.
+struct PathRaster {
+    left: f64,
+    top: f64,
+    sx: f64,
+    sy: f64,
+    width: usize,
+    height: usize,
+    remaining: usize,
+}
+
+struct Crossing {
+    x: f64,
+    direction: i32,
+}
+
+var crossings: [512][128]Crossing
+
+var counts: [512]usize
+
+func pathSpace(s: []u8, pos: &mut usize) {
+    while *pos < s.len && (isWs(s[*pos]) || s[*pos] == 44) {
+        *pos += 1
+    }
+}
+
+func coordinate(s: []u8, pos: &mut usize) -> ?f64 {
+    pathSpace(s, pos)
+    let negative = *pos < s.len && s[*pos] == 45
+    if negative || (*pos < s.len && s[*pos] == 43) {
+        *pos += 1
+    }
+    let n = numeric(s, pos)
+    if n < 0 {
+        return none
+    }
+    let v = n as f64 / 1000.0
+    return some(if negative {
+        -v
+    } else {
+        v
+    })
+}
+
+func pathEdge(r: &mut PathRaster, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    if r.remaining < r.height {
+        return false
+    }
+    r.remaining -= r.height
+    if ay == by {
+        return true
+    }
+    let direction = if ay < by {
+        1i32
+    } else {
+        -1i32
+    }
+    for y in 0..r.height {
+        let scan = r.top + (y as f64 + 0.5) / r.sy
+        if (ay > scan) == (by > scan) {
+            continue
+        }
+        let x = (ax + (scan - ay) * (bx - ax) / (by - ay) - r.left) * r.sx
+        var i = counts[y]
+        if i == crossings[y].len || r.remaining < i {
+            return false
+        }
+        r.remaining -= i
+        while i > 0 && crossings[y][i - 1].x > x {
+            crossings[y][i] = crossings[y][i - 1]
+            i -= 1
+        }
+        crossings[y][i] = Crossing.{ x: x, direction: direction }
+        counts[y] += 1
+    }
+    return true
+}
+
+func cubic(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    return u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+}
+
+func tracePath(r: &mut PathRaster, s: []u8) -> bool {
+    var pos: usize
+    var op: u8
+    var x: f64
+    var y: f64
+    var startX: f64
+    var startY: f64
+    var reflectX: f64
+    var reflectY: f64
+    var started = false
+    while pos < s.len {
+        pathSpace(s, &mut pos)
+        if pos == s.len {
+            break
+        }
+        if s[pos] >= 65 {
+            op = s[pos]
+            pos += 1
+        }
+        let relative = op >= 97
+        let cmd = op | 32u8
+        if !started && cmd != 109 {
+            return false
+        }
+        if cmd == 122 {
+            if !pathEdge(r, x, y, startX, startY) {
+                return false
+            }
+            x = startX
+            y = startY
+            reflectX = x
+            reflectY = y
+            op = 0
+            continue
+        }
+        let n = match cmd {
+            104u8 => 1usize,
+            118u8 => 1usize,
+            109u8 => 2usize,
+            108u8 => 2usize,
+            115u8 => 4usize,
+            113u8 => 4usize,
+            99u8 => 6usize,
+            _ => 0usize,
+        }
+        if n == 0 {
+            return false
+        }
+        var coords: [6]f64
+        for i in 0..n {
+            let v = coordinate(s, &mut pos)
+            if v.is_none() {
+                return false
+            }
+            coords[i] = v.val
+            if relative {
+                coords[i] += if i % 2 == 1 || cmd == 118 {
+                    y
+                } else {
+                    x
+                }
+            }
+        }
+        let dx = if cmd == 118 {
+            x
+        } else if cmd == 104 {
+            coords[0]
+        } else {
+            coords[n - 2]
+        }
+        let dy = if cmd == 104 {
+            y
+        } else {
+            coords[n - 1]
+        }
+        if cmd == 109 {
+            if started && !pathEdge(r, x, y, startX, startY) {
+                return false
+            }
+            startX = dx
+            startY = dy
+            started = true
+            op = if relative {
+                108u8
+            } else {
+                76u8
+            }
+        } else if n >= 4 {
+            var a = if cmd == 115 {
+                reflectX
+            } else {
+                coords[0]
+            }
+            var b = if cmd == 115 {
+                reflectY
+            } else {
+                coords[1]
+            }
+            var c = coords[n - 4]
+            var d = coords[n - 3]
+            if cmd == 113 {
+                a = (x + 2.0 * a) / 3.0
+                b = (y + 2.0 * b) / 3.0
+                c = (dx + 2.0 * c) / 3.0
+                d = (dy + 2.0 * d) / 3.0
+            }
+            var lastX = x
+            var lastY = y
+            for step in 1..9 {
+                let t = step as f64 / 8.0
+                let px = cubic(x, a, c, dx, t)
+                let py = cubic(y, b, d, dy, t)
+                if !pathEdge(r, lastX, lastY, px, py) {
+                    return false
+                }
+                lastX = px
+                lastY = py
+            }
+            reflectX = 2.0 * dx - c
+            reflectY = 2.0 * dy - d
+        } else if !pathEdge(r, x, y, dx, dy) {
+            return false
+        }
+        x = dx
+        y = dy
+        if n < 4 || cmd == 113 {
+            reflectX = x
+            reflectY = y
+        }
+    }
+    return started && pathEdge(r, x, y, startX, startY)
+}
+
+func fillPath(r: &mut PathRaster, data: []u8, color: u32, evenOdd: bool) -> bool {
+    let area = r.width * r.height
+    if r.remaining < area {
+        return false
+    }
+    r.remaining -= area
+    for y in 0..r.height {
+        counts[y] = 0
+    }
+    if !tracePath(r, data) {
+        return false
+    }
+    for y in 0..r.height {
+        var i: usize
+        var winding: i32
+        for x in 0..r.width {
+            while i < counts[y] && crossings[y][i].x <= x as f64 + 0.5 {
+                winding += crossings[y][i].direction
+                i += 1
+            }
+            if winding != 0 && (!evenOdd || i % 2 == 1) {
+                canvas[y * r.width + x] = color | 0xff000000u32
+            }
+        }
+    }
+    return true
+}

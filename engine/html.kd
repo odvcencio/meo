@@ -35,7 +35,11 @@ struct DomNode {
     text_off: u32,
     text_len: u32,
     spaceBefore: bool,
+    sheetStart: usize,
+    sheetSize: usize,
     columnWidth: i32,
+    indent: i32,
+    firstLineHeight: i32,
     imageOffset: usize,
     imageWidth: i32,
     imageHeight: i32,
@@ -54,6 +58,27 @@ struct DomNode {
     has_border: bool,
     font_scale: u8,
     bold: bool,
+    underline: bool,
+    centerBox: bool,
+    clipped: bool,
+    fixed: bool,
+    shift: i32,
+    rightEdge: bool,
+    centerItems: bool,
+    intrinsicFlex: bool,
+    backgroundKey: usize,
+    imageKey: usize,
+    skipFill: bool,
+    disclosure: bool,
+    ariaHidden: bool,
+    minWidth: i32,
+    maxWidth: i32,
+    padTop: i32,
+    padRight: i32,
+    padBottom: i32,
+    marginTop: i32,
+    marginRight: i32,
+    marginBottom: i32,
     pad: i32,
     margin: i32,
     gap: i32,
@@ -88,6 +113,10 @@ struct Document {
     nodes: [4096]DomNode,
     attrs: [4096]Attr,
     pool: [262144]u8,
+    sheets: [524288]u8,
+    sheetBytes: usize,
+    backgrounds: [32]Backdrop,
+    backgroundCount: usize,
 }
 
 func poolAdd(doc: &mut Document, src: []u8, off_out: &mut u32, len_out: &mut u32) -> bool {
@@ -125,6 +154,66 @@ func poolAddLower(doc: &mut Document, src: []u8, off_out: &mut u32, len_out: &mu
     return true
 }
 
+func numericEntity(src: []u8, mut out: []mut u8, used: &mut usize) -> usize {
+    var base = 10i32
+    var i = 2usize
+    if i < src.len && (src[i] == 120 || src[i] == 88) {
+        base = 16
+        i += 1
+    }
+    let start = i
+    var cp: i32
+    while i < src.len {
+        let digit = hexNibble(src[i])
+        if digit < 0 || digit >= base {
+            break
+        }
+        if cp <= 0x10ffff {
+            cp = cp * base + digit
+        }
+        i += 1
+    }
+    if start == i {
+        return 0
+    }
+    if i < src.len && src[i] == 59 {
+        i += 1
+    }
+    if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+        cp = 0xfffd
+    }
+    * used = i
+    if cp < 128 {
+        out[0] = cp as u8
+        return 1
+    }
+    let size = if cp < 2048 {
+        2usize
+    } else if cp < 65536 {
+        3usize
+    } else {
+        4usize
+    }
+    if size > out.len {
+        return 0
+    }
+    var pos = size
+    while pos > 1 {
+        pos -= 1
+        out[pos] = 128u8 | ((cp & 63) as u8)
+        cp >>= 6
+    }
+    let prefix = if size == 2 {
+        192u8
+    } else if size == 3 {
+        224u8
+    } else {
+        240u8
+    }
+    out[0] = prefix | (cp as u8)
+    return size
+}
+
 func decodeEntities(src: []u8, mut dst: []mut u8) -> usize {
     var i: usize
     var o: usize
@@ -154,10 +243,22 @@ func decodeEntities(src: []u8, mut dst: []mut u8) -> usize {
                 i += 6
                 continue
             }
-            if i + 5 <= src.len && text.Equal(src[i..i + 5], b"&#39;") {
+            if i + 2 < src.len && src[i + 1] == 35 {
+                var used: usize
+                let bytes = numericEntity(src[i..], dst[o..], &mut used)
+                if used > 0 {
+                    if bytes == 0 {
+                        break
+                    }
+                    o += bytes
+                    i += used
+                    continue
+                }
+            }
+            if i + 6 <= src.len && text.Equal(src[i..i + 6], b"&apos;") {
                 dst[o] = 39u8
                 o += 1
-                i += 5
+                i += 6
                 continue
             }
             if i + 6 <= src.len && text.Equal(src[i..i + 6], b"&nbsp;") {
@@ -188,6 +289,8 @@ func isTagChar(c: u8) -> bool {
 
 func NewDocument(doc: &mut Document) {
     doc.usedPixels = 0
+    doc.sheetBytes = 0
+    doc.backgroundCount = 0
     doc.node_count = 1
     doc.attr_count = 0
     doc.pool_len = 0
@@ -362,8 +465,18 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
 }
 
 func CollectText(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
+    return collectLabel(doc, idx, out, at, false)
+}
+
+func collectLabel(doc: &Document, idx: i32, mut out: []mut u8, at: usize, accessible: bool) -> usize {
     var p = at
     let nd = doc.nodes[idx as usize]
+    if accessible && (nd.ariaHidden || nd.display == DISP_NONE) {
+        return p
+    }
+    if accessible && text.Equal(NodeTag(doc, idx), b"img") {
+        return text.Put(out, p, GetAttr(doc, idx, b"alt") ?? b"")
+    }
     if nd.kind == NODE_TEXT {
         let t = NodeText(doc, idx)
         if nd.spaceBefore && p > 0 && p < out.len && !isWs(out[p - 1]) {
@@ -384,7 +497,7 @@ func CollectText(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usiz
     while c >= 0i32 {
         let tag = NodeTag(doc, c)
         if !text.Equal(tag, b"script") && !text.Equal(tag, b"style") {
-            p = CollectText(doc, c, out, p)
+            p = collectLabel(doc, c, out, p, accessible)
         }
         c = doc.nodes[c as usize].next_sibling
     }
@@ -540,7 +653,8 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                         while i < html.len && !isWs(html[i]) && html[i] != 62u8 {
                             i += 1
                         }
-                        aval = html[vs..i]
+                        let dn = decodeEntities(html[vs..i], tmp[..])
+                        aval = tmp[..dn]
                     }
                 }
                 if input && sensitiveAttr(aname, aval) {

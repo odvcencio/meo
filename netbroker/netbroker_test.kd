@@ -55,6 +55,8 @@ test "local TLS decoding drops headers, denies redirects and rejects incomplete 
 
 test "only successful responses with matching media types can become subresources" {
     let js = b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n\r\n"
+    let svg = b"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml; charset=utf-8\r\n\r\n"
+    assert(accepts(protocol.IMAGE, svg) && !accepts(protocol.SCRIPT, svg))
     assert(accepts(protocol.SCRIPT, js) && !accepts(protocol.STYLE, js))
     assert(!accepts(protocol.IMAGE, b"HTTP/1.1 302 Found\r\nContent-Type: image/png\r\nLocation: /other\r\n\r\n"))
     assert(!accepts(protocol.SCRIPT, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"))

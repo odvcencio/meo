@@ -109,9 +109,44 @@ func compare(page: str, panel: str, input: []u8) -> bool uses /fs:ro, /proc:exec
     return true
 }
 
+// Look inside the page viewport, excluding browser chrome and the Reader.
+// Require a broad painted header and dark text on several separate lines.
+func checkWebPixels(file: str, blue: bool) -> bool uses /fs:ro, /io/stdout:wo {
+    let capture = fs.mmap_ro(file)
+    if capture.err != 0 {
+        return false
+    }
+    defer fs.munmap(capture.val)
+    if !decode(capture.val, nativeRgb[..]) {
+        return false
+    }
+    var banner: usize
+    var inkRows: usize
+    for y in 96..736 {
+        var ink: usize
+        for x in 0..940 {
+            let i = y * rowBytes + 1 + x * 3
+            let r = nativeRgb[i]
+            let g = nativeRgb[i + 1]
+            let b = nativeRgb[i + 2]
+            if y < 176 && ((blue && r < 40 && g > 80 && b > 100) || (!blue && r > 230 && g < 150 && b < 50)) {
+                banner += 1
+            }
+            if y >= 176 && r < 105 && g < 105 && b < 105 {
+                ink += 1
+            }
+        }
+        if ink >= 20 {
+            inkRows += 1
+        }
+    }
+    println("{} header pixels={} text rows={}", file, banner, inkRows)
+    return banner >= 8000 && inkRows >= 30
+}
+
 // This mode makes public HTTPS requests. Keep it separate from the
 // offline suite and pass through only DNS and public trust settings.
-func web() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     var app = ["--mcp-stdio", "--desktop-web", "--allow-origin", "go.dev", "--window-shot", "docs.png", "--panel", "reader", "", "", "", ""]
     var journey = ["--window", "--headless", "--desktop-web", "--allow-origin", "www.iana.org", "--allow-origin", "news.ycombinator.com", "", "", "", ""]
     let extra = os.argc() - 2
@@ -137,6 +172,10 @@ func web() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     }
     println("PASS go.dev over HTTPS, Markdown, accessibility and denied cross-origin navigation")
     guard run("journey", journey[..7 + extra], b"", "MEO_JOURNEY_OK") else {
+        return 1
+    }
+    guard checkWebPixels("docs.png", true) && checkWebPixels("news.png", false) else {
+        eprintln("Missing header or text in the page viewport")
         return 1
     }
     println("MEO_WEB_OK")

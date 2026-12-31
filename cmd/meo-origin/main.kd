@@ -21,7 +21,7 @@ func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
 }
 
 func rebuild(doc: &mut engine.Document, ax: &mut engine.AXGraph, vw: i32) {
-    engine.ApplyStyles(doc)
+    engine.ApplyStylesAt(doc, vw)
     let _h = engine.Layout(doc, vw)
     engine.BuildAXGraph(doc, ax)
 }
@@ -164,6 +164,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 } else {
                     engine.BeginLoad(&mut load, b"")
                 }
+                load.viewport = vw
                 engine.ParseHtml(&mut doc, pay[start..])
                 if hdr.flags == 1 || hdr.flags == 2 {
                     let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])

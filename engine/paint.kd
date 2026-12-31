@@ -11,6 +11,7 @@ struct PaintState {
     cmd_count: usize,
     pool_len: usize,
     imageArea: usize,
+    imagePixels: usize,
     cmds: [2048]protocol.DrawCmd,
     pool: [196608]u8,
 }
@@ -103,22 +104,32 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             }
             emitClippedRect(ps, protocol.CMD_STROKE_RECT, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, bc)
         }
-        if text.Equal(tag, b"img") {
-            if nd.lx >= vw || nd.lx + nd.lw <= 0 || nd.ly >= vh || nd.ly + nd.lh <= 0 {
-                return
-            }
+        let image = text.Equal(tag, b"img")
+        let inView = nd.lx < vw && nd.lx + nd.lw > 0 && nd.ly < vh && nd.ly + nd.lh > 0
+        let backdrop = nd.imageKey > 0 && nd.imageKey == nd.backgroundKey && nd.lw > 0 && nd.lw <= 1024 && nd.lh > 0 && nd.lh <= 1024
+        if inView && (image || backdrop) {
             let size = ((nd.samples & 65535u32) * (nd.samples >> 16u32) * 4) as usize
             let off = ps.pool_len
             let area = (nd.lw * nd.lh) as usize
-            if size > 0 && off + size <= ps.pool.len && area <= protocol.IMAGE_AREA - ps.imageArea {
+            if size > 0 && off + size <= ps.pool.len && area <= protocol.IMAGE_AREA - ps.imageArea && size / 4 <= protocol.IMAGE_PIXELS - ps.imagePixels {
+                ps.imagePixels += size / 4
                 ps.imageArea += area
                 ps.pool_len = text.Put(ps.pool[..], off, doc.rgba[nd.imageOffset..nd.imageOffset + size])
                 emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_IMAGE_RECT, x: nd.lx, y: nd.ly, w: nd.lw, h: nd.lh, color: nd.samples, text_off: off as u32, text_len: size as u32 })
-            } else {
+            } else if image {
                 let fallback = GetAttr(doc, idx, b"alt")
                 if fallback.is_some() {
                     emitText(ps, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, 1u8, false, false, nd.fg, fallback.val)
                 }
+            }
+            if image {
+                return
+            }
+        }
+        if nd.disclosure {
+            for line in 0..4 {
+                let d = line as i32
+                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx + 4 + d, nd.ly + nd.lh / 2 - 2 + d, 8 - d * 2, 1, nd.fg)
             }
             return
         }
@@ -129,7 +140,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
         if text.Equal(tag, b"input") {
             let val = GetAttr(doc, idx, b"value")
             let ph = GetAttr(doc, idx, b"placeholder")
-            let width = nd.lw - 2i32 * nd.pad
+            let width = nd.lw - nd.pad - nd.padRight
             if width < protocol.GlyphAdvance(1u8) {
                 return
             }
@@ -157,9 +168,9 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             }
             if nd.focused {
                 let cursor = nd.lx + nd.pad + protocol.Measure(shown, 1u8, false)
-                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, cursor, nd.ly + nd.pad + 2i32, 2i32, 18i32, nd.fg)
+                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, cursor, nd.ly + nd.padTop + 2i32, 2i32, 18i32, nd.fg)
             }
-            emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.pad, width, nd.lh, 1u8, false, false, color, shown)
+            emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.padTop, width, nd.lh, 1u8, false, false, color, shown)
             return
         }
         var c = nd.first_child
@@ -183,15 +194,25 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
                 1u8
             }
             bold = doc.nodes[parentIdx as usize].bold
-            underline = text.Equal(NodeTag(doc, parentIdx), b"a")
+            underline = doc.nodes[parentIdx as usize].underline
         }
         let t = NodeText(doc, idx)
         var pos: usize
         var y = nd.ly
         while pos < t.len && y < vh {
-            let end = breakLine(t, pos, nd.lw, sc, bold)
-            emitText(ps, vw, vh, nd.lx, y, nd.lw, lineHeight(sc), sc, bold, underline, fg, t[pos..end])
-            y += lineHeight(sc)
+            let indent = if pos == 0 {
+                nd.indent
+            } else {
+                0
+            }
+            let height = if pos == 0 && nd.firstLineHeight > 0 {
+                nd.firstLineHeight
+            } else {
+                lineHeight(sc)
+            }
+            let end = breakLine(t, pos, nd.lw - indent, sc, bold)
+            emitText(ps, vw, vh, nd.lx + indent, y, nd.lw - indent, height, sc, bold, underline, fg, t[pos..end])
+            y += height
             pos = skipSpaces(t, end)
         }
         return
@@ -206,9 +227,10 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
 func Paint(doc: &Document, viewport_w: i32, viewport_h: i32, ps: &mut PaintState, mut out: []mut u8) -> usize {
     ps.cmd_count = 0
     ps.imageArea = 0
+    ps.imagePixels = 0
     ps.pool_len = 0
     // Clear viewport background.
-    emitClippedRect(ps, protocol.CMD_FILL_RECT, viewport_w, viewport_h, 0i32, 0i32, viewport_w, viewport_h, 0x000b1120u32)
+    emitClippedRect(ps, protocol.CMD_FILL_RECT, viewport_w, viewport_h, 0i32, 0i32, viewport_w, viewport_h, doc.nodes[0].bg)
     paintWalk(doc, 0i32, viewport_w, viewport_h, ps)
     return protocol.EncodeDisplayList(ps.cmds[0..ps.cmd_count], ps.pool[0..ps.pool_len], out)
 }

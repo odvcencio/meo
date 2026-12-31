@@ -1,0 +1,142 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "media queries isolate nested and unsupported rules across resizes" {
+    var doc: Document
+    ParseHtml(&mut doc, """
+<html><style>
+@charset "utf-8";
+@media print { p { display:none } p { color:#badbad } }
+@supports (display:unknown) { div {display:none} p {display:none} }
+:root { --ink: #223344; --offset: 0.5rem; }
+div.panel { --accent:var(--ink); }
+.panel > p[data-key="x"] { color: var(--accent); padding: var(--offset) 1em 3px 4px; }
+.panel p { color: #112233 }
+@media only screen and (min-width: 40rem) {
+  @media (width <= 1000px) {
+    p { width: 75%; max-width: 660px; margin:0 auto; }
+  }
+}
+@media (max-width: 639px) { p { width: 50% } p { color:#123456 !important; } }
+</style><div class="panel"><p data-key="x" id="p">Demo</p></div></html>
+""".bytes())
+    let idx = FindById(&doc, b"p") as usize
+    ApplyStylesAt(&mut doc, 960)
+    let _large = Layout(&mut doc, 960)
+    let p = doc.nodes[idx]
+    assert(p.fg == 0x223344 && p.padTop == 8 && p.padRight == 15 && p.padBottom == 3 && p.pad == 4)
+    assert(p.lw == 660 && p.lx == 150 && p.lh > 0)
+    ApplyStylesAt(&mut doc, 400)
+    let _small = Layout(&mut doc, 400)
+    assert(doc.nodes[idx].fg == 0x123456 && doc.nodes[idx].lw == 200 && !doc.nodes[idx].centerBox)
+    ApplyStylesAt(&mut doc, 1120)
+    let _wide = Layout(&mut doc, 1120)
+    assert(doc.nodes[idx].lw == 1108 && doc.nodes[idx].fg == 0x223344)
+}
+
+test "the cascade handles large sheets, aliases, fallback and inline priority" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<html><link rel='stylesheet' media='(width >= 800px)' href='theme.css'><p id='item' style='color:black'>Text</p></html>")
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.org/")
+    var state: ScriptState
+    InitScript(&mut state)
+    var out: [2049]u8
+    let before = doc.pool_len
+    assert(Advance(&mut load, &mut doc, &mut state, b"", false, out[..]) > 0 && out[0] == protocol.STYLE)
+    var css: [131072]u8
+    var n: usize
+    for _i in 0..300 {
+        n = text.Put(css[..], n, b".unused {content:'};'}")
+    }
+    n = text.Put(css[..], n, b":root {--bad:var(--bad);/*")
+    while n < 110000 {
+        css[n] = 97
+        n += 1
+    }
+    n = text.Put(css[..], n, b"*/--accent: rgb(12, 34, 56);} p { color:var(--accent) !important; padding:var(--bad); background: var(--absent, #abc) }")
+    assert(Advance(&mut load, &mut doc, &mut state, css[..n], false, out[..]) == 0)
+    ApplyStyles(&mut doc)
+    let item = doc.nodes[FindById(&doc, b"item") as usize]
+    assert(item.fg == 0x0c2238 && item.bg == 0xaabbcc && item.pad == 0)
+    assert(doc.pool_len == before && doc.sheetBytes == n)
+    ParseHtml(&mut doc, b"<p style='color:var(--accent,#000001)'>Second page</p>")
+    ApplyStyles(&mut doc)
+    assert(doc.sheetBytes == 0 && doc.nodes[1].fg == 1)
+}
+
+test "nested percent tables leave visible links and respect cell hints" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>a:link {color:#345;text-decoration:none}</style><center><table width='85%' bgcolor='#f60' cellpadding='0'><tr><td><table width='100%' cellpadding='0' cellspacing='0'><tr><td><b><a id='link' href='/'>A fully visible link at desktop width</a></b></td></tr></table></td></tr></table></center>")
+    ApplyStyles(&mut doc)
+    let _height = Layout(&mut doc, 960)
+    let a = doc.nodes[FindById(&doc, b"link") as usize]
+    assert(a.lx == 72 && a.lw > 170 && a.lh == lineHeight(1) && a.bold && !a.underline && a.fg == 0x334455)
+}
+
+test "numeric references decode text and attributes before input classification" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<input type=pass&#119;ord value='canary'><p id='line'>M&#232;o&#x27;s &#x1f431;</p>")
+    assert(doc.nodes[1].privateInput && !doc.pool[..doc.pool_len].as_str().contains("canary"))
+    var buf: [128]u8
+    let n = CollectText(&doc, FindById(&doc, b"line"), buf[..], 0)
+    assert(text.Equal(buf[..n], "Mèo's 🐱".bytes()))
+}
+
+test "only matching CSS images load, relative to the sheet and once per URL" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<link rel='stylesheet' href='/styles/page.css'><div id='first'></div><div id='second'></div>")
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.org/index")
+    var state: ScriptState
+    InitScript(&mut state)
+    var out: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut state, b"", false, out[..]) > 0)
+    let css = b"div{height:16px; width:16px; background:url('mark.svg')} @media print {div{background:url('print.svg')}}"
+    let size = Advance(&mut load, &mut doc, &mut state, css, false, out[..])
+    assert(size > 1 && out[0] == protocol.IMAGE && text.Equal(out[1..size], b"https://example.org/styles/mark.svg"))
+    let svg = b"<svg viewBox='0 0 16 16'><style>.mark{fill:#abcdef}</style><script src='ignored.js'></script><g transform='translate(1)'><path class='mark' d='M0 0h12v14H0z M2 2v4h6v-4z'/></g></svg>"
+    assert(Advance(&mut load, &mut doc, &mut state, svg, false, out[..]) == 0)
+    assert(doc.usedPixels == 1024 && doc.rgba[4] == 0xab && doc.rgba[5] == 0xcd && doc.rgba[6] == 0xef && doc.rgba[7] == 255)
+    assert(doc.rgba[(4 * 16 + 4) * 4 + 3] == 0)
+    ApplyStyles(&mut doc)
+    let _h = Layout(&mut doc, 960)
+    var ps: PaintState
+    var buf: [8192]u8
+    assert(Paint(&doc, 960, 640, &mut ps, buf[..]) > 0 && ps.imagePixels == 512)
+    assert(!DecodeSvg(&mut doc, 2, b"<svg viewBox='0 0 16 16'><path d='m0 0c1 2'/></svg>") && doc.usedPixels == 1024)
+}
+
+test "links and following prose share partial lines and wrap to the block edge" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<div id='line'>one two three four five six seven eight <a id='a'>link</a>, then more words after the link wrap to the next line.</div>")
+    ApplyStyles(&mut doc)
+    let _height = Layout(&mut doc, 216)
+    let link = doc.nodes[FindById(&doc, b"a") as usize]
+    let suffix = doc.nodes[link.next_sibling as usize]
+    assert(link.lx > 0 && link.ly > 0 && suffix.ly == link.ly && suffix.indent == link.lx + link.lw)
+    var ps: PaintState
+    var buf: [4096]u8
+    assert(Paint(&doc, 216, 400, &mut ps, buf[..]) > 0)
+    assert(ps.cmds[ps.cmd_count - 1].x == 0 && ps.cmds[ps.cmd_count - 1].y > link.ly)
+}
+
+test "SVG curves produce partial alpha on the outline and no script changes" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<img id='a'>")
+    let data = b"<svg width='12' height='12'><script>document.getElementById('a').className='changed'</script><path fill='#fc0' d='M1 10Q1 1 6 1C9 1 11 4 11 10Z'/></svg>"
+    assert(DecodeSvg(&mut doc, 1, data))
+    var partial: usize
+    for i in 0..144 {
+        let alpha = doc.rgba[i * 4 + 3]
+        if alpha > 0 && alpha < 255 {
+            partial += 1
+        }
+    }
+    assert(partial > 0 && doc.rgba[(6 * 12 + 6) * 4 + 3] == 255)
+    assert(GetAttr(&doc, 1, b"class").is_none())
+}

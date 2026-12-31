@@ -1,0 +1,204 @@
+// Exercise the Linux direct-display presentation path with a sealed virtual
+// seat and a real renderer cell. The supervisor alone owns the Vulkan device.
+pkg main
+
+import (
+    meo.compositor
+    meo.device
+    meo.protocol
+    std.cell
+    std.evdev
+    std.text
+    std.window
+)
+
+var desk: compositor.Browser
+
+var page: compositor.Framebuffer
+
+var surface: compositor.Framebuffer
+
+var monitor: compositor.Framebuffer
+
+var capture: [4096000]u8
+
+var png: [3100000]u8
+
+var wire: [524288]u8
+
+var lens: [524288]u8
+
+func worker(name: str, fd: i32) -> cell.CellHandle ! cell.CellErr uses /fs:ro, /proc:exec {
+    var root: [4096]u8
+    var buf: [4096]u8
+    let cwd = proc.cell_here(root)
+    assert(cwd.len > 0)
+    let path = format(buf[..], "{}/dist/{}", cwd, name) ?? ""
+    let seal = cell.VerifySeal(path)?
+    guard seal.io_stdin && seal.io_stdout && !seal.fs_ro && !seal.fs_rw && !seal.has_scoped_fs && !seal.net && !seal.env && !seal.proc_exec && !seal.gpu && !seal.window else {
+        fail cell.CellErr.CapExceeded
+    }
+    var empty: [0]str
+    let cfg = cell.CellConfig.{ binary_path: path, argv_name: name, args: empty[..], ro_paths: empty[..], rw_paths: empty[..], nofile: 32, shm_fd: fd }
+    return cell.Spawn(cfg)?
+}
+
+func request(origin: &cell.CellHandle, op: u8, body: []u8, mut reply: []mut u8) -> []u8 uses /proc:exec {
+    var tx: [65536]u8
+    let n = protocol.EncodeMsg(op, 0, body, tx[..])
+    assert(n > 0 && cell.WriteFrame(origin.stdin_w, tx[..n], tx.len).err == 0)
+    let got = cell.ReadFrame(origin.stdout_r, reply, reply.len)
+    assert(got.err == 0)
+    var header: protocol.MsgHeader
+    let data = protocol.DecodeMsg(reply[..got.val], &mut header)
+    assert(data.is_some() && header.op == protocol.OP_RESP_OK)
+    return data.val
+}
+
+func render(origin: &cell.CellHandle) uses /proc:exec {
+    let info = request(origin, protocol.OP_PAGE_INFO, b"", lens[..])
+    assert(protocol.DecodeLens(info, &mut desk.lens))
+    compositor.UpdateLens(&mut desk)
+    let list = request(origin, protocol.OP_RENDER, b"", wire[..])
+    assert(compositor.RasterizeDisplayList(list, &mut page, 960, 640))
+    compositor.BeginPage()
+    assert(compositor.RasterizeDisplayList(list, &mut page, 960, 640))
+    assert(compositor.EndPage())
+}
+
+func readMouse(seat: &cell.CellHandle, mouse: &mut evdev.ConsoleMouse, event: &mut window.WindowEvent) uses /proc:exec {
+    var report: [120]u8
+    let n = cell.ReadFrame(seat.stdout_r, report[..], report.len)
+    assert(n.err == 0 && n.val >= 24 && n.val % 24 == 0)
+    var wheel: i32
+    for i in 0..n.val / 24 {
+        let at = i * 24
+        let packet = report[at..at + 24]
+        let last = at + 24 == n.val
+        assert((protocol.GetU32Le(packet, 16) == 0) == last)
+        let edge = evdev.MousePacket(mouse, packet, 1264, 768, &mut wheel)
+        assert(edge.err == 0 && (!edge.val || last))
+    }
+    event.draw_cursor = true
+    event.pointer_x = mouse.x
+    event.pointer_y = mouse.y
+    event.buttons = mouse.buttons
+    event.wheel_y = wheel
+}
+
+// Compare the whole swapchain image to the CPU rasterizer, including
+// every margin pixel. PNGs come from the image copied before presentation.
+func checkFrame(index: usize, frame: []u8) uses /fs:rw, /io/stderr:wo {
+    compositor.Compose(&mut surface, &page, &desk)
+    monitor.w = 1280
+    monitor.h = 800
+    for y in 0..800 {
+        for x in 0..1280 {
+            var expected: u32
+            if x >= 8 && x < 1272 && y >= 16 && y < 784 {
+                expected = surface.pixels[(y - 16) * 1264 + x - 8]
+            }
+            let i = y * 1280 + x
+            let color = protocol.GetU32Le(frame, i * 4) & 0xffffff
+            if color != expected {
+                eprintln("frame {} at {},{} expected {} got {}", index, x, y, expected, color)
+                assert(false)
+            }
+            monitor.pixels[i] = color
+        }
+    }
+    let n = compositor.EncodePng(&monitor, png[..])
+    var name: [64]u8
+    let path = format(name[..], "dist/console-{}.png", index) ?? ""
+    assert(n > 0 && fs.write_file(path, png[..n]).err == 0)
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /gpu:rw, /window:rw, /io/stdout:wo, /io/stderr:wo {
+    var shm = cell.ShmCreate(1280 * 800 * 4)
+    assert(shm.err == 0)
+    defer cell.ShmClose(&mut shm.val)
+    var seat = worker("test-seat", shm.val.fd)
+    assert(seat.err == 0)
+    defer cell.Close(&mut seat.val)
+    var origin = worker("test-origin", -1)
+    assert(origin.err == 0)
+    defer cell.Close(&mut origin.val)
+    var hidden = window.Open("Mèo", 1264, 768, false)
+    assert(hidden.err == 0)
+    var display = hidden.val
+    defer {
+        display.Close()
+    }
+    compositor.LoadFonts()
+    defer compositor.CloseFonts()
+    desk.count = 1
+    compositor.Visit(&mut desk, b"about:guide")
+    let _metrics = request(&origin.val, protocol.OP_METRICS, protocol.advances[..], wire[..])
+    let _loaded = request(&origin.val, protocol.OP_BUILTIN, b"about:guide", wire[..])
+    let md = request(&origin.val, protocol.OP_QUERY_MARKDOWN, b"", wire[..])
+    assert(md.len > 0 && md.len <= desk.reader.len)
+    desk.readerLen = text.Put(desk.reader[..], 0, md)
+    render(&origin.val)
+    assert(desk.lens.height > 640)
+    var mouse = evdev.ConsoleMouse.{ x: 632, y: 384 }
+    let names = ["hover", "reader-down", "reader-up", "wheel", "thumb-down", "drag", "thumb-up", "clipped"]
+    for i in 0..names.len {
+        var event: window.WindowEvent
+        assert(display.Poll(&mut event) && !event.draw_cursor)
+        readMouse(&seat.val, &mut mouse, &mut event)
+        let action = compositor.WindowAction(&mut desk, &event)
+        let panel = if i == 0 {
+            0usize
+        } else {
+            1usize
+        }
+        assert(desk.panel == panel)
+        assert(desk.dragging == (i == 4 || i == 5))
+        if i >= 3 && i <= 5 {
+            assert(action == compositor.SCROLL)
+            var pos: [4]u8
+            protocol.PutI32Le(pos[..], 0, desk.scrollTo)
+            let _scrolled = request(&origin.val, protocol.OP_SCROLL, pos[..], wire[..])
+            render(&origin.val)
+        } else {
+            assert(action == compositor.REDRAW)
+        }
+        if i == 3 {
+            assert(desk.lens.scroll == 108)
+        }
+        if i >= 5 {
+            assert(desk.lens.scroll == desk.lens.height - 640)
+        }
+        compositor.BeginControls()
+        compositor.Compose(&mut surface, &page, &desk)
+        compositor.scene.recording = false
+        if i == 0 {
+            // A partial row or a smaller display must fail before submission.
+            capture[0] = 123
+            assert(device.PresentCapture(&mut surface, 1280, capture[..capture.len - 1]) == 1)
+            assert(device.PresentCapture(&mut surface, 1280, capture[..1280 * 720 * 4]) == 1)
+            assert(capture[0] == 123)
+        } else if i == 1 {
+            // The first presentation fixed the extent. Reject a size change
+            // without losing the active swapchain.
+            assert(device.PresentCapture(&mut surface, 1280, capture[..1280 * 799 * 4]) == 1)
+            assert(device.Present(&mut surface) == 1)
+        }
+        let rc = device.PresentCapture(&mut surface, 1280, capture[..])
+        if rc != 0 {
+            eprintln("Vulkan capture failed ({})", rc)
+            return 1
+        }
+        // Compare private bytes before sharing a copy with the worker.
+        checkFrame(i, capture[..])
+        assert(text.Put(shm.val.view, 0, capture[..]) == capture.len)
+        let ack = [i as u8]
+        assert(cell.WriteFrame(seat.val.stdin_w, ack[..], 1).err == 0)
+        println("frame {} {} at {},{} scroll={} pixels=1024000", i, names[i], desk.mx, desk.my, desk.lens.scroll)
+    }
+    var end: [4]u8
+    let done = cell.ReadFrame(seat.val.stdout_r, end[..], 4)
+    assert(done.err == 0 && done.val == 4 && end[..].as_str() == "done")
+    println("MEO_CONSOLE_EMULATED_OK frames=8 monitor=1280x800 viewport=1264x768")
+    return 0
+}

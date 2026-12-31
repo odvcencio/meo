@@ -34,12 +34,12 @@ On **macOS and Windows**, web navigation requires `--desktop-web`. Use trusted t
 
 ### Build from source
 
-Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/2d42be73b6a2adc463ed0c7ef0bedcfffbfbdd43) for direct display and desktop cells. The build driver passes `--direct-display` when compiling the Linux browser.
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/6b57817281a40013fe44a1d6e5ca5b0476e5f3c8) for direct display and desktop cells. The build driver passes `--direct-display` when compiling the Linux browser.
 
 ```sh
 git clone https://github.com/odvcencio/kuda.git
 cd kuda
-git checkout 2d42be73b6a2adc463ed0c7ef0bedcfffbfbdd43
+git checkout 6b57817281a40013fe44a1d6e5ca5b0476e5f3c8
 mkdir -p dist
 kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
 export KUDA_BIN="$PWD/dist/kuda"
@@ -165,7 +165,19 @@ To run the same identity check on Windows, cross-compile the test after building
 
 Run `"$KUDA_BIN" run build.kd -- test-gpu` after a Linux build to compare Vulkan page and window captures with software captures of three built-in pages. A Vulkan software driver such as llvmpipe can run this check on a CPU-only host.
 
-To require a specific GPU, use its exact Vulkan device name. The hardware test compares three pages and workspaces with the reference renderer, checks cursor pixels using synthetic events and presents 64 frames on a hidden surface. It requires `VK_EXT_headless_surface`. Physical scanout and mouse hardware need a foreground console.
+### Emulate a Linux console with Kuda cells
+
+```sh
+"$KUDA_BIN" run build.kd -- test-console
+```
+
+One sealed cell supplies Linux mouse packets and checks the cursor on a virtual monitor. A second cell renders `about:guide`. Mèo uses the console mouse decoder to select Reader, scroll with the wheel, drag the scrollbar and move the cursor to the lower right edge. The supervisor captures the 1280 × 800 Vulkan image just before presentation. It compares every RGB pixel with the software renderer, including the black margins around the 1264 × 768 workspace.
+
+Look for `MEO_CONSOLE_EMULATED_OK` and inspect `dist/console-0.png` through `dist/console-7.png`. The test needs Linux cells and a Vulkan driver with `VK_EXT_headless_surface` and swapchain transfer support in both directions. It works with llvmpipe. It never opens a physical mouse or monitor. A foreground console with a real mouse and a `VK_KHR_display` plane is still needed to check device access and physical scanout.
+
+### Verify a specific GPU
+
+Use the exact Vulkan device name. The hardware test runs the cell emulator, compares three pages and workspaces with the reference renderer, checks cursor pixels using synthetic events and presents 64 additional frames on a hidden surface.
 
 ```sh
 KUDA_VULKAN_DEVICE='gpu:Microsoft Direct3D12 (NVIDIA GeForce RTX 5070 Ti)' "$KUDA_BIN" run build.kd -- test-hardware

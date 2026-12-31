@@ -7,7 +7,7 @@ import (
 
 var result: [4096000]u8
 
-func vulkan(f: &mut compositor.Framebuffer, controls: bool, live: bool) -> i32 uses /gpu:rw, /window:rw {
+func vulkan(f: &mut compositor.Framebuffer, controls: bool, live: bool, columns: usize, mut monitor: []mut u8) -> i32 uses /gpu:rw, /window:rw {
     let s = &compositor.scene
     let n = pack(s, f.w, f.h, controls)
     if n == 0 {
@@ -24,6 +24,9 @@ func vulkan(f: &mut compositor.Framebuffer, controls: bool, live: bool) -> i32 u
     if kernel.size == 0 && !buildKernel(&mut kernel) {
         return 1
     }
+    if columns != 0 {
+        return gpu.present_capture_spirv(kernel.code[..kernel.size], "main", inputs[..], strides[..], size / 64, 64, columns, monitor)
+    }
     if live {
         return gpu.present_spirv(kernel.code[..kernel.size], "main", inputs[..], strides[..], size / 64, 64)
     }
@@ -38,9 +41,17 @@ func vulkan(f: &mut compositor.Framebuffer, controls: bool, live: bool) -> i32 u
 }
 
 func Draw(f: &mut compositor.Framebuffer, controls: bool) -> i32 uses /window:rw, /gpu:rw {
-    return vulkan(f, controls, false)
+    return vulkan(f, controls, false, 0, result[..0])
 }
 
 func Present(f: &mut compositor.Framebuffer) -> i32 uses /window:rw, /gpu:rw {
-    return vulkan(f, true, true)
+    return vulkan(f, true, true, 0, result[..0])
+}
+
+// Capture the complete hidden Vulkan image, including the display margins.
+func PresentCapture(f: &mut compositor.Framebuffer, columns: usize, mut monitor: []mut u8) -> i32 uses /window:rw, /gpu:rw {
+    guard columns > 0 else {
+        return 1
+    }
+    return vulkan(f, true, true, columns, monitor)
 }

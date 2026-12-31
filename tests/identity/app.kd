@@ -3,7 +3,7 @@ pkg main
 import (
     meo.compositor
     std.text
-    std.web
+    shimu.web.kdb
 )
 
 // Each dependency is a separate HTTPS response. None of the initial HTML
@@ -19,7 +19,7 @@ const page = """
 <p id="status">Waiting</p>
 <div id="options"><div id="kayaks"></div><div id="meals"></div><img src="orchid.jpg" width="32" alt="Orchid"><img src="mint.webp" width="32" alt="Mint"><img src="gold.webp" width="32" alt="Gold"></div>
 <p>Signed in with Factotum</p>
-<div id="notice"></div><div id="sync"></div>
+<div id="notice"></div><div data-kdb="sync"></div><output data-kdb="42"></output>
 <script>
 document.addEventListener("DOMContentLoaded", () => {
     const notice = document.querySelector("#notice");
@@ -30,7 +30,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const free = seats.filter(s => s.open).map(s => s.deck);
         notice.classList.add("updated");
         notice.textContent = free.join(" and ");
-        fetch("/receipt").then(r => r.arrayBuffer()).then(frame => document.applyPatch(frame));
+        fetch("/receipt?format=kdb").then(r => r.arrayBuffer()).then(frame => document.applyPatch(frame));
     });
 });
 </script>
@@ -117,13 +117,17 @@ func sunrise() -> []u8 {
 }
 
 func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
-    let paths = ["/", "/assets/site.css", "/assets/dawn.png", "/orchid.jpg", "/mint.webp", "/gold.webp", "/ui/app.js", "/ui/region.js", "/trip.json", "/ui/kayaks.js", "/ui/meals.js", "/availability.json", "/receipt"]
-    let types = ["text/html", "text/css; charset=utf-8", "image/png", "image/jpeg", "image/webp", "image/webp", "text/javascript", "text/javascript", "application/json", "text/javascript", "text/javascript", "application/json", "application/octet-stream"]
+    let paths = ["/", "/assets/site.css", "/assets/dawn.png", "/orchid.jpg", "/mint.webp", "/gold.webp", "/ui/app.js", "/ui/region.js", "/trip.json", "/ui/kayaks.js", "/ui/meals.js", "/availability.json", "/receipt?format=kdb"]
+    let types = ["text/html", "text/css; charset=utf-8", "image/png", "image/jpeg", "image/webp", "image/webp", "text/javascript", "text/javascript", "application/json", "text/javascript", "text/javascript", "application/json", "application/vnd.kuda.kdb"]
     var line: [128]u8
     let prefix = format(line[..], "GET {} HTTP/1.1\r\nHost: localhost:", paths[index]) ?? ""
     assert(prefix.len > 0 && request.as_str().starts_with(prefix))
     var frame: [512]u8
-    let length = web.GsxmText(frame[..], b"sync", 1, b"", b"Booking confirmed by Shimu")
+    var patch: kdb.Writer
+    assert(patch.Init(frame[..]) && patch.SetRevision(1))
+    assert(patch.Text(kdb.HashID(b"sync"), b"Booking confirmed by Shimu"))
+    assert(patch.Text(42, b"Receipt ready"))
+    let length = patch.Finish()
     assert(length > 0 && length <= frame.len)
     let body = match index {
         0 => page.bytes(),

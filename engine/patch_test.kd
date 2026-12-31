@@ -1,0 +1,63 @@
+pkg meo.engine
+
+import shimu.web.kdb
+
+test "Shimu KDB1 text batches update named and numeric targets in place" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<output data-kdb='42'>old</output><div data-kdb='status'></div>")
+    var buf: [128]u8
+    var writer: kdb.Writer
+    assert(writer.Init(buf[..]) && writer.SetRevision(7))
+    assert(writer.Text(kdb.HashID(b"status"), "Đã lưu".bytes()))
+    assert(writer.Text(42, b"<b>saved</b>"))
+    let n = writer.Finish()
+    let frame = buf[..n]
+    assert(frame[..4].as_str() == "KDB1" && applyKdb(&mut doc, frame))
+    assert(NodeText(&doc, 2).as_str() == "<b>saved</b>" && NodeText(&doc, 4).as_str() == "Đã lưu")
+    let used = doc.pool_len
+    assert(applyKdb(&mut doc, frame) && doc.pool_len == used && doc.node_count == 5)
+}
+
+test "a KDB1 frame must be complete and fit the document before any text changes" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<p data-kdb='1'>old</p><p data-kdb='2'></p>")
+    var buf: [128]u8
+    var writer: kdb.Writer
+    assert(writer.Init(buf[..]) && writer.Text(1, b"first") && writer.Text(2, b"second"))
+    let n = writer.Finish()
+    for i in 0..n {
+        assert(!applyKdb(&mut doc, buf[..i]))
+    }
+    assert(!applyKdb(&mut doc, buf[..n + 1]))
+    buf[n - 1] = 255
+    assert(!applyKdb(&mut doc, buf[..n]))
+    buf[n - 1] = 100
+    buf[5] = 1
+    assert(!applyKdb(&mut doc, buf[..n]))
+    buf[5] = 0
+    doc.pool_len = doc.pool.len - 6
+    assert(!applyKdb(&mut doc, buf[..n]))
+    assert(NodeText(&doc, 2).as_str() == "old" && doc.node_count == 4 && doc.pool_len == doc.pool.len - 6)
+}
+
+test "KDB1 cannot address ordinary IDs, ambiguous targets, controls or nested markup" {
+    var doc: Document
+    var buf: [128]u8
+    var writer: kdb.Writer
+    assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Text(2, b"other"))
+    let n = writer.Finish()
+    let pages = ["<p id='2'></p>", "<p data-kdb='2'></p><span data-kdb='02'></span>", "<input type=password data-kdb='2'>", "<div data-kdb='2'><b>inside</b></div>"]
+    for page in pages {
+        var html: [256]u8
+        let src = format(html[..], "<p data-kdb='1'>old</p>{}", page) ?? ""
+        ParseHtml(&mut doc, src.bytes())
+        assert(!applyKdb(&mut doc, buf[..n]) && NodeText(&doc, 2).as_str() == "old")
+    }
+    ParseHtml(&mut doc, b"<p data-kdb='1'>old</p><p data-kdb='2'></p>")
+    assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Html(2, b"other"))
+    let mixed = writer.Finish()
+    assert(!applyKdb(&mut doc, buf[..mixed]) && NodeText(&doc, 2).as_str() == "old")
+    assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Text(1, b"twice"))
+    let duplicate = writer.Finish()
+    assert(!applyKdb(&mut doc, buf[..duplicate]) && NodeText(&doc, 2).as_str() == "old")
+}

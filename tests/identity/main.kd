@@ -156,7 +156,7 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     assert(n < output.len && str.contains(response, "Signed in with Factotum"))
     assert(str.contains(response, "Marina") && str.contains(response, "Pearl Farm") && str.contains(response, "Lan Ha Bay"))
     assert(str.contains(response, "Upper deck and Sun terrace") && !str.contains(response, "Private cabin"))
-    assert(str.contains(response, "Booking confirmed by Shimu"))
+    assert(str.contains(response, "Booking confirmed by Shimu") && str.contains(response, "Receipt ready"))
     assert(str.contains(response, "Kayaks 1") && str.contains(response, "Meals 0"))
     assert(str.contains(response, "Kayaks 2") && str.contains(response, "Meals 1"))
     assert(str.contains(response, "Hạ Long Bay / Việt Nam") && str.contains(response, "Sunrise over the bay"))
@@ -239,7 +239,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     assert(port.err == 0)
     origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
     browser()
-    println("PASS delegated click, async mTLS fetch, array filter/map and Shimu GSXM text patch")
+    println("PASS delegated click, async mTLS fetch, array filter/map and Shimu KDB1 text batch")
     println("PASS nested modules, JSON, microtasks, input, React and Vue API state updates")
     println("PASS Factotum authenticated Mèo and MCP omitted credential values")
     return 0

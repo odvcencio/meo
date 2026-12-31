@@ -1,0 +1,111 @@
+pkg meo.engine
+
+import (
+    shimu.web.kdb
+    std.text
+)
+
+// Shimu's browser client treats decimal data-kdb values as wire IDs
+// and hashes all other names over their UTF-8 bytes.
+func patchId(name: []u8) -> ?u32 {
+    if name.len == 0 {
+        return none
+    }
+    for ch in name {
+        if ch < 48 || ch > 57 {
+            return some(kdb.HashID(name))
+        }
+    }
+    let id = text.ScanU64(name, 4294967295u64)
+    if !id.ok || id.consumed != name.len {
+        return none
+    }
+    return some(id.val as u32)
+}
+
+// Only text leaves are patchable. Validate the entire frame and reserve
+// enough room for every replacement before committing the first write.
+func applyKdb(doc: &mut Document, frame: []u8) -> bool {
+    var reader: kdb.Reader
+    var ops: [64]kdb.Op
+    var targets: [64]i32
+    guard reader.ParseHeader(frame) && (reader.flags == 0 || reader.flags == kdb.KDB_FLAG_REVISION) else {
+        return false
+    }
+    let count = reader.op_count as usize
+    if count == 0 || count > ops.len {
+        return false
+    }
+    for i in 0..count {
+        guard kdb.NextOp(&mut reader, &mut ops[i]) && ops[i].op == kdb.KDB_TEXT && ops[i].flags == 0 && ops[i].key_len == 0 && text.ValidUTF8(kdb.OpVal(frame, &ops[i])) else {
+            return false
+        }
+        for j in 0..i {
+            if ops[j].target_id == ops[i].target_id {
+                return false
+            }
+        }
+    }
+    if reader.pos != frame.len {
+        return false
+    }
+    var nodes = doc.nodes.len - doc.node_count
+    var bytes = doc.pool.len - doc.pool_len
+    var found: usize
+    for i in 1..doc.node_count {
+        let el = &doc.nodes[i]
+        if el.kind != NODE_ELEM {
+            continue
+        }
+        let idx = i as i32
+        let name = GetAttr(doc, idx, b"data-kdb")
+        if name.is_none() || !connected(doc, idx) {
+            continue
+        }
+        let id = patchId(name.val)
+        if id.is_none() {
+            continue
+        }
+        for j in 0..count {
+            if ops[j].target_id != id.val {
+                continue
+            }
+            let tag = NodeTag(doc, idx)
+            if targets[j] != 0 || el.privateInput || (!passiveTag(tag) && !text.Equal(tag, b"output")) {
+                return false
+            }
+            let child = el.first_child
+            var needed = ops[j].val_len
+            if child < 0 {
+                if nodes == 0 {
+                    return false
+                }
+                nodes -= 1
+            } else {
+                let leaf = &doc.nodes[child as usize]
+                if el.last_child != child || leaf.kind != NODE_TEXT {
+                    return false
+                }
+                if needed <= leaf.textCapacity as usize {
+                    needed = 0
+                }
+            }
+            if needed > bytes {
+                return false
+            }
+            bytes -= needed
+            targets[j] = idx
+            found += 1
+            break
+        }
+    }
+    if found != count {
+        return false
+    }
+    for i in 0..count {
+        if !SetNodeText(doc, targets[i], kdb.OpVal(frame, &ops[i])) {
+            return false
+        }
+    }
+    return true
+}

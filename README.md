@@ -46,6 +46,9 @@ export KUDA_BIN="$PWD/dist/kuda"
 cd ..
 git clone https://github.com/odvcencio/meo.git
 cd meo
+"$KUDA_BIN" get github.com/odvcencio/deltadb@v0.9.0
+"$KUDA_BIN" get
+"$KUDA_BIN" lock --verify
 "$KUDA_BIN" run build.kd -- build
 ./dist/meo --window
 ```
@@ -149,9 +152,29 @@ Use `DOMContentLoaded`, `click` and `input` listeners, bubbling, `preventDefault
 
 Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search and single-select controls and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
 
-The supervisor handles same-origin GETs for JSON or `application/octet-stream` up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch` and `Promise.all`. Microtasks run before the next request. The supervisor processes requests serially, including `setTimeout` delays of 0–100 ms. The browser waits for this work before completing the action.
+The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch` and `Promise.all`. Microtasks run before the next request. The supervisor processes requests serially, including `setTimeout` delays of 0–100 ms. The browser waits for this work before completing the action.
 
-For Shimu, send a single GSXM text patch from Kuda’s `std.web.GsxmText`. Pass the fetched `arrayBuffer()` to `document.applyPatch(frame)`. Mèo accepts a patch with an empty path targeting a passive element by ID. The payload becomes plain text. See the [travel app](tests/identity/app.kd) for both ends of this exchange.
+### Update text with Shimu KDB1
+
+If your server sends GSXM frames, switch its writer to KDB1 and add `data-kdb` to the target element. The page can keep calling `document.applyPatch(frame)`. Mèo rejects the old frames.
+
+Give a target a name, for example `<output data-kdb="status"></output>`. On the server, write a KDB1 frame with [Shimu’s codec](https://github.com/odvcencio/shimu/blob/v0.11.0/web/kdb/kdb.kd).
+
+```kd
+import shimu.web.kdb
+
+func receipt(mut out: []mut u8) -> usize {
+    var patch: kdb.Writer
+    guard patch.Init(out) && patch.Text(kdb.HashID(b"status"), b"Saved") else {
+        return 0
+    }
+    return patch.Finish()
+}
+```
+
+Serve the frame as `application/vnd.kuda.kdb` or `application/vnd.shimu.kdb1`. Fetch it from the page with `fetch("/receipt?format=kdb").then(r => r.arrayBuffer()).then(frame => document.applyPatch(frame))`.
+
+Mèo accepts 1–64 text operations per frame. Each target must identify one connected, passive element containing only text or no children. Decimal `data-kdb` values use their unsigned 32-bit ID directly. Other names use `kdb.HashID`. Mèo reads optional revision headers and leaves revision ordering to the app. It returns `false` without changing the page for malformed frames, missing or duplicate targets, unsupported operations or insufficient space. See the [travel app](tests/identity/app.kd) for a two-target example.
 
 ### Try component APIs
 

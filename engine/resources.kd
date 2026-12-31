@@ -47,7 +47,9 @@ func resourceKind(doc: &Document, node: i32, viewport: i32) -> u8 {
 }
 
 func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8) {
-    if load.pending == protocol.JSON_DATA {
+    if load.pending == protocol.JS_DATA || load.pending == protocol.TIMER {
+        jsReply(st, doc, data)
+    } else if load.pending == protocol.JSON_DATA {
         let ok = resumeFetch(st, doc, data)
         if st.fetchLen == 0 {
             let jobs = drainJobs(st, doc)
@@ -65,6 +67,7 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
     } else if data.len == 0 {
         return
     } else if load.pending == protocol.STYLE && data.len <= 262144 && data.len <= doc.sheets.len - doc.sheetBytes {
+        doc.styleVersion = 0
         doc.nodes[load.node as usize].sheetStart = doc.sheetBytes
         doc.nodes[load.node as usize].sheetSize = data.len
         doc.sheetBytes = text.Put(doc.sheets[..], doc.sheetBytes, data)
@@ -75,10 +78,7 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             nd.imageKey = nd.backgroundKey
         }
     } else if load.pending == protocol.SCRIPT {
-        let _ran = EvalScript(st, doc, data)
-        if st.fetchLen == 0 {
-            let _jobs = drainJobs(st, doc)
-        }
+        let _ran = runClassic(st, doc, data)
     }
 }
 
@@ -89,7 +89,13 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         st.loading = false
         st.fetchLen = 0
         load.pending = 0
+        st.vm.jobCount = 0
+        st.vm.waiting = JsJob.{  }
+        leaveTurn(&mut st.vm)
         return 0
+    }
+    if !st.loading && !st.vm.ready {
+        st.vm.origin = jsString(&mut st.vm, load.base[..load.baseLen])
     }
     st.loading = true
     install(load, doc, st, data)
@@ -114,7 +120,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         }
         let node = i as i32
         let kind = resourceKind(doc, node, load.viewport)
-        if kind == 0 {
+        if kind == 0 || !connected(doc, node) {
             continue
         }
         let key = if kind == protocol.STYLE {
@@ -141,10 +147,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             let first = doc.nodes[i].first_child
             if kind == protocol.SCRIPT && first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
                 let source = NodeText(doc, first)
-                let _ran = EvalScript(st, doc, source)
-                if st.fetchLen == 0 {
-                    let _jobs = drainJobs(st, doc)
-                }
+                let _ran = runClassic(st, doc, source)
             }
             continue
         }
@@ -165,12 +168,22 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         out[0] = kind
         return text.Put(out, 1, ref)
     }
+    if !st.vm.ready {
+        st.vm.ready = true
+        let _ready = fireEvent(st, doc, 0, "DOMContentLoaded")
+    }
+    let pending = jsRequest(st, doc, out)
+    if pending > 0 {
+        load.pending = out[0]
+        return pending
+    }
     if load.baseLen > 0 {
         let size = backgroundRequest(load, doc, out)
         if size > 0 {
             return size
         }
     }
+    leaveTurn(&mut st.vm)
     st.loading = false
     return 0
 }

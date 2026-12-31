@@ -15,18 +15,23 @@ func createElement(doc: &mut Document, st: &mut ScriptState, s: &mut Scanner, na
         return false
     }
     let tag = buf[..size.val]
-    if !passiveTag(tag) {
-        return false
+    let node = makePassive(doc, tag)
+    return node >= 0 && bind(st, name, ELEMENT, node as i64, b"")
+}
+
+func makePassive(doc: &mut Document, tag: []u8) -> i32 {
+    if !passiveTag(tag) || doc.node_count >= doc.nodes.len {
+        return -1
     }
     let idx = doc.node_count
     var off: u32
     var n: u32
-    if !poolAdd(doc, tag, &mut off, &mut n) || !bind(st, name, ELEMENT, idx as i64, b"") {
-        return false
+    if !poolAdd(doc, tag, &mut off, &mut n) {
+        return -1
     }
     doc.nodes[idx] = DomNode.{ kind: NODE_ELEM, parent: -1, first_attr: -1, first_child: -1, last_child: -1, next_sibling: -1, tag_off: off, tag_len: n, display: DISP_BLOCK, font_scale: 1 }
     doc.node_count += 1
-    return true
+    return idx as i32
 }
 
 func passiveTag(tag: []u8) -> bool {
@@ -46,7 +51,24 @@ func appendElement(doc: &mut Document, st: &ScriptState, s: &mut Scanner, parent
         return false
     }
     let child = st.vars[slot].int_val as i32
-    if doc.nodes[child as usize].parent != -1 || doc.nodes[child as usize].kind != NODE_ELEM {
+    return attachPassive(doc, parent, child)
+}
+
+func branchDepth(doc: &Document, root: i32) -> usize {
+    var depth: usize
+    var c = doc.nodes[root as usize].first_child
+    while c >= 0 {
+        let d = 1 + branchDepth(doc, c)
+        if d > depth {
+            depth = d
+        }
+        c = doc.nodes[c as usize].next_sibling
+    }
+    return depth
+}
+
+func attachPassive(doc: &mut Document, parent: i32, child: i32) -> bool {
+    if child <= 0 || parent <= 0 || doc.nodes[child as usize].parent != -1 || doc.nodes[child as usize].kind != NODE_ELEM {
         return false
     }
     // Require an attached parent and reserve depth for the child's text.
@@ -58,6 +80,12 @@ func appendElement(doc: &mut Document, st: &ScriptState, s: &mut Scanner, parent
         }
         node = doc.nodes[node as usize].parent
         depth += 1
+    }
+    if depth + branchDepth(doc, child) > protocol.MAX_DOM_DEPTH {
+        return false
+    }
+    if doc.nodes[child as usize].first_child > 0 || text.Equal(NodeTag(doc, child), b"style") || text.Equal(NodeTag(doc, child), b"link") {
+        doc.styleVersion = 0
     }
     let prev = doc.nodes[parent as usize].last_child
     if prev < 0 {

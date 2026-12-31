@@ -445,10 +445,42 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         var cy = innerY
         var cursor: i32
         var rowHeight: i32
+        var right: i32
         var c = nd.first_child
         while c >= 0i32 {
             let child = doc.nodes[c as usize]
             if child.display != DISP_NONE {
+                if child.floatSide != 0 {
+                    var width = inlineWidth(doc, c)
+                    if width < 1 || width > innerW {
+                        width = innerW
+                    }
+                    if cursor + right + width > innerW {
+                        cy += rowHeight
+                        cursor = 0
+                        right = 0
+                        rowHeight = 0
+                    }
+                    var offset = cursor
+                    if child.floatSide > 0 {
+                        right += width
+                        offset = innerW - right
+                    } else {
+                        cursor += width
+                    }
+                    let height = layoutNode(doc, c, innerX + offset, cy, width)
+                    if height > rowHeight {
+                        rowHeight = height
+                    }
+                    c = child.next_sibling
+                    continue
+                }
+                if right > 0 {
+                    cy += rowHeight
+                    right = 0
+                    cursor = 0
+                    rowHeight = 0
+                }
                 if child.kind == NODE_TEXT {
                     flowText(doc, c, innerX, innerW, &mut cy, &mut cursor, &mut rowHeight)
                     c = child.next_sibling

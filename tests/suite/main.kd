@@ -148,7 +148,7 @@ func checkWebPixels(file: str, blue: bool) -> bool uses /fs:ro, /io/stdout:wo {
 // offline suite and pass through only DNS and public trust settings.
 func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     var app = ["--mcp-stdio", "--desktop-web", "--allow-origin", "go.dev", "--window-shot", "docs.png", "--panel", "reader", "", "", "", ""]
-    var journey = ["--window", "--headless", "--desktop-web", "--allow-origin", "www.iana.org", "--allow-origin", "news.ycombinator.com", "", "", "", ""]
+    var journey = ["--window", "--headless", "--desktop-web", "--allow-origin", "www.iana.org", "--allow-origin", "news.ycombinator.com", "--allow-origin", "www.sqlite.org", "", "", "", ""]
     let extra = os.argc() - 2
     if extra > 4 || extra % 2 != 0 {
         return 2
@@ -159,7 +159,7 @@ func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
             return 2
         }
         app[8 + i] = a
-        journey[7 + i] = a
+        journey[9 + i] = a
     }
     let requests = b"{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://go.dev/doc/\"}}\n{\"name\":\"get_page_text\"}\n{\"name\":\"get_a11y_tree\"}\n{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://www.iana.org/\"}}\n{\"name\":\"list_tabs\"}\n"
     if !run("meo", app[..8 + extra], requests, "# Documentation") {
@@ -171,7 +171,7 @@ func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
         return 1
     }
     println("PASS go.dev over HTTPS, Markdown, accessibility and denied cross-origin navigation")
-    guard run("journey", journey[..7 + extra], b"", "MEO_JOURNEY_OK") else {
+    guard run("journey", journey[..9 + extra], b"", "MEO_JOURNEY_OK") else {
         return 1
     }
     guard checkWebPixels("docs.png", true) && checkWebPixels("news.png", false) else {

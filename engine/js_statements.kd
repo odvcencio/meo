@@ -1,0 +1,161 @@
+pkg meo.engine
+
+func declaration(vm: &mut Runtime, p: &mut JsParser) -> usize {
+    var head: usize
+    var tail: usize
+    while !p.bad {
+        let name = parseName(vm, p)
+        var expr: usize
+        if acceptToken(p, "=") {
+            expr = parseJsExpr(vm, p, 1)
+        }
+        let item = syntax(vm, p, Declare, name, expr, 0, 0)
+        if head == 0 {
+            head = item
+        } else {
+            vm.code[tail].next = item
+        }
+        tail = item
+        if !acceptToken(p, ",") {
+            break
+        }
+    }
+    if head == tail {
+        return head
+    }
+    return syntax(vm, p, Block, Value.{  }, head, 0, 0)
+}
+
+func jsStatement(vm: &mut Runtime, p: &mut JsParser) -> usize {
+    if p.depth >= 56 || p.bad {
+        p.bad = true
+        return 0
+    }
+    p.depth += 1
+    defer {
+        p.depth -= 1
+    }
+    if acceptToken(p, "export") {
+        let kind = if acceptToken(p, "default") {
+            2u8
+        } else {
+            1u8
+        }
+        let decl = jsStatement(vm, p)
+        if vm.code[decl].op != FunctionDecl && vm.code[decl].op != Declare {
+            p.bad = true
+            return 0
+        }
+        vm.code[decl].exportKind = kind
+        return decl
+    }
+    if acceptToken(p, ";") {
+        return syntax(vm, p, Block, Value.{  }, 0, 0, 0)
+    }
+    if acceptToken(p, "{") {
+        let body = parseStatements(vm, p)
+        expect(p, "}")
+        return syntax(vm, p, Block, Value.{  }, body, 0, 0)
+    }
+    if acceptToken(p, "if") {
+        expect(p, "(")
+        let test = parseJsExpr(vm, p, 1)
+        expect(p, ")")
+        let yes = jsStatement(vm, p)
+        var no: usize
+        if acceptToken(p, "else") {
+            no = jsStatement(vm, p)
+        }
+        return syntax(vm, p, Branch, Value.{  }, test, yes, no)
+    }
+    if acceptToken(p, "while") {
+        expect(p, "(")
+        let cond = parseJsExpr(vm, p, 1)
+        expect(p, ")")
+        let body = jsStatement(vm, p)
+        return syntax(vm, p, Loop, Value.{  }, cond, body, 0)
+    }
+    if acceptToken(p, "for") {
+        expect(p, "(")
+        let decl = acceptToken(p, "var") || acceptToken(p, "let") || acceptToken(p, "const")
+        let init = if decl {
+            declaration(vm, p)
+        } else {
+            parseJsExpr(vm, p, 1)
+        }
+        if decl && acceptToken(p, "of") {
+            let seq = parseJsExpr(vm, p, 1)
+            expect(p, ")")
+            let body = jsStatement(vm, p)
+            return syntax(vm, p, Iterate, vm.code[init].token, seq, body, 0)
+        }
+        expect(p, ";")
+        let test = parseJsExpr(vm, p, 1)
+        expect(p, ";")
+        let step = parseJsExpr(vm, p, 1)
+        expect(p, ")")
+        let body = jsStatement(vm, p)
+        let loop = syntax(vm, p, Loop, Value.{  }, test, body, step)
+        vm.code[init].next = loop
+        return syntax(vm, p, Block, Value.{  }, init, 0, 0)
+    }
+    if p.token.as_str() == "function" || p.token.as_str() == "async" {
+        let asyncFn = acceptToken(p, "async")
+        expect(p, "function")
+        let key = parseName(vm, p)
+        expect(p, "(")
+        let params = parseList(vm, p, ")", false)
+        let fn = parseLambda(vm, p, params, asyncFn, false)
+        return syntax(vm, p, FunctionDecl, key, fn, 0, 0)
+    }
+    var node: usize
+    if acceptToken(p, "return") {
+        var expr: usize
+        if p.token.len > 0 && p.token.as_str() != ";" && p.token.as_str() != "}" {
+            expr = parseJsExpr(vm, p, 1)
+        }
+        node = syntax(vm, p, ReturnStmt, Value.{  }, expr, 0, 0)
+    } else if acceptToken(p, "var") || acceptToken(p, "const") || acceptToken(p, "let") {
+        node = declaration(vm, p)
+    } else {
+        node = parseJsExpr(vm, p, 1)
+    }
+    let _end = acceptToken(p, ";")
+    return node
+}
+
+func parseStatements(vm: &mut Runtime, p: &mut JsParser) -> usize {
+    var head: usize
+    var tail: usize
+    while !p.bad && p.token.len != 0 && p.token.as_str() != "}" {
+        let start = p.start
+        let node = jsStatement(vm, p)
+        if head == 0 {
+            head = node
+        } else {
+            vm.code[tail].next = node
+        }
+        tail = node
+        if p.start <= start {
+            p.bad = true
+        }
+    }
+    return head
+}
+
+func compileJs(vm: &mut Runtime, source: []u8) -> usize {
+    if source.len > 131072 {
+        return 0
+    }
+    let saved = vm.used
+    let count = vm.compiled
+    var p = JsParser.{ src: source }
+    lex(&mut p)
+    let root = parseStatements(vm, &mut p)
+    if p.bad || p.token.len != 0 || vm.failed {
+        vm.used = saved
+        vm.compiled = count
+        return 0
+    }
+    return root
+}

@@ -1,0 +1,84 @@
+pkg meo.engine
+
+import std.text
+
+func moduleScope(vm: &mut Runtime, module: usize) -> usize {
+    if vm.scopes[module] == 0 {
+        let scope = allocObject(vm, JObject, 1)
+        vm.scopes[module] = scope.n as usize
+    }
+    return vm.scopes[module]
+}
+
+// Bind an import to the original member slot, preserving live updates.
+// An imported binding can be read but cannot be reassigned locally.
+func linkJs(vm: &mut Runtime, module: usize, dep: usize, remote: []u8, local: []u8) -> bool {
+    vm.failed = false
+    let dst = moduleScope(vm, module)
+    let key = jsString(vm, local)
+    if dst == 0 || vm.failed || findMember(vm, dst, key) != 0 {
+        return false
+    }
+    var i = vm.objects[vm.scopes[dep]].head
+    while i != 0 {
+        let entry = &vm.props[i]
+        if (remote.len == 0 && entry.exportKind == 2) || (entry.exportKind == 1 && text.Equal(rawValue(vm, entry.key), remote)) {
+            putMember(vm, dst, key, Value.{  })
+            let slot = findMember(vm, dst, key)
+            if slot == 0 {
+                return false
+            }
+            vm.props[slot].imported = i
+            return true
+        }
+        i = entry.prev
+    }
+    return false
+}
+
+func startJsModule(st: &mut ScriptState, doc: &mut Document, module: usize, source: []u8) -> Value {
+    let vm = &mut st.vm
+    vm.failed = false
+    vm.returning = false
+    vm.paused = false
+    let local = moduleScope(vm, module)
+    let root = compileJs(vm, source)
+    if local == 0 || (root == 0 && text.TrimAscii(source).len > 0) {
+        return Value.{  }
+    }
+    let completion = newPromise(vm)
+    vm.asyncResult = completion
+    runStatements(st, doc, local, root)
+    if !vm.paused {
+        settle(vm, completion, Value.{  }, vm.failed)
+    }
+    vm.asyncResult = Value.{  }
+    vm.paused = false
+    vm.returning = false
+    return completion
+}
+
+// Reclaim call frames, arrays and intermediate strings after an event
+// unless they escaped into an older object, listener or queued job.
+func enterTurn(vm: &mut Runtime) {
+    if vm.inTurn {
+        return
+    }
+    vm.inTurn = true
+    vm.keep = false
+    vm.savedObjects = vm.allocated
+    vm.savedMembers = vm.members
+    vm.savedBytes = vm.used
+}
+
+func leaveTurn(vm: &mut Runtime) {
+    if !vm.inTurn || vm.waiting.kind != 0 || vm.jobCount != 0 {
+        return
+    }
+    if !vm.keep {
+        vm.allocated = vm.savedObjects
+        vm.members = vm.savedMembers
+        vm.used = vm.savedBytes
+    }
+    vm.inTurn = false
+}

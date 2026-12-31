@@ -18,7 +18,7 @@ var complete: bool
 
 var releaseInput: bool
 
-var frames: [3]compositor.Framebuffer
+var frames: [7]compositor.Framebuffer
 
 var captured: usize
 
@@ -76,7 +76,45 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
         assert(str.contains(page, "Domain Names") && str.contains(page, "Number Resources"))
         if name == "web-done" {
             assert(desk.count == 1 && captured == 3)
-            complete = true
+        }
+    } else if name == "thread" || name == "expanded" || name == "collapsed" {
+        assert(url == "https://news.ycombinator.com/item?id=1")
+        let collapsed = name == "collapsed"
+        assert(str.contains(page, "[3 more]") == collapsed)
+        assert(str.contains(page, "the rising star") != collapsed && str.contains(page, "Is there anywhere") != collapsed)
+        if name != "expanded" {
+            frame()
+        }
+    } else if name == "sqlite" || name == "closed-search" {
+        assert(url == "https://www.sqlite.org/index.html" && !str.contains(page, "Search Documentation"))
+    } else if name == "apps-done" {
+        assert(captured == 6 && url == "https://www.sqlite.org/search?s=d&q=json")
+        assert(str.contains(page, "Search results") && str.contains(page, "for: json") && str.contains(page, "json1.html"))
+        var rows: usize
+        var bottom: i32
+        for i in 0..desk.lens.count {
+            let item = &desk.lens.items[i]
+            if item.role.as_str() == "row" && item.w >= 760 && item.h > 0 && item.y >= bottom {
+                bottom = item.y + item.h
+                rows += 1
+            }
+        }
+        assert(rows >= 5)
+        frame()
+        complete = true
+    } else if name == "has-focus" || name == "typed" {
+        assert(str.contains(page, "Search Documentation"))
+        var focused = false
+        for i in 0..desk.lens.count {
+            let item = &desk.lens.items[i]
+            if item.focused && item.role.as_str() == "textbox" {
+                focused = true
+            }
+        }
+        assert(focused)
+        if name == "typed" {
+            assert(str.contains(page, "value=\"json\""))
+            frame()
         }
     } else if name == "news" {
         assert(desk.active == 1 && desk.count == 2 && url == "https://news.ycombinator.com/")
@@ -132,13 +170,13 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
         releaseInput = false
         return compositor.WindowAction(&mut desk, ev)
     }
-    let ack = [(step as u8) | (if online {
-        128u8
+    let base = if online {
+        128usize
     } else {
-        0u8
+        0usize
     }
-    )]
-    assert(step < 128 && cell.WriteFrame(actor.stdin_w, ack[..], 1).err == 0)
+    let ack = [((base + step) % 256) as u8]
+    assert(step < 256 && cell.WriteFrame(actor.stdin_w, ack[..], 1).err == 0)
     var buf: [32]u8
     let read = cell.ReadFrame(actor.stdout_r, buf[..], buf.len)
     assert(read.err == 0 && read.val > 0)
@@ -163,6 +201,14 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
         control(ev, "button", "Send signal")
     } else if name == "mars" {
         control(ev, "button", "Mars")
+    } else if name == "collapse" {
+        control(ev, "link", "[–]")
+    } else if name == "expand" {
+        control(ev, "link", "[3 more]")
+    } else if name == "open-search" || name == "close-search" {
+        control(ev, "link", "Search")
+    } else if name == "submit-search" {
+        control(ev, "button", "Go")
     } else if name == "root-link" {
         control(ev, "link", "Root Zone Management")
     } else if name == "reader" {
@@ -217,7 +263,7 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     let rc = browser()
     assert(rc == 0 && complete)
     let local = ["signal.png", "guide.png", "mars.png"]
-    let sites = ["iana.png", "root.png", "news.png"]
+    let sites = ["iana.png", "root.png", "news.png", "thread.png", "collapsed.png", "search.png", "results.png"]
     let names = if online {
         sites[..]
     } else {

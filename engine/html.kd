@@ -21,6 +21,7 @@ struct Attr {
     name_len: u32,
     val_off: u32,
     val_len: u32,
+    valCapacity: u32,
 }
 
 struct DomNode {
@@ -34,6 +35,7 @@ struct DomNode {
     tag_len: u32,
     text_off: u32,
     text_len: u32,
+    textCapacity: u32,
     spaceBefore: bool,
     sheetStart: usize,
     sheetSize: usize,
@@ -65,6 +67,7 @@ struct DomNode {
     shift: i32,
     rightEdge: bool,
     centerItems: bool,
+    floatSide: i32,
     intrinsicFlex: bool,
     backgroundKey: usize,
     imageKey: usize,
@@ -115,6 +118,7 @@ struct Document {
     pool: [262144]u8,
     sheets: [524288]u8,
     sheetBytes: usize,
+    styleVersion: usize,
     backgrounds: [32]Backdrop,
     backgroundCount: usize,
 }
@@ -290,6 +294,7 @@ func isTagChar(c: u8) -> bool {
 func NewDocument(doc: &mut Document) {
     doc.usedPixels = 0
     doc.sheetBytes = 0
+    doc.styleVersion = 0
     doc.backgroundCount = 0
     doc.node_count = 1
     doc.attr_count = 0
@@ -366,6 +371,9 @@ func GetAttr(doc: &Document, idx: i32, name: []u8) -> ?[]u8 {
 }
 
 func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
+    if protocol.eqAsciiCI(name, b"media") {
+        doc.styleVersion = 0
+    }
     if doc.nodes[idx as usize].privateInput && protocol.eqAsciiCI(name, b"value") {
         return false
     }
@@ -376,9 +384,13 @@ func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
             // Reuse the latest value for repeated typing. Without this,
             // typing n characters consumes n*(n+1)/2 bytes of the pool.
             let off = doc.attrs[a as usize].val_off as usize
-            let size = doc.attrs[a as usize].val_len as usize
-            if off + size == doc.pool_len && val.len <= MAX_POOL - off {
-                doc.pool_len = text.Put(doc.pool[..], off, val)
+            let capacity = doc.attrs[a as usize].valCapacity as usize
+            if val.len <= capacity || (off + capacity == doc.pool_len && val.len <= MAX_POOL - off) {
+                let end = text.Put(doc.pool[..], off, val)
+                if end > doc.pool_len {
+                    doc.pool_len = end
+                    doc.attrs[a as usize].valCapacity = val.len as u32
+                }
                 doc.attrs[a as usize].val_len = val.len as u32
                 return true
             }
@@ -389,6 +401,7 @@ func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
             }
             doc.attrs[a as usize].val_off = vo
             doc.attrs[a as usize].val_len = vl
+            doc.attrs[a as usize].valCapacity = vl
             return true
         }
         a = doc.attrs[a as usize].next
@@ -405,7 +418,7 @@ func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
     }
     let slot = doc.attr_count as i32
     doc.attr_count += 1
-    doc.attrs[slot as usize] = Attr.{ next: doc.nodes[idx as usize].first_attr, name_off: no, name_len: nl, val_off: vo, val_len: vl }
+    doc.attrs[slot as usize] = Attr.{ next: doc.nodes[idx as usize].first_attr, name_off: no, name_len: nl, val_off: vo, val_len: vl, valCapacity: vl }
     doc.nodes[idx as usize].first_attr = slot
     return true
 }
@@ -424,7 +437,17 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
     if idx < 0i32 || (idx as usize) >= doc.node_count {
         return false
     }
+    let parent = doc.nodes[idx as usize].parent
+    if text.Equal(NodeTag(doc, idx), b"style") || (parent > 0 && text.Equal(NodeTag(doc, parent), b"style")) {
+        doc.styleVersion = 0
+    }
     if doc.nodes[idx as usize].kind == NODE_TEXT {
+        let current = &mut doc.nodes[idx as usize]
+        if txt.len <= current.textCapacity as usize {
+            let _written = text.Put(doc.pool[..], current.text_off as usize, txt)
+            current.text_len = txt.len as u32
+            return true
+        }
         var to: u32
         var tl: u32
         if !poolAdd(doc, txt, &mut to, &mut tl) {
@@ -432,6 +455,7 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
         }
         doc.nodes[idx as usize].text_off = to
         doc.nodes[idx as usize].text_len = tl
+        doc.nodes[idx as usize].textCapacity = tl
         return true
     }
     let first = doc.nodes[idx as usize].first_child
@@ -454,6 +478,10 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
     }
     doc.nodes[child as usize].text_off = to
     doc.nodes[child as usize].text_len = tl
+    doc.nodes[child as usize].textCapacity = tl
+    if first >= 0 {
+        doc.styleVersion = 0
+    }
     var old = first
     while old >= 0i32 && old != child {
         retireTree(doc, old)
@@ -504,13 +532,21 @@ func collectLabel(doc: &Document, idx: i32, mut out: []mut u8, at: usize, access
     return p
 }
 
+func connected(doc: &Document, idx: i32) -> bool {
+    var parent = idx
+    while parent > 0 {
+        parent = doc.nodes[parent as usize].parent
+    }
+    return parent == 0
+}
+
 func FindById(doc: &Document, id: []u8) -> i32 {
     for i in 1..doc.node_count {
         if doc.nodes[i].kind != NODE_ELEM {
             continue
         }
         let a = GetAttr(doc, i as i32, b"id")
-        if a.is_some() && text.Equal(a.val, id) {
+        if a.is_some() && text.Equal(a.val, id) && connected(doc, i as i32) {
             return i as i32
         }
     }
@@ -589,6 +625,32 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                 continue
             }
             let rawTag = html[ts..i]
+            // An omitted end tag closes at the next sibling. Never
+            // cross a nested table, list or select while looking for it.
+            let row = protocol.eqAsciiCI(rawTag, b"tr")
+            let column = protocol.eqAsciiCI(rawTag, b"td") || protocol.eqAsciiCI(rawTag, b"th")
+            if row || column || protocol.eqAsciiCI(rawTag, b"li") || protocol.eqAsciiCI(rawTag, b"option") {
+                var parent = cur
+                var level = depth
+                while parent > 0 && level > 0 {
+                    let open = NodeTag(doc, parent)
+                    if row && (text.Equal(open, b"table") || text.Equal(open, b"thead") || text.Equal(open, b"tbody") || text.Equal(open, b"tfoot")) {
+                        cur = parent
+                        depth = level
+                        break
+                    }
+                    if text.Equal(open, b"table") || (column && text.Equal(open, b"tr")) || (!row && !column && (text.Equal(open, b"ul") || text.Equal(open, b"ol") || text.Equal(open, b"select"))) {
+                        break
+                    }
+                    parent = doc.nodes[parent as usize].parent
+                    level -= 1
+                    if !row && (protocol.eqAsciiCI(open, rawTag) || (column && (text.Equal(open, b"th") || text.Equal(open, b"td")))) {
+                        cur = parent
+                        depth = level
+                        break
+                    }
+                }
+            }
             let el = appendNode(doc, cur, NODE_ELEM)
             if el < 0i32 {
                 break

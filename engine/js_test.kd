@@ -1,0 +1,143 @@
+pkg meo.engine
+
+import meo.protocol
+
+test "compiled closures retain state and short circuit expressions" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<p>start</p>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(!runClassic(&mut st, &mut doc, b"console.log('partial'); let x = ("))
+    assert(st.vm.compiled == 0 && st.vm.used == 0 && st.console_len == 0)
+    assert(runClassic(&mut st, &mut doc, b"function make(n){return step=>{n+=step;return n;};} const inc = make(2); if (false && inc(8)) {console.log('oops')} else {console.log(inc(3), inc(2)*2+1)}"))
+    assert(st.console_buf[..st.console_len].as_str() == "5 15\n")
+    assert(!runClassic(&mut st, &mut doc, b"while(true){}"))
+    assert(st.aborted)
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"console.log(typeof inc)"))
+    assert(st.console_buf[..st.console_len].as_str() == "undefined\n")
+}
+
+test "delegated events reuse code, DOM storage and stylesheet parsing" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body><style id='theme'>button.on{color:#123456}</style><button data-label-text='close'><span id='label'>open</span></button></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"document.addEventListener('DOMContentLoaded',()=>{ document.querySelectorAll('button').forEach(b=>{b.dataset.ready='yes'}); document.addEventListener('click',e=>{ const b=e.target.closest('button'); if(b.dataset.ready==='yes'){ e.preventDefault(); e.target.textContent=b.classList.toggle('on')?b.dataset.labelText:'open'; } }); });"))
+    assert(fireEvent(&mut st, &mut doc, 0, "DOMContentLoaded"))
+    let idx = FindById(&doc, b"label")
+    let btn = doc.nodes[idx as usize].parent as usize
+    assert(Dispatch(&mut st, &mut doc, idx, true) && st.vm.prevented)
+    ApplyStylesAt(&mut doc, 800)
+    assert(doc.nodes[btn].fg == 0x123456)
+    let version = doc.styleVersion
+    let used = doc.pool_len
+    let compiled = st.vm.compiled
+    let objects = st.vm.allocated
+    let members = st.vm.members
+    let bytes = st.vm.used
+    for i in 0..250 {
+        assert(Dispatch(&mut st, &mut doc, idx, true) && st.vm.prevented)
+        ApplyStylesAt(&mut doc, 800)
+        assert((doc.nodes[btn].fg == 0x123456) == (i % 2 == 1))
+        assert(doc.styleVersion == version && doc.pool_len == used)
+        assert(st.vm.compiled == compiled && st.vm.allocated == objects && st.vm.members == members && st.vm.used == bytes)
+    }
+    assert(SetNodeText(&mut doc, FindById(&doc, b"theme"), b"button.on{color:#abcdef}"))
+    ApplyStylesAt(&mut doc, 800)
+    assert(doc.styleVersion != version && doc.nodes[btn].fg == 0xabcdef)
+}
+
+test "removed subtrees leave selectors and private inputs hide their value" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body><ul><li id='old'>a<li>b</ul><input type=password value='test'></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const list=document.querySelector('ul'); console.log(list.children.length); const item=document.createElement('li'); item.id='new'; list.replaceChildren(item); console.log(list.firstElementChild.id); item.remove(); const el=document.querySelector('input'); console.log(el.value.length,el.hasAttribute('value'));"))
+    assert(st.console_buf[..st.console_len].as_str() == "2\nnew\n0 false\n")
+    assert(FindById(&doc, b"old") < 0 && FindById(&doc, b"new") < 0)
+}
+
+test "promise reactions join the queue when ready and run before timers" {
+    var doc: Document
+    ParseHtml(&mut doc, b"")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"setTimeout(()=>console.log('D'),30); Promise.resolve('A').then(v=>{ console.log(v);return 'C'; }).then(v=>console.log(v)); queueMicrotask(()=>console.log('B'));"))
+    var out: [2049]u8
+    assert(jsRequest(&mut st, &mut doc, out[..]) == 2 && out[0] == protocol.TIMER && out[1] == 30)
+    assert(st.console_buf[..st.console_len].as_str() == "A\nB\nC\n")
+    jsReply(&mut st, &mut doc, b"")
+    assert(st.console_buf[..st.console_len].as_str() == "A\nB\nC\nD\n" && st.vm.jobCount == 0)
+}
+
+test "array indexing survives sparse keys, splice and interleaved writes" {
+    var doc: Document
+    ParseHtml(&mut doc, b"")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const xs=[1,2,3]; const ys=[4]; xs.push(ys[0]); xs.splice(1,1); xs[5]=6; console.log(xs[0],xs[1],xs[2],xs[5]);"))
+    assert(st.console_buf[..st.console_len].as_str() == "1 3 4 6\n")
+}
+
+test "Promise.all resumes async functions in input order and rejects malformed JSON" {
+    var doc: Document
+    ParseHtml(&mut doc, b"")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"async function get(path){const r=await fetch(path);const data=await r.json();return data.name;} Promise.all([get('/a'),'B',get('/c')]).then(v=>console.log(v.join(''))).catch(()=>console.log('bad')); get('/err').catch(()=>console.log('caught'));"))
+    var out: [2049]u8
+    let a = jsRequest(&mut st, &mut doc, out[..])
+    assert(out[0] == protocol.JS_DATA && out[1..a].as_str() == "/a")
+    jsReply(&mut st, &mut doc, b"{\"name\":\"A\"}")
+    let c = jsRequest(&mut st, &mut doc, out[..])
+    assert(out[1..c].as_str() == "/c" && st.console_len == 0)
+    jsReply(&mut st, &mut doc, b"{\"name\":\"C\"}")
+    let err = jsRequest(&mut st, &mut doc, out[..])
+    assert(out[1..err].as_str() == "/err")
+    jsReply(&mut st, &mut doc, b"broken")
+    assert(st.vm.jobCount == 0 && st.console_buf[..st.console_len].as_str() == "ABC\ncaught\n")
+}
+
+test "await preserves branch, loop and assignment progress across suspensions" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<p>start</p>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"async function run(){let out=''; for(const x of ['a','b']){if(x){const v=await Promise.resolve(x);out+=v;} out+='!';} for(let i=0;i<2;i++){await Promise.resolve(0);out+=i;} document.querySelector('p').textContent=await Promise.resolve(out);return out;} run().then(result=>console.log(result,document.querySelector('p').textContent));"))
+    assert(st.vm.jobCount == 0 && st.console_buf[..st.console_len].as_str() == "a!b!01 a!b!01\n")
+}
+
+test "GET search preserves form order and excludes credentials and disabled inputs" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form action='search?prev=1' method='GET'><select name='s'><option value='a'>A<option value='d' selected>D</select><input type='password' value='private' name='secret'><input name='token' type='hidden' value='private'><input disabled name='off' value='off'><input type='search' id='query' name='q' value='A+B &amp; C'><input id='go' type='submit' value='Go' name='button'></form>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var out: [2048]u8
+    let base = b"https://example.com/docs/page"
+    let q = FindById(&doc, b"query")
+    let submitter = FindById(&doc, b"go")
+    assert(Submit(&mut st, &mut doc, q, false, base, out[..]) == 0)
+    let enter = Submit(&mut st, &mut doc, q, true, base, out[..])
+    assert(out[..enter].as_str() == "https://example.com/docs/search?s=d&q=A%2BB%20%26%20C")
+    let click = Submit(&mut st, &mut doc, submitter, false, base, out[..])
+    assert(out[..click].as_str() == "https://example.com/docs/search?s=d&q=A%2BB%20%26%20C&button=Go")
+    assert(Submit(&mut st, &mut doc, q, true, base, out[..39]) == 0)
+    assert(SetAttr(&mut doc, 1, b"action", b"//elsewhere.com/search"))
+    assert(Submit(&mut st, &mut doc, q, true, base, out[..]) == 0)
+    assert(SetAttr(&mut doc, 1, b"action", b"/search"))
+    assert(SetAttr(&mut doc, 1, b"method", b"post"))
+    assert(Submit(&mut st, &mut doc, q, true, base, out[..]) == 0)
+}
+
+test "submit events bubble and cancellation stops default navigation" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form onclick='console.log(1)' onsubmit='console.log(2)'><button>Go</button></form>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"document.addEventListener('submit',e=>{e.preventDefault();console.log(e.type);});"))
+    assert(Dispatch(&mut st, &mut doc, 2, true))
+    var out: [2048]u8
+    assert(Submit(&mut st, &mut doc, 2, false, b"https://example.com/", out[..]) == 0)
+    assert(st.vm.prevented && st.console_buf[..st.console_len].as_str() == "1\n2\nsubmit\n")
+}

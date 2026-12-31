@@ -138,11 +138,12 @@ func declarations(doc: &mut Document, idx: i32, owner: i32, decls: []u8, custom:
 }
 
 func cascade(doc: &mut Document, idx: i32) {
+    let bits = elementMask(doc, idx)
     var matched: [2048]usize
     var count: usize
     for i in 0..ruleCount {
         let r = &rules[order[i]]
-        if matchSelector(doc, idx, sheet[r.start..r.end], &r.selector) {
+        if (bits & r.required) == r.required && matchSelector(doc, idx, sheet[r.start..r.end], &r.selector) {
             matched[count] = order[i]
             count += 1
         }

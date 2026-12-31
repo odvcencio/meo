@@ -21,7 +21,7 @@ test "modules resolve from their importer, share live exports and run queued cal
     let third = Advance(&mut load, &mut doc, &mut st, b"export let count = 3; export function inc() { count++; }", false, out[..])
     assert(out[1..third].as_str() == "https://example.com/app/report.js")
     let done = Advance(&mut load, &mut doc, &mut st, b"import { count } from './js/state.js'; export default function emit() { console.log(count); }", false, out[..])
-    assert(done == 0 && st.count == 1 && load.count == 3 && !load.modules[0].failed)
+    assert(done == 0 && st.vm.listenerCount == 1 && load.count == 3 && !load.modules[0].failed)
     assert(Dispatch(&mut st, &mut doc, 1, true))
     assert(st.console_buf[..st.console_len].as_str() == "3\n22\nclick\n4\n")
 }

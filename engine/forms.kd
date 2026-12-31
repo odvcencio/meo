@@ -1,0 +1,136 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+func submitButton(doc: &Document, idx: i32) -> bool {
+    let tag = NodeTag(doc, idx)
+    let button = text.Equal(tag, b"button")
+    if !button && !text.Equal(tag, b"input") {
+        return false
+    }
+    let kind = GetAttr(doc, idx, b"type") ?? b""
+    return (button && kind.len == 0) || protocol.eqAsciiCI(kind, b"submit")
+}
+
+func formOwner(doc: &Document, idx: i32) -> i32 {
+    var p = doc.nodes[idx as usize].parent
+    while p > 0 {
+        if text.Equal(NodeTag(doc, p), b"form") {
+            return p
+        }
+        p = doc.nodes[p as usize].parent
+    }
+    return -1
+}
+
+func searchInput(doc: &Document, idx: i32) -> bool {
+    if !text.Equal(NodeTag(doc, idx), b"input") {
+        return false
+    }
+    let kind = GetAttr(doc, idx, b"type") ?? b"text"
+    return protocol.eqAsciiCI(kind, b"text") || protocol.eqAsciiCI(kind, b"search")
+}
+
+func selectValue(doc: &Document, idx: i32) -> ?[]u8 {
+    var c = doc.nodes[idx as usize].first_child
+    var choice = -1i32
+    while c > 0 {
+        if text.Equal(NodeTag(doc, c), b"option") && GetAttr(doc, c, b"disabled").is_none() {
+            if choice < 0 || GetAttr(doc, c, b"selected").is_some() {
+                choice = c
+            }
+        }
+        c = doc.nodes[c as usize].next_sibling
+    }
+    if choice < 0 {
+        return none
+    }
+    let value = GetAttr(doc, choice, b"value")
+    if value.is_some() {
+        return value
+    }
+    let first = doc.nodes[choice as usize].first_child
+    if first > 0 && doc.nodes[first as usize].kind == NODE_TEXT {
+        return some(text.TrimAscii(NodeText(doc, first)))
+    }
+    return none
+}
+
+// Only expose public search controls to history and the address bar.
+// The supervisor applies the navigation policy to the resolved URL.
+func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, base: []u8, mut out: []mut u8) -> usize {
+    if st.vm.prevented || target <= 0 || base.len == 0 || doc.nodes[target as usize].disabled {
+        return 0
+    }
+    if !submitButton(doc, target) && !(enter && searchInput(doc, target)) {
+        return 0
+    }
+    let form = formOwner(doc, target)
+    if form < 0 || !connected(doc, form) || GetAttr(doc, target, b"form").is_some() {
+        return 0
+    }
+    if !fireEvent(st, doc, form, "submit") || st.vm.prevented {
+        return 0
+    }
+    let method = GetAttr(doc, form, b"method") ?? b"get"
+    if !protocol.eqAsciiCI(method, b"get") || GetAttr(doc, target, b"formmethod").is_some() || GetAttr(doc, target, b"formaction").is_some() {
+        return 0
+    }
+    let action = text.TrimAscii(GetAttr(doc, form, b"action") ?? b"")
+    let size = protocol.ResourceUrl(base, if action.len == 0 {
+        base
+    } else {
+        action
+    }, out)
+    if size == 0 {
+        return 0
+    }
+    let fragment = text.FindByte(out[..size], 35) ?? size
+    var pos = text.FindByte(out[..fragment], 63) ?? fragment
+    var sep = 63u8
+    for i in 1..doc.node_count {
+        let idx = i as i32
+        let node = &doc.nodes[i]
+        if node.kind != NODE_ELEM || node.disabled || node.privateInput {
+            continue
+        }
+        let key = GetAttr(doc, idx, b"name") ?? b""
+        if key.len == 0 || formOwner(doc, idx) != form || GetAttr(doc, idx, b"form").is_some() {
+            continue
+        }
+        var value: []u8 = b""
+        if searchInput(doc, idx) || (target == idx && submitButton(doc, idx)) {
+            value = GetAttr(doc, idx, b"value") ?? b""
+        } else if text.Equal(NodeTag(doc, idx), b"select") && GetAttr(doc, idx, b"disabled").is_none() {
+            let choice = selectValue(doc, idx)
+            if choice.is_none() {
+                continue
+            }
+            value = choice.val
+        } else {
+            continue
+        }
+        if pos >= out.len {
+            return 0
+        }
+        out[pos] = sep
+        sep = 38
+        pos += 1
+        let name = text.EncodeUrl(key, out[pos..])
+        if name.is_none() || name.val.len >= out.len - pos {
+            return 0
+        }
+        pos += name.val.len
+        out[pos] = 61
+        pos += 1
+        let encoded = text.EncodeUrl(value, out[pos..])
+        if encoded.is_none() {
+            return 0
+        }
+        pos += encoded.val.len
+    }
+    return pos
+}

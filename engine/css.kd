@@ -136,6 +136,14 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
     let em = protocol.FontSize(node.font_scale)
     if protocol.eqAsciiCI(prop, b"fill") {
         vectorFill(doc, idx, val)
+    } else if protocol.eqAsciiCI(prop, b"float") {
+        node.floatSide = if text.Equal(val, b"right") {
+            1i32
+        } else if text.Equal(val, b"left") {
+            -1i32
+        } else {
+            0i32
+        }
     } else if protocol.eqAsciiCI(prop, b"position") {
         node.fixed = text.Equal(val, b"fixed")
     } else if protocol.eqAsciiCI(prop, b"right") {
@@ -385,6 +393,7 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         node.fixed = false
         node.shift = 0
         node.centerItems = false
+        node.floatSide = 0
         node.intrinsicFlex = false
         node.rightEdge = false
         node.backgroundKey = 0

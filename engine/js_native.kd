@@ -1,0 +1,220 @@
+pkg meo.engine
+
+import std.text
+
+func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    let global = receiver.kind == JUndefined || (receiver.kind == JObject && receiver.n == 1)
+    let first = if args.len > 0 {
+        args[0]
+    } else {
+        Value.{  }
+    }
+    if (global || receiver.kind == JElement) && method == "addEventListener" {
+        if first.kind != JString || args.len < 2 || args[1].kind != JFunction || vm.listenerCount == vm.listeners.len {
+            return jsFail(vm)
+        }
+        let idx = if global {
+            0i32
+        } else {
+            receiver.n
+        }
+        vm.keep = true
+        vm.listeners[vm.listenerCount] = Listener.{ node: idx, event: first, callback: args[1] }
+        vm.listenerCount += 1
+        return Value.{  }
+    }
+    if receiver.kind == JElement {
+        return domCall(st, doc, receiver.n, method, args)
+    }
+    if receiver.kind == JClasses {
+        return classCall(vm, doc, receiver.n, method, args)
+    }
+    if receiver.kind == JString {
+        return stringCall(vm, receiver, method, args)
+    }
+    if receiver.kind == JArray {
+        return arrayCall(st, doc, receiver, method, args)
+    }
+    if receiver.kind == JResponse {
+        return responseValue(vm, receiver, method)
+    }
+    if receiver.kind == JEvent {
+        if method == "preventDefault" {
+            vm.prevented = true
+        }
+        if method == "stopImmediatePropagation" {
+            vm.immediate = true
+        }
+        if method == "stopPropagation" || vm.immediate {
+            vm.stopped = true
+        }
+        return Value.{  }
+    }
+    if receiver.kind == JPromise && (method == "then" || method == "catch") && first.kind == JFunction {
+        let promise = newPromise(vm)
+        let kind = if method == "then" {
+            ThenJob
+        } else {
+            CatchJob
+        }
+        return queueJs(vm, JsJob.{ kind: kind, fn: first, promise: promise, depends: receiver })
+    }
+    if receiver.kind == JNative {
+        let api = rawValue(vm, receiver).as_str()
+        if api == "Promise" && method == "all" {
+            return collectPromises(vm, first)
+        }
+        if api == "Promise" && (method == "resolve" || method == "reject") {
+            let promise = newPromise(vm)
+            settle(vm, promise, first, method == "reject")
+            return promise
+        }
+        if method == "call" && first.kind == JArray {
+            return arrayCall(st, doc, first, api, args[1..])
+        }
+        if api == "console" && method == "log" {
+            for i in 0..args.len {
+                let value = jsText(vm, args[i])
+                if value.len + 2 > st.console_buf.len - st.console_len {
+                    return jsFail(vm)
+                }
+                if i > 0 {
+                    st.console_len = text.Put(st.console_buf[..], st.console_len, b" ")
+                }
+                st.console_len = text.Put(st.console_buf[..], st.console_len, value)
+            }
+            st.console_len = text.Put(st.console_buf[..], st.console_len, b"\n")
+            return Value.{  }
+        }
+    }
+    if !global {
+        return jsFail(vm)
+    }
+    if method == "URL" {
+        return jsUrl(vm, first)
+    }
+    if method == "String" {
+        return jsString(vm, jsText(vm, first))
+    }
+    if method == "parseInt" || method == "parseFloat" || method == "Number" {
+        return jsInt(jsText(vm, first))
+    }
+    if method == "isNaN" {
+        return boolean(first.kind != JNumber)
+    }
+    if method == "fetch" && args.len == 1 && first.kind == JString && first.size > 0 && first.size <= 2048 {
+        let promise = newPromise(vm)
+        return queueJs(vm, JsJob.{ kind: FetchJob, promise: promise, arg: first })
+    }
+    if method == "queueMicrotask" && first.kind == JFunction {
+        return queueJs(vm, JsJob.{ kind: Microtask, fn: first })
+    }
+    if method == "setTimeout" && first.kind == JFunction {
+        let delay = if args.len >= 2 {
+            args[1].n
+        } else {
+            0i32
+        }
+        if delay < 0 || delay > 100 {
+            return jsFail(vm)
+        }
+        let _task = queueJs(vm, JsJob.{ kind: TimerJob, fn: first, arg: num(delay) })
+        return num(vm.jobCount as i32)
+    }
+    return jsFail(vm)
+}
+
+func runClassic(st: &mut ScriptState, doc: &mut Document, source: []u8) -> bool {
+    let vm = &mut st.vm
+    vm.failed = false
+    vm.returning = false
+    vm.paused = false
+    let root = compileJs(vm, source)
+    if root == 0 {
+        return false
+    }
+    runStatements(st, doc, 1, root)
+    let ok = !vm.failed
+    vm.returning = false
+    vm.paused = false
+    drainJs(st, doc)
+    return ok && !st.aborted
+}
+
+func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str) -> bool {
+    let vm = &mut st.vm
+    enterTurn(vm)
+    defer leaveTurn(vm)
+    vm.prevented = false
+    vm.stopped = false
+    vm.immediate = false
+    vm.target = target
+    let count = vm.listenerCount
+    var node = target
+    var ok = true
+    while node >= 0 && !vm.stopped && !st.aborted {
+        vm.current = node
+        if name == "click" || name == "submit" {
+            let inline = GetAttr(doc, node, if name == "submit" {
+                b"onsubmit"
+            } else {
+                b"onclick"
+            })
+            if inline.is_some() && inline.val.len > 0 {
+                let index = node as usize + (if name == "submit" {
+                    vm.inlineCode.len / 2
+                } else {
+                    0usize
+                }
+                )
+                vm.failed = false
+                if vm.inlineCode[index] == 0 {
+                    let root = compileJs(vm, inline.val)
+                    vm.keep = true
+                    vm.inlineCode[index] = root
+                }
+                let start = vm.inlineCode[index]
+                if start != 0 {
+                    vm.returning = false
+                    vm.paused = false
+                    runStatements(st, doc, 1, start)
+                    if vm.returning && vm.result.kind == JBool && !truth(vm.result) {
+                        vm.prevented = true
+                    }
+                    vm.returning = false
+                    vm.paused = false
+                }
+                if start == 0 || vm.failed {
+                    ok = false
+                }
+            }
+        }
+        for i in 0..count {
+            let h = vm.listeners[i]
+            if vm.immediate {
+                break
+            }
+            if h.node == node && rawValue(vm, h.event).as_str() == name {
+                vm.failed = false
+                let event = if name == "click" {
+                    1i32
+                } else if name == "submit" {
+                    2i32
+                } else if name == "DOMContentLoaded" {
+                    3i32
+                } else {
+                    0i32
+                }
+                let args = [Value.{ kind: JEvent, n: event }]
+                let _result = invokeJs(st, doc, h.callback, args[..], element(node))
+                if vm.failed {
+                    ok = false
+                }
+            }
+        }
+        node = doc.nodes[node as usize].parent
+    }
+    drainJs(st, doc)
+    return ok && !st.aborted
+}

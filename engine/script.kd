@@ -22,6 +22,7 @@ struct ScriptVar {
 }
 
 struct ScriptState {
+    vm: Runtime,
     vars: [64]ScriptVar,
     scope: usize,
     exporting: bool,
@@ -50,6 +51,7 @@ struct ScriptState {
 }
 
 func InitScript(st: &mut ScriptState) {
+    initRuntime(&mut st.vm)
     st.count = 0
     st.scope = 0
     st.exporting = false

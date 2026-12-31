@@ -86,7 +86,11 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
         let tag = NodeTag(doc, idx)
         var roleOpt = GetAttr(doc, idx, b"role")
         if roleOpt.is_none() {
-            roleOpt = roleForTag(tag)
+            roleOpt = if submitButton(doc, idx) {
+                some(b"button")
+            } else {
+                roleForTag(tag)
+            }
         }
         if roleOpt.is_some() {
             let role = roleOpt.val
@@ -101,7 +105,11 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
                     nameLen = text.Put(nameBuf[..], 0, fallback.val)
                 }
             } else if text.Equal(tag, b"input") {
-                let ph = GetAttr(doc, idx, b"placeholder")
+                let ph = GetAttr(doc, idx, if submitButton(doc, idx) {
+                    b"value"
+                } else {
+                    b"placeholder"
+                })
                 if ph.is_some() && ph.val.len <= nameBuf.len {
                     nameLen = text.Put(nameBuf[..], 0, ph.val)
                 }

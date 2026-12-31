@@ -51,6 +51,8 @@ func cssLength(raw: []u8, em: i32) -> i32 {
     var px = (n + 500) / 1000
     if protocol.eqAsciiCI(unit, b"pt") {
         px = (n + 375) / 750
+    } else if protocol.eqAsciiCI(unit, b"ex") {
+        px = (n * em + 1000) / 2000
     } else if protocol.eqAsciiCI(unit, b"rem") {
         px = (n * 16 + 500) / 1000
     } else if protocol.eqAsciiCI(unit, b"em") {

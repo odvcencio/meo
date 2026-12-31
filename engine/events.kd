@@ -122,6 +122,13 @@ func listen(st: &mut ScriptState, s: &mut Scanner, target: i32) -> bool {
 }
 
 func Dispatch(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool) -> bool {
+    st.steps = 0
+    st.aborted = false
+    let delivered = fireEvent(st, doc, node, if click {
+        "click"
+    } else {
+        "input"
+    })
     let count = st.count
     for i in 0..count {
         let h = &st.handlers[i]
@@ -134,7 +141,7 @@ func Dispatch(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool) 
             }
         }
     }
-    return drainJobs(st, doc) && refresh(st, doc)
+    return drainJobs(st, doc) && refresh(st, doc) && delivered
 }
 
 // Only the page loader can suspend a top-level script for a JSON GET.

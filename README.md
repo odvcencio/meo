@@ -123,13 +123,35 @@ The default policy lets agents inspect the page and call `navigate`. Use `--allo
 
 ## Load styles, images and scripts
 
-Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and startup JSON requests against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. The network worker requires a 200 response with the matching media type and no content compression. It rejects redirects for these resources. A page can request up to 16 resources with a combined body limit of 1 MiB. Mèo stops starting requests after 15 seconds.
+Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. The network worker requires a 200 response with the matching media type and no content compression. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 1 MiB of response bodies. Mèo stops starting requests after 15 seconds.
 
 - Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries.
-- Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
+- Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations, axis-aligned scaling and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
 - Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
-- The Kuda interpreter supports selectors, text and class changes, input and click listeners, template strings, simple functions, and list construction with `for…of` and `createElement`. Top-level `await fetch` reads a same-origin JSON object up to 4 KiB during startup.
-- Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules of 32 KiB each. Cycles, dynamic imports and general promise chains are unsupported.
+- Mèo compiles classic scripts and ordinary modules to a reusable syntax tree in the renderer cell. Functions can close over local state. Use objects, arrays, integer arithmetic, template strings, conditionals and loops. The interpreter limits each load or input action to 50,000 steps. It has room for 8,191 syntax nodes, 2,047 objects including scopes, and 64 pending jobs. Large production bundles can exceed these limits.
+- Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules of 32 KiB each. Cycles and dynamic imports are unsupported.
+
+### Fetch data after a click
+
+This handler accepts clicks on a button or its children. The response is a JSON array of objects with `open` and `deck` fields.
+
+```js
+document.addEventListener("click", async event => {
+    if (!event.target.closest("button#join")) return
+    const response = await fetch("/availability.json")
+    const seats = await response.json()
+    const free = seats.filter(s => s.open).map(s => s.deck)
+    document.querySelector("#notice").textContent = free.join(" and ")
+})
+```
+
+Use `DOMContentLoaded`, `click` and `input` listeners, bubbling, `preventDefault()`, `classList`, `dataset` and `style.display`. Create passive elements with `createElement`, insert them with `appendChild` or `replaceChildren`, and detach them with `remove`. Mèo reuses parsed stylesheets across updates at the same viewport width.
+
+Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search and single-select controls and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
+
+The supervisor handles same-origin GETs for JSON or `application/octet-stream` up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch` and `Promise.all`. Microtasks run before the next request. The supervisor processes requests serially, including `setTimeout` delays of 0–100 ms. The browser waits for this work before completing the action.
+
+For Shimu, send a single GSXM text patch from Kuda’s `std.web.GsxmText`. Pass the fetched `arrayBuffer()` to `document.applyPatch(frame)`. Mèo accepts a patch with an empty path targeting a passive element by ID. The payload becomes plain text. See the [travel app](tests/identity/app.kd) for both ends of this exchange.
 
 ### Try component APIs
 
@@ -228,7 +250,7 @@ The runner checks terminal output, permission defaults, script evaluation and th
 
 A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
-The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates eleven HTTPS requests for a local travel app. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independently updated component counters and the change in party size. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates 11 HTTPS requests during startup and two more when the user joins a trip. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independent component counters, the new party size, filtered availability and a Shimu receipt. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
 
 ### Verify a physical Linux console
 
@@ -242,7 +264,7 @@ Follow the instructions in the bottom bar within 90 seconds. Move the pointer, c
 
 ### Test live HTTPS browsing
 
-Run this optional check in the extracted test directory. It contacts three public sites. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
+Run this optional check in the extracted test directory. It contacts four public sites. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
 
 ```sh
 ./e2e --web
@@ -252,9 +274,9 @@ Run this optional check in the extracted test directory. It contacts three publi
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
 
-The shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one.
+The shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one. It collapses and reopens a [comment thread](https://news.ycombinator.com/item?id=1) with the site's own script. It opens [SQLite](https://www.sqlite.org/index.html), clicks Search, types `json` after the page timer moves focus, closes and reopens the search box, then submits the form and checks the results.
 
-A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png` and `news.png`. It checks URLs, page content, visible headline links and the header and text pixels in the Go and Hacker News captures. Site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
+A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png`, `news.png`, `thread.png`, `collapsed.png`, `search.png` and `results.png`. It checks URLs, page content, visible headline links and the header and text pixels in the Go and Hacker News captures. Site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
 
 ### Emulate a Linux console with Kuda cells
 

@@ -84,6 +84,16 @@ func authenticate() uses /net:rw, /clock:ro {
     }
 }
 
+func eventResponses() uses /net:rw, /clock:ro, /rand:ro {
+    site(11)
+    site(12)
+}
+
+func eventSignatures() uses /net:rw, /clock:ro {
+    signOnce()
+    signOnce()
+}
+
 func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", "--allow-mutate", origin, "--renderer", "gpu", "--window-shot", "app.png"]
     let limit = if beside {
@@ -116,6 +126,11 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
         authenticate()
     }
     var n = interact(reader, writer)
+    // The two extra mTLS requests must originate from the Join click.
+    par {
+        eventResponses()
+        eventSignatures()
+    }
     proc.cell_pipe_close(writer)
     while n < output.len {
         let got = proc.cell_pipe_read(reader, output[n..])
@@ -140,6 +155,8 @@ func browser() uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     let response = output[..n].as_str()
     assert(n < output.len && str.contains(response, "Signed in with Factotum"))
     assert(str.contains(response, "Marina") && str.contains(response, "Pearl Farm") && str.contains(response, "Lan Ha Bay"))
+    assert(str.contains(response, "Upper deck and Sun terrace") && !str.contains(response, "Private cabin"))
+    assert(str.contains(response, "Booking confirmed by Shimu"))
     assert(str.contains(response, "Kayaks 1") && str.contains(response, "Meals 0"))
     assert(str.contains(response, "Kayaks 2") && str.contains(response, "Meals 1"))
     assert(str.contains(response, "Hạ Long Bay / Việt Nam") && str.contains(response, "Sunrise over the bay"))
@@ -222,6 +239,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     assert(port.err == 0)
     origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
     browser()
+    println("PASS delegated click, async mTLS fetch, array filter/map and Shimu GSXM text patch")
     println("PASS nested modules, JSON, microtasks, input, React and Vue API state updates")
     println("PASS Factotum authenticated Mèo and MCP omitted credential values")
     return 0

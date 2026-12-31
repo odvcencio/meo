@@ -272,15 +272,19 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             var ok = true
             if activate {
                 doc.nodes[target as usize].click_count += 1u32
-                let onclick = engine.GetAttr(&doc, target, b"onclick")
                 if builtin {
                     ok = builtinClick(&mut doc, target)
-                } else if onclick.is_some() {
-                    ok = engine.EvalScript(&mut script, &mut doc, onclick.val)
                 }
             }
             if !builtin && (activate || hdr.op == protocol.OP_ACT_TYPE || (hdr.op == protocol.OP_KEY && pay[0] != 9)) {
                 ok = engine.Dispatch(&mut script, &mut doc, target, activate) && ok
+            }
+            if activate && !builtin && ok {
+                let n = engine.Submit(&mut script, &mut doc, target, hdr.op == protocol.OP_KEY, load.base[..load.baseLen], tx[..2048])
+                if n > 0 {
+                    sendResp(protocol.OP_RESP_OK, tx[..n])
+                    continue
+                }
             }
             rebuild(&mut doc, &mut ax, vw)
             let node = doc.nodes[target as usize]
@@ -289,11 +293,17 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             }
             if !ok {
                 sendResp(protocol.OP_RESP_ERR, b"unsupported handler")
-            } else if activate && text.Equal(engine.NodeTag(&doc, target), b"a") {
-                // Only the supervisor and broker can authorize navigation.
-                sendResp(protocol.OP_RESP_OK, engine.GetAttr(&doc, target, b"href") ?? b"")
             } else {
-                sendResp(protocol.OP_RESP_OK, b"")
+                let href = engine.GetAttr(&doc, target, b"href") ?? b""
+                if activate && !script.vm.prevented && text.Equal(engine.NodeTag(&doc, target), b"a") && href.len > 0 && !href.as_str().starts_with("javascript:") {
+                    sendResp(protocol.OP_RESP_OK, href)
+                } else {
+                    let n = engine.jsRequest(&mut script, &mut doc, tx[..])
+                    if n > 0 {
+                        load.pending = tx[0]
+                    }
+                    sendResp(protocol.OP_RESP_OK, tx[..n])
+                }
             }
             continue
         }

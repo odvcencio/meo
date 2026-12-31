@@ -194,3 +194,64 @@ func selectorMatches(doc: &Document, idx: i32, s: []u8) -> bool {
     var sel: Selector
     return compileSelector(s, &mut sel) && matchSelector(doc, idx, s, &sel)
 }
+
+// A hash collision only adds a candidate. Always run the full matcher
+// before applying declarations. Attribute and pseudo tests stay there.
+func selectorBit(name: []u8, prefix: u8) -> u64 {
+    var hash = prefix as u32
+    for i in 0..name.len {
+        let ch = name[i]
+        let fold = if ch >= 65 && ch <= 90 {
+            ch + 32u8
+        } else {
+            ch
+        }
+        hash = (hash * 33u32 + fold as u32) & 65535u32
+    }
+    return 1u64 << ((hash ^ (hash >> 6u32)) & 63u32) as u64
+}
+
+func candidateMask(compound: []u8) -> u64 {
+    var bits: u64
+    var pos: usize
+    while pos < compound.len {
+        let ch = compound[pos]
+        if ch == 91 || ch == 58 {
+            break
+        }
+        if ch == 42 {
+            pos += 1
+            continue
+        }
+        var prefix: u8
+        if ch == 46 || ch == 35 {
+            prefix = ch
+            pos += 1
+        }
+        let start = pos
+        while pos < compound.len && compound[pos] != 46 && compound[pos] != 35 && compound[pos] != 91 && compound[pos] != 58 {
+            pos += 1
+        }
+        bits |= selectorBit(compound[start..pos], prefix)
+    }
+    return bits
+}
+
+func elementMask(doc: &Document, idx: i32) -> u64 {
+    var bits = selectorBit(NodeTag(doc, idx), 0)
+    let id = GetAttr(doc, idx, b"id")
+    if id.is_some() {
+        bits |= selectorBit(id.val, 35)
+    }
+    let names = GetAttr(doc, idx, b"class") ?? b""
+    var pos = skipSpaces(names, 0)
+    while pos < names.len {
+        let start = pos
+        while pos < names.len && !isWs(names[pos]) {
+            pos += 1
+        }
+        bits |= selectorBit(names[start..pos], 46)
+        pos = skipSpaces(names, pos)
+    }
+    return bits
+}

@@ -48,8 +48,28 @@ func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize)
     }
     let oldLeft = r.left
     let oldTop = r.top
+    let oldSx = r.sx
+    let oldSy = r.sy
     let transform = GetAttr(&vectorDoc, idx, b"transform") ?? b""
-    if transform.len > 0 {
+    if transform.as_str().starts_with("matrix(") {
+        // Axis-aligned matrix(a,0,0,d,e,f), including reflected axes.
+        var pos = 7usize
+        var matrix: [6]f64
+        for i in 0..6 {
+            let value = coordinate(transform, &mut pos)
+            if value.is_none() {
+                return false
+            }
+            matrix[i] = value.val
+        }
+        guard pos + 1 == transform.len && transform[pos] == 41 && matrix[1] == 0.0 && matrix[2] == 0.0 && matrix[0] != 0.0 && matrix[3] != 0.0 else {
+            return false
+        }
+        r.left = (r.left - matrix[4]) / matrix[0]
+        r.top = (r.top - matrix[5]) / matrix[3]
+        r.sx *= matrix[0]
+        r.sy *= matrix[3]
+    } else if transform.len > 0 {
         if !transform.as_str().starts_with("translate(") {
             return false
         }
@@ -82,6 +102,8 @@ func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize)
         }
         c = vectorDoc.nodes[c as usize].next_sibling
     }
+    r.sx = oldSx
+    r.sy = oldSy
     r.left = oldLeft
     r.top = oldTop
     return true

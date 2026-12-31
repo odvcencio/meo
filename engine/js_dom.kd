@@ -1,0 +1,494 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+    std.web
+)
+
+func textOf(vm: &mut Runtime, doc: &Document, idx: i32) -> Value {
+    var buf: [4096]u8
+    let n = CollectText(doc, idx, buf[..], 0)
+    return jsString(vm, buf[..n])
+}
+
+func styleValue(doc: &Document, idx: i32, prop: []u8) -> []u8 {
+    let styles = GetAttr(doc, idx, b"style") ?? b""
+    var value: []u8 = b""
+    var pos: usize
+    while pos < styles.len {
+        let end = delimiter(styles, pos, 59, 59)
+        let part = styles[pos..end]
+        let colon = text.FindByte(part, 58)
+        if colon.is_some() && protocol.eqAsciiCI(text.TrimAscii(part[..colon.val]), prop) {
+            value = text.TrimAscii(part[colon.val + 1..])
+        }
+        pos = end + 1
+    }
+    return value
+}
+
+func datasetKey(name: str, mut out: []mut u8) -> usize {
+    var n = text.Put(out, 0, b"data-")
+    let bytes = name.bytes()
+    if bytes.len == 0 || bytes.len > 96 {
+        return 0
+    }
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if c >= 65 && c <= 90 {
+            out[n] = 45
+            n += 1
+            out[n] = c + 32
+        } else {
+            out[n] = c
+        }
+        n += 1
+    }
+    return n
+}
+
+func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
+    let idx = obj.n
+    let node = &doc.nodes[idx as usize]
+    if obj.kind == JDataset {
+        var buf: [200]u8
+        let n = datasetKey(key, buf[..])
+        let val = GetAttr(doc, idx, buf[..n])
+        return if val.is_some() {
+            jsString(vm, val.val)
+        } else {
+            Value.{  }
+        }
+    }
+    if key == "dataset" {
+        return Value.{ kind: JDataset, n: idx }
+    }
+    if obj.kind == JStyle {
+        return jsString(vm, styleValue(doc, idx, key.bytes()))
+    }
+    if key == "style" {
+        return Value.{ kind: JStyle, n: idx }
+    }
+    if key == "classList" {
+        return Value.{ kind: JClasses, n: idx }
+    }
+    if key == "parentElement" || key == "parentNode" {
+        return element(node.parent)
+    }
+    if key == "firstElementChild" || key == "nextElementSibling" || key == "nextSibling" {
+        var c = if key == "firstElementChild" {
+            node.first_child
+        } else {
+            node.next_sibling
+        }
+        while c >= 0 && doc.nodes[c as usize].kind != NODE_ELEM {
+            c = doc.nodes[c as usize].next_sibling
+        }
+        return element(c)
+    }
+    if key == "children" {
+        let list = allocObject(vm, JArray, 0)
+        var c = node.first_child
+        while c >= 0 && !vm.failed {
+            if doc.nodes[c as usize].kind == NODE_ELEM {
+                jsPush(vm, list, element(c))
+            }
+            c = doc.nodes[c as usize].next_sibling
+        }
+        return list
+    }
+    if key == "textContent" || key == "innerText" || key == "innerHTML" {
+        return textOf(vm, doc, idx)
+    }
+    if key == "body" || key == "documentElement" || key == "activeElement" {
+        let tag = if key == "body" {
+            b"body"
+        } else {
+            b"html"
+        }
+        for i in 1..doc.node_count {
+            if ((key == "activeElement" && doc.nodes[i].focused) || (key != "activeElement" && text.Equal(NodeTag(doc, i as i32), tag))) && connected(doc, i as i32) {
+                return element(i as i32)
+            }
+        }
+        return element(-1)
+    }
+    if key == "checked" {
+        return boolean(node.checked)
+    }
+    if key == "disabled" {
+        return boolean(node.disabled)
+    }
+    if key == "hidden" {
+        return boolean(GetAttr(doc, idx, b"hidden").is_some())
+    }
+    if key == "className" || key == "value" || key == "href" || key == "id" || key == "name" || key == "title" {
+        let attr = if key == "className" {
+            b"class"
+        } else {
+            key.bytes()
+        }
+        return jsString(vm, GetAttr(doc, idx, attr) ?? b"")
+    }
+    return Value.{  }
+}
+
+func attrWritable(name: str) -> bool {
+    return name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
+}
+
+func changeAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove: bool) -> bool {
+    if !attrWritable(name) || idx <= 0 || doc.nodes[idx as usize].privateInput {
+        return false
+    }
+    if name == "disabled" {
+        doc.nodes[idx as usize].disabled = !remove
+    }
+    if name == "checked" {
+        doc.nodes[idx as usize].checked = !remove
+    }
+    if !remove {
+        return SetAttr(doc, idx, name.bytes(), val)
+    }
+    var prev = -1i32
+    var a = doc.nodes[idx as usize].first_attr
+    while a >= 0 {
+        let entry = doc.attrs[a as usize]
+        let key = doc.pool[entry.name_off as usize..(entry.name_off + entry.name_len) as usize]
+        if protocol.eqAsciiCI(key, name.bytes()) {
+            if prev < 0 {
+                doc.nodes[idx as usize].first_attr = entry.next
+            } else {
+                doc.attrs[prev as usize].next = entry.next
+            }
+            return true
+        }
+        prev = a
+        a = entry.next
+    }
+    return true
+}
+
+func setDisplay(doc: &mut Document, idx: i32, val: []u8) -> bool {
+    if val.len != 0 && !text.Equal(val, b"none") && !text.Equal(val, b"block") && !text.Equal(val, b"flex") && !text.Equal(val, b"inline") && !text.Equal(val, b"grid") {
+        return false
+    }
+    var buf: [4096]u8
+    let src = GetAttr(doc, idx, b"style") ?? b""
+    if src.len + val.len + 10 > buf.len {
+        return false
+    }
+    var n: usize
+    var pos: usize
+    while pos < src.len {
+        let end = delimiter(src, pos, 59, 59)
+        let part = src[pos..end]
+        let colon = text.FindByte(part, 58)
+        if colon.is_some() && !protocol.eqAsciiCI(text.TrimAscii(part[..colon.val]), b"display") {
+            n = text.Put(buf[..], n, part)
+            n = text.Put(buf[..], n, b";")
+        }
+        pos = end + 1
+    }
+    if val.len > 0 {
+        n = text.Put(buf[..], n, b"display:")
+        n = text.Put(buf[..], n, val)
+    }
+    return SetAttr(doc, idx, b"style", buf[..n])
+}
+
+func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: Value) {
+    if obj.kind == JObject || obj.kind == JArray {
+        putMember(vm, obj.n as usize, key, value)
+        if !vm.failed && obj.kind == JArray && key.kind == JNumber && key.n >= 0 && key.n < 2048 && key.n as usize >= vm.objects[obj.n as usize].length {
+            vm.objects[obj.n as usize].length = key.n as usize + 1
+        }
+        return
+    }
+    if (obj.kind != JElement && obj.kind != JStyle && obj.kind != JDataset) || obj.n <= 0 || doc.nodes[obj.n as usize].privateInput {
+        vm.failed = true
+        return
+    }
+    let name = jsText(vm, key).as_str()
+    let val = jsText(vm, value)
+    var ok = false
+    if obj.kind == JDataset {
+        var buf: [200]u8
+        let n = datasetKey(name, buf[..])
+        ok = n > 0 && changeAttr(doc, obj.n, buf[..n].as_str(), val, false)
+    } else if obj.kind == JStyle {
+        ok = name == "display" && setDisplay(doc, obj.n, val)
+    } else if name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
+        ok = SetNodeText(doc, obj.n, val)
+    } else if name == "hidden" || name == "checked" || name == "disabled" {
+        ok = changeAttr(doc, obj.n, name, b"", !truth(value))
+    } else {
+        ok = changeAttr(doc, obj.n, if name == "className" {
+            "class"
+        } else {
+            name
+        }, val, false)
+    }
+    if !ok {
+        vm.failed = true
+    }
+}
+
+func classCall(vm: &mut Runtime, doc: &mut Document, idx: i32, method: str, args: []Value) -> Value {
+    if args.len == 0 {
+        return jsFail(vm)
+    }
+    let token = jsText(vm, args[0])
+    if token.len == 0 || text.FindByte(token, 32).is_some() {
+        return jsFail(vm)
+    }
+    let classes = GetAttr(doc, idx, b"class") ?? b""
+    let has = hasClass(classes, token)
+    if method == "contains" {
+        return boolean(has)
+    }
+    if method != "add" && method != "remove" && method != "toggle" {
+        return jsFail(vm)
+    }
+    let want = method == "add" || (method == "toggle" && (if args.len > 1 {
+        truth(args[1])
+    } else {
+        !has
+    }
+    ))
+    if has != want {
+        var out: [4096]u8
+        if classes.len + token.len + 1 > out.len {
+            return jsFail(vm)
+        }
+        var i = skipSpaces(classes, 0)
+        var n: usize
+        while i < classes.len {
+            let start = i
+            while i < classes.len && !isWs(classes[i]) {
+                i += 1
+            }
+            if !text.Equal(classes[start..i], token) {
+                if n > 0 {
+                    n = text.Put(out[..], n, b" ")
+                }
+                n = text.Put(out[..], n, classes[start..i])
+            }
+            i = skipSpaces(classes, i)
+        }
+        if want {
+            if n > 0 {
+                n = text.Put(out[..], n, b" ")
+            }
+            n = text.Put(out[..], n, token)
+        }
+        if !changeAttr(doc, idx, "class", out[..n], false) {
+            return jsFail(vm)
+        }
+    }
+    return boolean(want)
+}
+
+func selectorCall(st: &mut ScriptState, doc: &Document, idx: i32, method: str, key: []u8) -> Value {
+    let vm = &mut st.vm
+    var sel: Selector
+    let byClass = method == "getElementsByClassName"
+    let byTag = method == "getElementsByTagName"
+    if key.len == 0 || key.len > 256 || (!byClass && !byTag && !compileSelector(key, &mut sel)) {
+        return jsFail(vm)
+    }
+    if method == "closest" || method == "matches" {
+        var parent = idx
+        while parent > 0 {
+            let yes = matchSelector(doc, parent, key, &sel)
+            if method == "matches" {
+                return boolean(yes)
+            }
+            if yes {
+                return element(parent)
+            }
+            parent = doc.nodes[parent as usize].parent
+        }
+        return element(-1)
+    }
+    let one = method == "querySelector"
+    let result = if one {
+        element(-1)
+    } else {
+        allocObject(vm, JArray, 0)
+    }
+    var c = doc.nodes[idx as usize].first_child
+    while c >= 0 && !vm.failed {
+        if !tick(st) {
+            return jsFail(vm)
+        }
+        let nd = &doc.nodes[c as usize]
+        if nd.kind == NODE_ELEM {
+            let hit = if byClass {
+                hasClass(GetAttr(doc, c, b"class") ?? b"", key)
+            } else if byTag {
+                protocol.eqAsciiCI(NodeTag(doc, c), key)
+            } else {
+                matchSelector(doc, c, key, &sel)
+            }
+            if hit {
+                if one {
+                    return element(c)
+                }
+                jsPush(vm, result, element(c))
+            }
+        }
+        if nd.first_child >= 0 {
+            c = nd.first_child
+        } else {
+            while c != idx && doc.nodes[c as usize].next_sibling < 0 {
+                c = doc.nodes[c as usize].parent
+            }
+            if c == idx {
+                break
+            }
+            c = doc.nodes[c as usize].next_sibling
+        }
+    }
+    return result
+}
+
+// Consume the one-text-patch form sent by Shimu web.dom. A frame may
+// address one public island by ID. No markup or attribute writes.
+func applyGsxm(doc: &mut Document, bytes: []u8) -> bool {
+    var c: web.PatchCursor
+    guard web.GsxmOpen(bytes, &mut c) && c.remaining == 1 && web.GsxmNext(bytes, &mut c) == 1 && c.kind == 0 && web.GsxmField(bytes, c.path).len == 0 else {
+        return false
+    }
+    let id = web.GsxmField(bytes, 24)
+    let value = web.GsxmField(bytes, c.value)
+    let idx = FindById(doc, id)
+    guard id.len > 0 && idx > 0 && passiveTag(NodeTag(doc, idx)) && web.GsxmNext(bytes, &mut c) == 0 else {
+        return false
+    }
+    return SetNodeText(doc, idx, value)
+}
+
+func detachChild(doc: &mut Document, parent: i32, child: i32) -> bool {
+    if parent < 0 || child <= 0 || doc.nodes[child as usize].parent != parent {
+        return false
+    }
+    var c = doc.nodes[parent as usize].first_child
+    var prev = -1i32
+    while c > 0 && c != child {
+        prev = c
+        c = doc.nodes[c as usize].next_sibling
+    }
+    if c != child {
+        return false
+    }
+    let next = doc.nodes[child as usize].next_sibling
+    if prev > 0 {
+        doc.nodes[prev as usize].next_sibling = next
+    } else {
+        doc.nodes[parent as usize].first_child = next
+    }
+    if next < 0 {
+        doc.nodes[parent as usize].last_child = prev
+    }
+    doc.nodes[child as usize].parent = -1
+    doc.nodes[child as usize].next_sibling = -1
+    doc.nodes[child as usize].focused = false
+    doc.styleVersion = 0
+    return true
+}
+
+func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    if method == "focus" && idx > 0 && !doc.nodes[idx as usize].disabled {
+        for i in 1..doc.node_count {
+            doc.nodes[i].focused = i == idx as usize
+        }
+        return Value.{  }
+    }
+    if method == "remove" && idx > 0 {
+        let _removed = detachChild(doc, doc.nodes[idx as usize].parent, idx)
+        return Value.{  }
+    }
+    if method == "removeChild" && args.len > 0 && args[0].kind == JElement {
+        if !detachChild(doc, idx, args[0].n) {
+            return jsFail(vm)
+        }
+        return args[0]
+    }
+    if method == "replaceChildren" && idx > 0 {
+        for i in 0..args.len {
+            if args[i].kind != JElement || args[i].n <= 0 || doc.nodes[args[i].n as usize].parent != -1 {
+                return jsFail(vm)
+            }
+        }
+        while doc.nodes[idx as usize].first_child > 0 {
+            let child = doc.nodes[idx as usize].first_child
+            if !detachChild(doc, idx, child) {
+                return jsFail(vm)
+            }
+        }
+        for i in 0..args.len {
+            if !attachPassive(doc, idx, args[i].n) {
+                return jsFail(vm)
+            }
+        }
+        return Value.{  }
+    }
+    if args.len == 0 {
+        return jsFail(vm)
+    }
+    let arg = args[0]
+    if method == "applyPatch" && idx == 0 && arg.kind == JBuffer {
+        return boolean(applyGsxm(doc, rawValue(vm, arg)))
+    }
+    if method == "appendChild" || method == "append" {
+        if arg.kind != JElement || !attachPassive(doc, idx, arg.n) {
+            return jsFail(vm)
+        }
+        return arg
+    }
+    let key = jsText(vm, arg)
+    if method == "getElementById" && idx == 0 {
+        return element(FindById(doc, key))
+    }
+    if method == "createElement" && idx == 0 {
+        let child = makePassive(doc, key)
+        return if child > 0 {
+            element(child)
+        } else {
+            jsFail(vm)
+        }
+    }
+    if method == "getAttribute" || method == "hasAttribute" {
+        let val = GetAttr(doc, idx, key)
+        if method == "hasAttribute" {
+            return boolean(val.is_some())
+        }
+        return if val.is_some() {
+            jsString(vm, val.val)
+        } else {
+            Value.{ kind: JNull }
+        }
+    }
+    if method == "setAttribute" || method == "removeAttribute" {
+        let remove = method == "removeAttribute"
+        if !remove && args.len < 2 {
+            return jsFail(vm)
+        }
+        let val = if remove {
+            b""
+        } else {
+            jsText(vm, args[1])
+        }
+        if !changeAttr(doc, idx, key.as_str(), val, remove) {
+            return jsFail(vm)
+        }
+        return Value.{  }
+    }
+    if method == "querySelector" || method == "querySelectorAll" || method == "getElementsByTagName" || method == "getElementsByClassName" || method == "closest" || method == "matches" {
+        return selectorCall(st, doc, idx, method, key)
+    }
+    return jsFail(vm)
+}

@@ -1,0 +1,353 @@
+pkg meo.engine
+
+import std.text
+
+// Classic scripts compile once per navigation. All source, closures and
+// object references belong to this origin's arena. Index zero is empty.
+const (
+    JUndefined: u8 = 0
+    JString: u8 = 1
+    JNumber: u8 = 2
+    JBool: u8 = 3
+    JNull: u8 = 4
+    JFunction: u8 = 5
+    JObject: u8 = 6
+    JArray: u8 = 7
+    JElement: u8 = 8
+    JEvent: u8 = 9
+    JStyle: u8 = 10
+    JClasses: u8 = 11
+    JNative: u8 = 12
+    JJson: u8 = 13
+    JResponse: u8 = 14
+    JPromise: u8 = 15
+    JBuffer: u8 = 16
+    JRegex: u8 = 17
+    JDataset: u8 = 18
+    JBad: u8 = 255
+)
+
+struct Value {
+    kind: u8,
+    n: i32,
+    size: usize,
+}
+
+struct Syntax {
+    op: u8,
+    exportKind: u8,
+    token: Value,
+    a: usize,
+    b: usize,
+    c: usize,
+    next: usize,
+}
+
+struct Member {
+    key: Value,
+    value: Value,
+    prev: usize,
+    exportKind: u8,
+    imported: usize,
+}
+
+struct JsObject {
+    head: usize,
+    parent: usize,
+    length: usize,
+    dense: bool,
+}
+
+struct Listener {
+    node: i32,
+    event: Value,
+    callback: Value,
+}
+
+struct Runtime {
+    arena: [262144]u8,
+    used: usize,
+    code: [8192]Syntax,
+    compiled: usize,
+    props: [8192]Member,
+    members: usize,
+    objects: [2048]JsObject,
+    allocated: usize,
+    scopes: [9]usize,
+    savedObjects: usize,
+    savedMembers: usize,
+    savedBytes: usize,
+    inTurn: bool,
+    listeners: [128]Listener,
+    listenerCount: usize,
+    inlineCode: [8192]usize,
+    origin: Value,
+    current: i32,
+    target: i32,
+    prevented: bool,
+    stopped: bool,
+    immediate: bool,
+    depth: usize,
+    returning: bool,
+    result: Value,
+    failed: bool,
+    jobs: [64]JsJob,
+    jobCount: usize,
+    jobOrder: usize,
+    waiting: JsJob,
+    ready: bool,
+    asyncResult: Value,
+    paused: bool,
+    keep: bool,
+}
+
+func initRuntime(vm: &mut Runtime) {
+    vm.used = 0
+    vm.compiled = 0
+    vm.members = 0
+    vm.inTurn = false
+    for i in 0..vm.scopes.len {
+        vm.scopes[i] = 0
+    }
+    vm.allocated = 1
+    vm.objects[1] = JsObject.{  }
+    vm.listenerCount = 0
+    vm.origin = Value.{  }
+    vm.prevented = false
+    vm.current = 0
+    vm.target = 0
+    vm.depth = 0
+    vm.returning = false
+    vm.failed = false
+    vm.jobCount = 0
+    vm.jobOrder = 0
+    vm.waiting = JsJob.{  }
+    vm.ready = false
+    vm.paused = false
+    vm.keep = false
+    vm.asyncResult = Value.{  }
+    for i in 0..vm.inlineCode.len {
+        vm.inlineCode[i] = 0
+    }
+}
+
+func jsFail(vm: &mut Runtime) -> Value {
+    vm.failed = true
+    return Value.{ kind: JBad }
+}
+
+func num(n: i32) -> Value {
+    return Value.{ kind: JNumber, n: n }
+}
+
+func boolean(yes: bool) -> Value {
+    return Value.{ kind: JBool, n: if yes {
+        1i32
+    } else {
+        0i32
+    }
+    }
+}
+
+func element(idx: i32) -> Value {
+    if idx < 0 {
+        return Value.{ kind: JNull }
+    }
+    return Value.{ kind: JElement, n: idx }
+}
+
+func jsString(vm: &mut Runtime, data: []u8) -> Value {
+    if data.len > vm.arena.len - vm.used {
+        return jsFail(vm)
+    }
+    let begin = vm.used
+    vm.used = text.Put(vm.arena[..], begin, data)
+    return Value.{ kind: JString, n: begin as i32, size: data.len }
+}
+
+func rawValue(vm: &Runtime, v: Value) -> []u8 {
+    let i = v.n as usize
+    return vm.arena[i..i + v.size]
+}
+
+func jsText(vm: &mut Runtime, v: Value) -> []u8 {
+    if v.kind == JString || v.kind == JNative || v.kind == JRegex {
+        return rawValue(vm, v)
+    }
+    if v.kind == JNumber {
+        var buf: [24]u8
+        let n = formatI64(buf[..], v.n as i64)
+        let strVal = jsString(vm, buf[..n])
+        return rawValue(vm, strVal)
+    }
+    if v.kind == JBool {
+        return if v.n != 0 {
+            b"true"
+        } else {
+            b"false"
+        }
+    }
+    if v.kind == JNull {
+        return b"null"
+    }
+    return if v.kind == JUndefined {
+        b"undefined"
+    } else {
+        b"[object Object]"
+    }
+}
+
+func truth(v: Value) -> bool {
+    if v.kind == JString {
+        return v.size > 0
+    }
+    if v.kind == JNumber || v.kind == JBool {
+        return v.n != 0
+    }
+    return v.kind != JUndefined && v.kind != JNull && v.kind != JBad
+}
+
+func same(vm: &Runtime, a: Value, b: Value) -> bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == JString {
+        return text.Equal(rawValue(vm, a), rawValue(vm, b))
+    }
+    return a.n == b.n && a.size == b.size
+}
+
+func joinStrings(vm: &mut Runtime, left: Value, right: Value) -> Value {
+    let a = jsText(vm, left)
+    let b = jsText(vm, right)
+    if a.len + b.len > vm.arena.len - vm.used {
+        return jsFail(vm)
+    }
+    let start = vm.used
+    vm.used = text.Put(vm.arena[..], start, a)
+    vm.used = text.Put(vm.arena[..], vm.used, b)
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+func allocObject(vm: &mut Runtime, kind: u8, parent: usize) -> Value {
+    if vm.allocated + 1 >= vm.objects.len {
+        return jsFail(vm)
+    }
+    vm.allocated += 1
+    vm.objects[vm.allocated] = JsObject.{ parent: parent, dense: kind == JArray }
+    return Value.{ kind: kind, n: vm.allocated as i32 }
+}
+
+func findMember(vm: &Runtime, obj: usize, key: Value) -> usize {
+    // Contiguous arrays (including querySelectorAll results) can index
+    // straight into the member arena. Interleaved allocations fall back
+    // to the ordinary property chain.
+    let object = &vm.objects[obj]
+    if object.dense && key.kind == JNumber {
+        if key.n < 0 || key.n as usize >= object.length {
+            return 0
+        }
+        return object.head + 1 - object.length + key.n as usize
+    }
+    var i = object.head
+    while i != 0 {
+        if same(vm, vm.props[i].key, key) {
+            return i
+        }
+        i = vm.props[i].prev
+    }
+    return 0
+}
+
+func readMember(vm: &Runtime, obj: usize, key: Value) -> Value {
+    let i = findMember(vm, obj, key)
+    let alias = vm.props[i].imported
+    return if alias == 0 {
+        vm.props[i].value
+    } else {
+        vm.props[alias].value
+    }
+}
+
+func putMember(vm: &mut Runtime, obj: usize, key: Value, value: Value) {
+    if obj == 0 || obj > vm.allocated {
+        vm.failed = true
+        return
+    }
+    var i = findMember(vm, obj, key)
+    if vm.props[i].imported != 0 {
+        vm.failed = true
+        return
+    }
+    if vm.inTurn && obj <= vm.savedObjects && (i == 0 || (value.kind != JNumber && value.kind != JBool && value.kind != JUndefined && value.kind != JNull)) {
+        vm.keep = true
+    }
+    if i == 0 {
+        if vm.members + 1 == vm.props.len {
+            vm.failed = true
+            return
+        }
+        vm.members += 1
+        i = vm.members
+        let object = &mut vm.objects[obj]
+        if object.dense && (key.kind != JNumber || key.n < 0 || key.n as usize != object.length || (object.length > 0 && object.head + 1 != i)) {
+            object.dense = false
+        }
+        vm.props[i] = Member.{ key: key, prev: vm.objects[obj].head }
+        vm.objects[obj].head = i
+    }
+    vm.props[i].value = value
+}
+
+func jsPush(vm: &mut Runtime, arr: Value, value: Value) {
+    if vm.failed || arr.kind != JArray || vm.objects[arr.n as usize].length >= 2048 {
+        vm.failed = true
+        return
+    }
+    let i = arr.n as usize
+    putMember(vm, i, num(vm.objects[i].length as i32), value)
+    if !vm.failed {
+        vm.objects[i].length += 1
+    }
+}
+
+func scopeFor(vm: &Runtime, scope: usize, key: Value) -> usize {
+    var obj = scope
+    while obj != 0 {
+        if findMember(vm, obj, key) != 0 {
+            return obj
+        }
+        obj = vm.objects[obj].parent
+    }
+    return 0
+}
+
+func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
+    let obj = scopeFor(vm, scope, key)
+    if obj != 0 {
+        return readMember(vm, obj, key)
+    }
+    let name = rawValue(vm, key)
+    if text.Equal(name, b"document") {
+        return element(0)
+    }
+    if text.Equal(name, b"window") || text.Equal(name, b"globalThis") {
+        return Value.{ kind: JObject, n: 1 }
+    }
+    if text.Equal(name, b"true") || text.Equal(name, b"false") {
+        return boolean(name[0] == 116)
+    }
+    if text.Equal(name, b"null") {
+        return Value.{ kind: JNull }
+    }
+    if text.Equal(name, b"undefined") {
+        return Value.{  }
+    }
+    let globals = ["console", "Promise", "fetch", "queueMicrotask", "setTimeout", "requestAnimationFrame", "URL", "Array", "location", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener"]
+    for i in 0..globals.len {
+        if text.Equal(name, globals[i].bytes()) {
+            return Value.{ kind: JNative, n: key.n, size: key.size }
+        }
+    }
+    return Value.{  }
+}

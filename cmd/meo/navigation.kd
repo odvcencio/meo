@@ -18,21 +18,33 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
     let startHtml = protocol.PutField(payload[..], 8, base)
     let endHtml = text.Put(payload[..], startHtml, html)
     var request: [2049]u8
-    var reply = ipcCall(origin, protocol.OP_LOAD_DOC, 2u8, payload[..endHtml], request[..])
+    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, 2u8, payload[..endHtml], request[..])
+    return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val)
+}
+
+func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, first: []u8) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+    var request: [2049]u8
+    if first.len > request.len {
+        return false
+    }
+    var sizeIn = text.Put(request[..], 0, first)
+    var payload: [262144]u8
     var budget = 1048576usize
     let start = clock.mono_ns()
     for i in 0..protocol.RESOURCE_LIMIT {
-        if reply.is_none() || reply.val.len == 0 {
-            return reply.is_some()
+        if sizeIn == 0 {
+            return true
         }
         if budget == 0 || clock.mono_ns() - start > 15000000000u64 {
             break
         }
         let kind = request[0]
         var url: [2048]u8
-        let n = protocol.ResourceUrl(base, reply.val[1..], url[..])
+        let n = protocol.ResourceUrl(base, request[1..sizeIn], url[..])
         var size: usize
-        if n != 0 && kind >= protocol.STYLE && kind <= protocol.JSON_DATA {
+        if kind == protocol.TIMER && sizeIn == 2 && request[1] <= 100 {
+            clock.sleep_ms(request[1] as i32)
+        } else if n != 0 && kind >= protocol.STYLE && kind <= protocol.JS_DATA {
             var final: [2048]u8
             var len: usize
             let result = fetchViaNetBroker(broker, policy, url[..n], kind, payload[..262144], final[..], &mut len)
@@ -41,10 +53,14 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
                 budget -= size
             }
         }
-        reply = ipcCall(origin, protocol.OP_RESOURCE, 0u8, payload[..size], request[..])
+        let reply = ipcCall(origin, protocol.OP_RESOURCE, 0u8, payload[..size], request[..])
+        if reply.is_none() {
+            return false
+        }
+        sizeIn = reply.val.len
     }
-    if reply.is_none() || reply.val.len == 0 {
-        return reply.is_some()
+    if sizeIn == 0 {
+        return true
     }
     // Finish with whatever the cell already has.
     return ipcCall(origin, protocol.OP_RESOURCE, 1u8, b"", request[..]).is_some()
@@ -198,13 +214,16 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
 }
 
 func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
-    var href: [2048]u8
+    var href: [2049]u8
     let reply = ipcCall(origin, op, 0u8, payload, href[..])
     if reply.is_none() {
         return false
     }
     if reply.val.len == 0 {
         return true
+    }
+    if reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER {
+        return driveRequests(origin, url[..* urlLen], broker, policy, reply.val)
     }
     if str.starts_with(reply.val.as_str(), "about:") {
         return navigate(reply.val, policy, origin, broker, url, urlLen)
@@ -225,8 +244,7 @@ func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &m
     }
     if act.kind == agent.ACT_TYPE {
         let n = text.Put(pay[..], 4, act.arg_buf[0..act.arg_len])
-        var status: [64]u8
-        return ipcCall(origin, protocol.OP_ACT_TYPE, 0u8, pay[0..n], status[..]).is_some()
+        return interact(protocol.OP_ACT_TYPE, pay[..n], policy, origin, broker, url, urlLen)
     }
     return false
 }

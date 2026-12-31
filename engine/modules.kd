@@ -15,6 +15,9 @@ struct Module {
     pos: usize,
     parent: usize,
     inlineCode: bool,
+    component: bool,
+    running: bool,
+    completion: Value,
     done: bool,
     failed: bool,
 }
@@ -107,6 +110,9 @@ func pushModule(load: &mut PageLoad, url: []u8, source: []u8, inlineCode: bool) 
     m.pos = 0
     m.parent = load.active
     m.inlineCode = inlineCode
+    m.component = false
+    m.running = false
+    m.completion = Value.{  }
     m.failed = false
     m.done = false
     load.count += 1
@@ -130,6 +136,9 @@ func importBinding(st: &mut ScriptState, dep: usize, remote: []u8, local: []u8) 
     }
     if dep == 0 {
         return true
+    }
+    if dep < ReactPackage && st.vm.scopes[dep] != 0 {
+        return linkJs(&mut st.vm, st.scope, dep, remote, local)
     }
     let slot = localSlot(st, local)
     if slot == st.vars.len || st.vars[slot].used {
@@ -235,9 +244,28 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             out[0] = load.pending
             return text.Put(out, 1, m.url[..m.urlLen])
         }
+        if m.running {
+            let size = jsRequest(st, doc, out)
+            if size != 0 {
+                load.pending = out[0]
+                return size
+            }
+            let status = readMember(&st.vm, m.completion.n as usize, num(0))
+            finishModule(load, st, status.n == 1)
+            continue
+        }
         var s = Scanner.{ src: m.source[..m.length], pos: m.pos }
         moduleTrivia(&mut s)
         if !take(&mut s, b"import ") {
+            if !m.component {
+                m.completion = startJsModule(st, doc, load.active, s.src[s.pos..])
+                if m.completion.kind != JPromise {
+                    finishModule(load, st, false)
+                } else {
+                    m.running = true
+                }
+                continue
+            }
             let ok = EvalScript(st, doc, s.src[s.pos..])
             if st.fetchLen > 0 {
                 return 0
@@ -251,6 +279,7 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
         let ref = path[..len].as_str()
         let package = packageId(ref)
         if package != 0 {
+            m.component = true
             s.pos = start
             if readImport(&mut s, st, package, path[..]) == 0 {
                 finishModule(load, st, false)

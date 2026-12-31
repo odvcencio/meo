@@ -1,0 +1,482 @@
+pkg meo.engine
+
+import std.text
+
+func jsInt(data: []u8) -> Value {
+    let s = text.TrimAscii(data)
+    let neg = s.len > 0 && s[0] == 45
+    var i = if neg {
+        1usize
+    } else {
+        0usize
+    }
+    let start = i
+    var n: i32
+    while i < s.len && s[i] >= 48 && s[i] <= 57 {
+        if n > 214748363 {
+            return Value.{  }
+        }
+        n = n * 10 + (s[i] - 48) as i32
+        i += 1
+    }
+    return if i == start {
+        Value.{  }
+    } else {
+        num(if neg {
+            -n
+        } else {
+            n
+        })
+    }
+}
+
+func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
+    if op == "==" || op == "===" || op == "!=" || op == "!==" {
+        var equal = same(vm, a, b)
+        if op.len == 2 && a.kind != b.kind {
+            if a.kind == JNull || a.kind == JUndefined {
+                equal = b.kind == JUndefined || b.kind == JNull
+            } else if a.kind == JNumber || b.kind == JNumber {
+                equal = text.Equal(jsText(vm, a), jsText(vm, b))
+            }
+        }
+        return boolean(if op.bytes()[0] == 33 {
+            !equal
+        } else {
+            equal
+        })
+    }
+    if op == "&&" || op == "||" || op == "??" {
+        return b
+    }
+    if (op == "+" || op == "+=") && (a.kind == JString || b.kind == JString) {
+        return joinStrings(vm, a, b)
+    }
+    if a.kind != JNumber || b.kind != JNumber {
+        return jsFail(vm)
+    }
+    let x = a.n as i64
+    let y = b.n as i64
+    if op == "|=" {
+        return num(a.n | b.n)
+    }
+    if op == "&=" {
+        return num(a.n & b.n)
+    }
+    if op == "<" {
+        return boolean(x < y)
+    }
+    if op == ">" {
+        return boolean(x > y)
+    }
+    if op == "<=" {
+        return boolean(x <= y)
+    }
+    if op == ">=" {
+        return boolean(x >= y)
+    }
+    if op == "+" || op == "+=" {
+        return num((x + y) as i32)
+    }
+    if op == "-" || op == "-=" {
+        return num((x - y) as i32)
+    }
+    if op == "*" || op == "*=" {
+        return num((x * y) as i32)
+    }
+    if op == "/" && y != 0 {
+        return num((x / y) as i32)
+    }
+    if op == "%" && y != 0 {
+        return num((x % y) as i32)
+    }
+    return jsFail(vm)
+}
+
+func functionValue(vm: &mut Runtime, index: usize, scope: usize) -> Value {
+    let fn = &vm.code[index]
+    var param = fn.a
+    while param != 0 {
+        if vm.code[param].op != Variable {
+            return jsFail(vm)
+        }
+        param = vm.code[param].next
+    }
+    return Value.{ kind: JFunction, n: index as i32, size: scope }
+}
+
+func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value, receiver: Value) -> Value {
+    let vm = &mut st.vm
+    if fn.kind == JNative {
+        return nativeCall(st, doc, Value.{  }, rawValue(vm, fn).as_str(), args)
+    }
+    if fn.kind != JFunction || vm.depth >= 112 || vm.failed || !tick(st) {
+        return jsFail(vm)
+    }
+    let node = vm.code[fn.n as usize]
+    let local = allocObject(vm, JObject, fn.size)
+    if vm.failed {
+        return Value.{  }
+    }
+    let scope = local.n as usize
+    var param = node.a
+    var i: usize
+    while param != 0 {
+        let v = if i < args.len {
+            args[i]
+        } else {
+            Value.{  }
+        }
+        putMember(vm, scope, vm.code[param].token, v)
+        param = vm.code[param].next
+        i += 1
+    }
+    if receiver.kind != JUndefined {
+        let self = jsString(vm, b"this")
+        putMember(vm, scope, self, receiver)
+    }
+    let savedAsync = vm.asyncResult
+    let asyncFn = node.op == AsyncLambda
+    vm.asyncResult = if asyncFn {
+        newPromise(vm)
+    } else {
+        Value.{  }
+    }
+    vm.depth += 1
+    runStatements(st, doc, scope, node.b)
+    vm.depth -= 1
+    var ret = if vm.returning {
+        vm.result
+    } else {
+        Value.{  }
+    }
+    if asyncFn {
+        if !vm.paused {
+            settle(vm, vm.asyncResult, ret, vm.failed)
+        }
+        ret = vm.asyncResult
+    }
+    vm.asyncResult = savedAsync
+    vm.returning = false
+    vm.paused = false
+    return ret
+}
+
+func callJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax) -> Value {
+    let vm = &mut st.vm
+    let callee = vm.code[node.a]
+    var receiver: Value
+    var fn: Value
+    var key: Value
+    if callee.op == Property {
+        receiver = evaluate(st, doc, scope, callee.a)
+        key = if callee.b == 0 {
+            callee.token
+        } else {
+            evaluate(st, doc, scope, callee.b)
+        }
+        if receiver.kind == JObject {
+            fn = readMember(vm, receiver.n as usize, key)
+        }
+    } else {
+        fn = evaluate(st, doc, scope, node.a)
+    }
+    var args: [12]Value
+    var n: usize
+    var arg = node.b
+    while arg != 0 && !vm.failed {
+        if n >= args.len {
+            return jsFail(vm)
+        }
+        args[n] = evaluate(st, doc, scope, arg)
+        n += 1
+        arg = vm.code[arg].next
+    }
+    if vm.failed {
+        return Value.{  }
+    }
+    if callee.op == Property && fn.kind != JFunction {
+        return nativeCall(st, doc, receiver, jsText(vm, key).as_str(), args[..n])
+    }
+    return invokeJs(st, doc, fn, args[..n], receiver)
+}
+
+func assignmentTarget(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax, owner: &mut Value, key: &mut Value) {
+    let vm = &mut st.vm
+    let lhs = vm.code[node.a]
+    * key = lhs.token
+    if lhs.op == Variable {
+        let local = scopeFor(vm, scope, *key)
+        * owner = Value.{ kind: JObject, n: if local == 0 {
+            1i32
+        } else {
+            local as i32
+        }
+        }
+    } else if lhs.op == Property {
+        *owner = evaluate(st, doc, scope, lhs.a)
+        if lhs.b != 0 {
+            *key = evaluate(st, doc, scope, lhs.b)
+        }
+    } else {
+        vm.failed = true
+    }
+}
+
+func assignJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax, op: str) -> Value {
+    let vm = &mut st.vm
+    var owner: Value
+    var key: Value
+    assignmentTarget(st, doc, scope, node, &mut owner, &mut key)
+    if vm.failed {
+        return Value.{  }
+    }
+    var old: Value
+    if op != "=" {
+        old = jsGet(vm, doc, owner, key)
+    }
+    var value: Value
+    if op == "++" || op == "--" {
+        value = jsBinary(vm, if op == "++" {
+            "+"
+        } else {
+            "-"
+        }, old, num(1))
+    } else {
+        value = evaluate(st, doc, scope, node.b)
+        if op != "=" {
+            value = jsBinary(vm, op, old, value)
+        }
+    }
+    if !vm.failed {
+        jsSet(vm, doc, owner, key, value)
+    }
+    return if node.op == Postfix {
+        old
+    } else {
+        value
+    }
+}
+
+func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usize) -> Value {
+    let vm = &mut st.vm
+    if index == 0 || vm.failed {
+        return Value.{  }
+    }
+    if vm.depth >= 112 || !tick(st) {
+        return jsFail(vm)
+    }
+    vm.depth += 1
+    defer {
+        vm.depth -= 1
+    }
+    let node = vm.code[index]
+    if node.op == Literal {
+        return node.token
+    }
+    if node.op == Variable {
+        return jsName(vm, scope, node.token)
+    }
+    if node.op == Lambda || node.op == AsyncLambda {
+        return functionValue(vm, index, scope)
+    }
+    if node.op == Call {
+        return callJs(st, doc, scope, node)
+    }
+    if node.op == Property {
+        let obj = evaluate(st, doc, scope, node.a)
+        let key = if node.b == 0 {
+            node.token
+        } else {
+            evaluate(st, doc, scope, node.b)
+        }
+        return jsGet(vm, doc, obj, key)
+    }
+    if node.op == ArrayLiteral || node.op == RecordLiteral {
+        let arr = node.op == ArrayLiteral
+        let obj = allocObject(vm, if arr {
+            JArray
+        } else {
+            JObject
+        }, 0)
+        var item = node.a
+        while item != 0 && !vm.failed {
+            let entry = vm.code[item]
+            let val = evaluate(st, doc, scope, if arr {
+                item
+            } else {
+                entry.a
+            })
+            if arr {
+                jsPush(vm, obj, val)
+            } else {
+                putMember(vm, obj.n as usize, entry.token, val)
+            }
+            item = entry.next
+        }
+        return obj
+    }
+    if node.op == Choose {
+        let test = evaluate(st, doc, scope, node.a)
+        return evaluate(st, doc, scope, if truth(test) {
+            node.b
+        } else {
+            node.c
+        })
+    }
+    if node.op == Await {
+        return evaluate(st, doc, scope, node.a)
+    }
+    let op = rawValue(vm, node.token).as_str()
+    if priority(op) == 1 || op == "++" || op == "--" {
+        return assignJs(st, doc, scope, node, op)
+    }
+    let left = evaluate(st, doc, scope, node.a)
+    if node.op == Unary {
+        if op == "!" {
+            return boolean(!truth(left))
+        }
+        if op == "void" {
+            return Value.{  }
+        }
+        if op == "typeof" {
+            let kind = if left.kind == JFunction || left.kind == JNative {
+                b"function"
+            } else if left.kind == JString {
+                b"string"
+            } else if left.kind == JNumber {
+                b"number"
+            } else if left.kind == JUndefined {
+                b"undefined"
+            } else if left.kind == JBool {
+                b"boolean"
+            } else {
+                b"object"
+            }
+            return jsString(vm, kind)
+        }
+        if left.kind != JNumber {
+            return jsFail(vm)
+        }
+        return if op == "-" {
+            num((0i64 - left.n as i64) as i32)
+        } else {
+            left
+        }
+    }
+    if (op == "&&" && !truth(left)) || (op == "||" && truth(left)) || (op == "??" && left.kind != JNull && left.kind != JUndefined) {
+        return left
+    }
+    let right = evaluate(st, doc, scope, node.b)
+    return jsBinary(vm, op, left, right)
+}
+
+func runStatements(st: &mut ScriptState, doc: &mut Document, scope: usize, start: usize) {
+    let vm = &mut st.vm
+    if vm.depth >= 112 {
+        vm.failed = true
+        return
+    }
+    vm.depth += 1
+    defer {
+        vm.depth -= 1
+    }
+    var i = start
+    while i != 0 && !vm.failed {
+        let decl = vm.code[i]
+        if decl.exportKind != 0 {
+            putMember(vm, scope, decl.token, Value.{  })
+            let slot = findMember(vm, scope, decl.token)
+            if slot != 0 {
+                vm.props[slot].exportKind = decl.exportKind
+            }
+        }
+        if decl.op == FunctionDecl {
+            let fn = functionValue(vm, decl.a, scope)
+            putMember(vm, scope, decl.token, fn)
+        }
+        i = decl.next
+    }
+    i = start
+    while i != 0 && !vm.returning && !vm.failed && !vm.paused {
+        if !tick(st) {
+            vm.failed = true
+            return
+        }
+        let current = i
+        let node = vm.code[i]
+        i = node.next
+        if node.op == FunctionDecl {
+            continue
+        } else if node.op == Declare {
+            let value = evaluate(st, doc, scope, node.a)
+            if vm.code[node.a].op == Await {
+                awaitValue(vm, value, scope, node.token, i)
+            } else {
+                putMember(vm, scope, node.token, value)
+            }
+        } else if node.op == Await {
+            let value = evaluate(st, doc, scope, node.a)
+            awaitValue(vm, value, scope, Value.{  }, i)
+        } else if node.op == Block {
+            runStatements(st, doc, scope, node.a)
+        } else if node.op == ReturnStmt {
+            vm.result = evaluate(st, doc, scope, node.a)
+            vm.returning = true
+        } else if node.op == Branch {
+            let test = evaluate(st, doc, scope, node.a)
+            runStatements(st, doc, scope, if truth(test) {
+                node.b
+            } else {
+                node.c
+            })
+        } else if node.op == Loop || node.op == Iterate {
+            var frame = ResumeFrame.{ loopNode: current, next: i }
+            if node.op == Iterate {
+                frame.seq = evaluate(st, doc, scope, node.a)
+            }
+            runLoop(st, doc, scope, frame)
+        } else if node.op == Binary && rawValue(vm, node.token).as_str() == "=" && vm.code[node.b].op == Await {
+            var owner: Value
+            var key: Value
+            assignmentTarget(st, doc, scope, node, &mut owner, &mut key)
+            let value = evaluate(st, doc, scope, node.b)
+            awaitValue(vm, value, scope, key, i)
+            if vm.paused {
+                vm.jobs[vm.jobCount - 1].arg = owner
+            }
+        } else {
+            let _result = evaluate(st, doc, scope, current)
+        }
+        if vm.paused && i != 0 && (node.op == Block || node.op == Branch) {
+            saveFrame(vm, ResumeFrame.{ next: i })
+        }
+    }
+}
+
+func runLoop(st: &mut ScriptState, doc: &mut Document, scope: usize, saved: ResumeFrame) {
+    let vm = &mut st.vm
+    var frame = saved
+    let node = vm.code[frame.loopNode]
+    while !vm.failed && !vm.returning && !vm.paused {
+        if node.op == Iterate {
+            if frame.index >= sequenceLength(vm, frame.seq) || !tick(st) {
+                return
+            }
+            let val = jsGet(vm, doc, frame.seq, num(frame.index as i32))
+            putMember(vm, scope, node.token, val)
+        } else {
+            if frame.index > 0 && node.c != 0 {
+                let _step = evaluate(st, doc, scope, node.c)
+            }
+            if !truth(evaluate(st, doc, scope, node.a)) {
+                return
+            }
+        }
+        frame.index += 1
+        runStatements(st, doc, scope, node.b)
+    }
+    if vm.paused {
+        saveFrame(vm, frame)
+    }
+}

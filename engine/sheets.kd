@@ -7,6 +7,7 @@ import (
 
 struct CssRule {
     selector: Selector,
+    required: u64,
     owner: i32,
     start: usize,
     end: usize,
@@ -14,8 +15,14 @@ struct CssRule {
     stop: usize,
 }
 
-// One page per origin cell. Rebuild these indexes from the live DOM on
-// each cascade. No borrowed slices survive a call to ApplyStylesAt.
+// Reuse parsed selectors for successive frames. A sheet mutation, a
+// viewport change or rendering a separate SVG invalidates the index.
+var sheetVersion: usize
+
+var sheetWidth: i32
+
+var sheetLinked: bool
+
 var sheet: [786432]u8
 
 var rules: [2048]CssRule
@@ -151,7 +158,9 @@ func parseRules(owner: i32, start: usize, end: usize, width: i32, depth: usize) 
                 let comma = delimiter(css[..open], pos, 44, 44)
                 var sel: Selector
                 if comma - pos <= 256 && compileSelector(css[pos..comma], &mut sel) {
-                    rules[ruleCount] = CssRule.{ owner: owner, selector: sel, start: pos, end: comma, body: open + 1, stop: close }
+                    let last = sel.count - 1
+                    let required = candidateMask(css[pos + sel.start[last]..pos + sel.end[last]])
+                    rules[ruleCount] = CssRule.{ required: required, owner: owner, selector: sel, start: pos, end: comma, body: open + 1, stop: close }
                     var rank = ruleCount
                     while rank > 0 && rules[order[rank - 1]].selector.specificity > sel.specificity {
                         order[rank] = order[rank - 1]
@@ -202,7 +211,13 @@ func addSheet(owner: i32, src: []u8, start: usize, width: i32) -> usize {
     return end
 }
 
-func collectSheets(doc: &Document, width: i32) -> bool {
+func collectSheets(doc: &mut Document, width: i32) -> bool {
+    if doc.styleVersion != 0 && doc.styleVersion == sheetVersion && width == sheetWidth {
+        return sheetLinked
+    }
+    sheetVersion += 1
+    sheetWidth = width
+    doc.styleVersion = sheetVersion
     ruleCount = 0
     var end: usize
     var linked = false
@@ -213,6 +228,9 @@ func collectSheets(doc: &Document, width: i32) -> bool {
         }
         let tag = NodeTag(doc, i as i32)
         if !text.Equal(tag, b"link") && !text.Equal(tag, b"style") {
+            continue
+        }
+        if !connected(doc, i as i32) {
             continue
         }
         let media = GetAttr(doc, i as i32, b"media") ?? b""
@@ -232,5 +250,6 @@ func collectSheets(doc: &Document, width: i32) -> bool {
             }
         }
     }
+    sheetLinked = linked
     return linked
 }

@@ -140,3 +140,16 @@ test "SVG curves produce partial alpha on the outline and no script changes" {
     assert(partial > 0 && doc.rgba[(6 * 12 + 6) * 4 + 3] == 255)
     assert(GetAttr(&doc, 1, b"class").is_none())
 }
+
+test "tables keep implicit rows and mixed cells in their own row group" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<table><p>Matches<tr id='a'><td><table><tr><td>nested</table></td><tr id='b'><th id='first'>title<td id='second'>snippet<tr id='c'><td>last</table>")
+    ApplyStylesAt(&mut doc, 960)
+    let _height = Layout(&mut doc, 960)
+    let a = doc.nodes[FindById(&doc, b"a") as usize]
+    let b = FindById(&doc, b"b")
+    let c = doc.nodes[FindById(&doc, b"c") as usize]
+    assert(a.parent == 1 && doc.nodes[b as usize].parent == 1 && c.parent == 1)
+    assert(doc.nodes[FindById(&doc, b"first") as usize].parent == b && doc.nodes[FindById(&doc, b"second") as usize].parent == b)
+    assert(a.lw >= 850 && c.lw >= 850 && c.ly >= a.ly + a.lh)
+}

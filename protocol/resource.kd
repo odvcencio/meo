@@ -8,6 +8,8 @@ const (
     IMAGE: u8 = 2
     SCRIPT: u8 = 3
     JSON_DATA: u8 = 4
+    JS_DATA: u8 = 5
+    TIMER: u8 = 6
     RESOURCE_LIMIT: usize = 16
     IMAGE_PIXELS: usize = 32768
     IMAGE_AREA: usize = 1572864

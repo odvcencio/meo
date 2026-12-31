@@ -1,0 +1,328 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+func jsonValue(vm: &mut Runtime, raw: []u8, depth: usize) -> Value {
+    let data = text.TrimAscii(raw)
+    if data.len == 0 || depth >= 12 {
+        return jsFail(vm)
+    }
+    if data[0] == 123 {
+        var v = jsString(vm, data)
+        if !vm.failed {
+            v.kind = JJson
+        }
+        return v
+    }
+    if data[0] == 91 {
+        var it = json.NewArrIter(data)
+        if it.err != 0 {
+            return jsFail(vm)
+        }
+        let array = allocObject(vm, JArray, 0)
+        while !vm.failed {
+            let item = it.val.Next()
+            if item.err != 0 {
+                return jsFail(vm)
+            }
+            if item.val.len == 0 {
+                break
+            }
+            let v = jsonValue(vm, item.val, depth + 1)
+            jsPush(vm, array, v)
+        }
+        return array
+    }
+    if data[0] == 34 {
+        var out: [4096]u8
+        let value = json.UnescapeString(data, out[..])
+        if value.err != 0 {
+            return jsFail(vm)
+        }
+        return jsString(vm, value.val)
+    }
+    if data[0] == 116 || data[0] == 102 {
+        return boolean(data[0] == 116)
+    }
+    if data[0] == 110 {
+        return Value.{ kind: JNull }
+    }
+    return jsInt(data)
+}
+
+func sequenceLength(vm: &Runtime, obj: Value) -> usize {
+    if obj.kind == JArray {
+        return vm.objects[obj.n as usize].length
+    }
+    if obj.kind == JString {
+        return obj.size
+    }
+    return 0
+}
+
+func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
+    if obj.kind == JObject || (obj.kind == JArray && key.kind == JNumber) {
+        return readMember(vm, obj.n as usize, key)
+    }
+    if obj.kind == JString && key.kind == JNumber {
+        if key.n < 0 || key.n as usize >= obj.size {
+            return Value.{  }
+        }
+        return Value.{ kind: JString, n: obj.n + key.n, size: 1 }
+    }
+    let name = jsText(vm, key).as_str()
+    if obj.kind == JElement || obj.kind == JStyle || obj.kind == JDataset {
+        return domGet(vm, doc, obj, name)
+    }
+    if obj.kind == JEvent {
+        if name == "target" {
+            return element(vm.target)
+        }
+        if name == "currentTarget" {
+            return element(vm.current)
+        }
+        if name == "defaultPrevented" {
+            return boolean(vm.prevented)
+        }
+        if name == "type" {
+            let names = ["input", "click", "submit", "DOMContentLoaded"]
+            return jsString(vm, names[obj.n as usize].bytes())
+        }
+    }
+    if name == "length" && (obj.kind == JString || obj.kind == JArray) {
+        return num(sequenceLength(vm, obj) as i32)
+    }
+    if obj.kind == JResponse && name == "ok" {
+        return boolean(true)
+    }
+    if obj.kind == JResponse && name == "status" {
+        return num(200)
+    }
+    if obj.kind == JJson {
+        let data = rawValue(vm, obj)
+        let field = json.Field(data, name.bytes())
+        if field.err != 0 {
+            return Value.{  }
+        }
+        return jsonValue(vm, data[field.val.start..field.val.end], 0)
+    }
+    if obj.kind == JNative && rawValue(vm, obj).as_str() == "location" && name == "origin" {
+        let base = rawValue(vm, vm.origin)
+        var url: protocol.UrlParts
+        if protocol.ParseUrl(base, &mut url) && url.path_off <= base.len && url.path_off > 0 {
+            return jsString(vm, base[..url.path_off])
+        }
+        return vm.origin
+    }
+    if (obj.kind == JNative || (obj.kind == JString && name == "match")) && key.kind == JString {
+        return Value.{ kind: JNative, n: key.n, size: key.size }
+    }
+    return Value.{  }
+}
+
+func stringCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Value {
+    let s = rawValue(vm, obj)
+    if method == "trim" {
+        return jsString(vm, text.TrimAscii(s))
+    }
+    if method == "toUpperCase" || method == "toLowerCase" {
+        let copy = jsString(vm, s)
+        if vm.failed {
+            return Value.{  }
+        }
+        for i in 0..s.len {
+            if method == "toUpperCase" && s[i] >= 97 && s[i] <= 122 {
+                vm.arena[copy.n as usize + i] = s[i] - 32
+            } else if method == "toLowerCase" && s[i] >= 65 && s[i] <= 90 {
+                vm.arena[copy.n as usize + i] = s[i] + 32
+            }
+        }
+        return copy
+    }
+    if args.len == 0 {
+        return jsFail(vm)
+    }
+    let part = jsText(vm, args[0])
+    if method == "includes" {
+        return boolean(text.Find(s, part).is_some())
+    }
+    if method == "startsWith" {
+        return boolean(s.as_str().starts_with(part.as_str()))
+    }
+    if method == "endsWith" {
+        return boolean(s.as_str().ends_with(part.as_str()))
+    }
+    if method == "substring" || method == "slice" {
+        let start = args[0].n as usize
+        if start >= s.len {
+            return jsString(vm, b"")
+        }
+        var end = s.len
+        if args.len > 1 && args[1].n as usize < end {
+            end = args[1].n as usize
+        }
+        if end < start {
+            return jsString(vm, b"")
+        }
+        return jsString(vm, s[start..end])
+    }
+    if method == "match" {
+        var start: usize
+        var stop: usize
+        if args[0].kind == JRegex && text.Equal(part, b"[0-9]+") {
+            while start < s.len && (s[start] < 48 || s[start] > 57) {
+                start += 1
+            }
+            stop = start
+            while stop < s.len && s[stop] >= 48 && s[stop] <= 57 {
+                stop += 1
+            }
+        } else {
+            let hit = text.Find(s, part)
+            if hit.is_none() {
+                return Value.{ kind: JNull }
+            }
+            start = hit.val
+            stop = start + part.len
+        }
+        if stop == start {
+            return Value.{ kind: JNull }
+        }
+        let list = allocObject(vm, JArray, 0)
+        jsPush(vm, list, Value.{ kind: JString, n: obj.n + start as i32, size: stop - start })
+        return list
+    }
+    if method == "split" && part.len > 0 {
+        let list = allocObject(vm, JArray, 0)
+        var pos: usize
+        while pos <= s.len && !vm.failed {
+            let end = pos + (text.Find(s[pos..], part) ?? (s.len - pos))
+            jsPush(vm, list, Value.{ kind: JString, n: obj.n + pos as i32, size: end - pos })
+            pos = end + part.len
+        }
+        return list
+    }
+    return jsFail(vm)
+}
+
+func arrayCall(st: &mut ScriptState, doc: &mut Document, arr: Value, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    let count = sequenceLength(vm, arr)
+    let obj = arr.n as usize
+    if method == "join" {
+        let sep = if args.len == 0 {
+            b","
+        } else {
+            jsText(vm, args[0])
+        }
+        var data: [8192]u8
+        var n: usize
+        for i in 0..count {
+            let val = jsText(vm, readMember(vm, obj, num(i as i32)))
+            if n + val.len + sep.len > data.len {
+                return jsFail(vm)
+            }
+            if i > 0 {
+                n = text.Put(data[..], n, sep)
+            }
+            n = text.Put(data[..], n, val)
+        }
+        return jsString(vm, data[..n])
+    }
+    if args.len == 0 {
+        return jsFail(vm)
+    }
+    if method == "push" || method == "unshift" {
+        jsPush(vm, arr, args[0])
+        if method == "unshift" && !vm.failed {
+            var i = count
+            while i > 0 {
+                let previous = readMember(vm, obj, num((i - 1) as i32))
+                putMember(vm, obj, num(i as i32), previous)
+                i -= 1
+            }
+            putMember(vm, obj, num(0), args[0])
+        }
+        return num((count + 1) as i32)
+    }
+    if method == "splice" && args.len == 2 && args[1].n == 1 && args[0].n >= 0 && args[0].n as usize < count {
+        let removed = allocObject(vm, JArray, 0)
+        jsPush(vm, removed, readMember(vm, obj, args[0]))
+        for i in args[0].n as usize..count - 1 {
+            let v = readMember(vm, obj, num((i + 1) as i32))
+            putMember(vm, obj, num(i as i32), v)
+        }
+        putMember(vm, obj, num((count - 1) as i32), Value.{  })
+        vm.objects[obj].dense = false
+        vm.objects[obj].length -= 1
+        return removed
+    }
+    if method == "indexOf" || method == "includes" {
+        for i in 0..count {
+            if same(vm, readMember(vm, obj, num(i as i32)), args[0]) {
+                return if method == "includes" {
+                    boolean(true)
+                } else {
+                    num(i as i32)
+                }
+            }
+        }
+        return if method == "includes" {
+            boolean(false)
+        } else {
+            num(-1)
+        }
+    }
+    if method == "forEach" || method == "map" || method == "filter" || method == "find" {
+        let out = if method == "map" || method == "filter" {
+            allocObject(vm, JArray, 0)
+        } else {
+            Value.{  }
+        }
+        for i in 0..count {
+            let item = readMember(vm, obj, num(i as i32))
+            let params = [item, num(i as i32), arr]
+            let result = invokeJs(st, doc, args[0], params[..], Value.{  })
+            if vm.failed {
+                break
+            }
+            if method == "map" {
+                jsPush(vm, out, result)
+            }
+            if method == "filter" && truth(result) {
+                jsPush(vm, out, item)
+            }
+            if method == "find" && truth(result) {
+                return item
+            }
+        }
+        return out
+    }
+    return jsFail(vm)
+}
+
+func jsUrl(vm: &mut Runtime, arg: Value) -> Value {
+    let raw = jsText(vm, arg)
+    var buf: [2048]u8
+    let base = rawValue(vm, vm.origin)
+    let n = protocol.ResolveRedirect(base, raw, buf[..])
+    var url: protocol.UrlParts
+    var path = raw
+    if n > 0 && protocol.ParseUrl(buf[..n], &mut url) && url.path_off <= n {
+        path = buf[url.path_off..n]
+    }
+    let obj = allocObject(vm, JObject, 0)
+    let end = text.FindByte(path, 35) ?? path.len
+    let query = text.FindByte(path[..end], 63) ?? end
+    let key = jsString(vm, b"pathname")
+    let value = jsString(vm, path[..query])
+    putMember(vm, obj.n as usize, key, value)
+    let hash = jsString(vm, b"hash")
+    let fragment = jsString(vm, path[end..])
+    putMember(vm, obj.n as usize, hash, fragment)
+    return obj
+}

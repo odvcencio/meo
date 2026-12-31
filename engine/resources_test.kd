@@ -31,10 +31,10 @@ test "module resumes from JSON, builds a list and clears callbacks on navigation
     var out: [2049]u8
     assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 7 && out[0] == protocol.SCRIPT)
     let source = b"const r = await fetch('/api'); const data = await r.json(); const list = document.querySelector('#items'); for (const item of data.rows) { const li = document.createElement('li'); li.textContent = item; list.append(li); } const action = document.querySelector('button'); let n = data.count; action.addEventListener('click', () => { n += 2; action.textContent = 'Count ' + n; });"
-    assert(Advance(&mut load, &mut doc, &mut st, source, false, out[..]) == 5 && out[0] == protocol.JSON_DATA)
+    assert(Advance(&mut load, &mut doc, &mut st, source, false, out[..]) == 5 && out[0] == protocol.JS_DATA)
     assert(Advance(&mut load, &mut doc, &mut st, b"{\"count\":2,\"rows\":[\"North\",\"South\"]}", false, out[..]) == 0)
     let button = FindById(&doc, b"action")
-    assert(st.count == 1 && Dispatch(&mut st, &mut doc, button, true))
+    assert(st.vm.listenerCount == 1 && Dispatch(&mut st, &mut doc, button, true))
     let n = CollectText(&doc, 0, out[..], 0)
     assert(str.contains(out[..n].as_str(), "North") && str.contains(out[..n].as_str(), "South") && str.contains(out[..n].as_str(), "Count 4"))
     InitScript(&mut st)

@@ -1,0 +1,302 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+const (
+    Microtask: u8 = 1
+    ThenJob: u8 = 2
+    CatchJob: u8 = 3
+    ResumeJob: u8 = 4
+    FetchJob: u8 = 5
+    TimerJob: u8 = 6
+    FollowJob: u8 = 7
+    CollectJob: u8 = 8
+)
+
+// An await saves only the unfinished branches of its own invocation.
+// A loop also retains its iterator so a resume never repeats its initializer.
+struct ResumeFrame {
+    next: usize,
+    loopNode: usize,
+    seq: Value,
+    index: usize,
+}
+
+struct JsJob {
+    kind: u8,
+    order: usize,
+    fn: Value,
+    arg: Value,
+    promise: Value,
+    depends: Value,
+    scope: usize,
+    resume: usize,
+    key: Value,
+    frames: [16]ResumeFrame,
+    frameCount: usize,
+}
+
+func queueJs(vm: &mut Runtime, job: JsJob) -> Value {
+    if vm.jobCount == vm.jobs.len {
+        return jsFail(vm)
+    }
+    vm.jobs[vm.jobCount] = job
+    if job.kind != TimerJob && job.kind != FetchJob && (job.depends.kind != JPromise || readMember(vm, job.depends.n as usize, num(0)).n != 0) {
+        vm.jobOrder += 1
+        vm.jobs[vm.jobCount].order = vm.jobOrder
+    }
+    vm.jobCount += 1
+    return job.promise
+}
+
+func newPromise(vm: &mut Runtime) -> Value {
+    return allocObject(vm, JPromise, 0)
+}
+
+func settle(vm: &mut Runtime, promise: Value, result: Value, rejected: bool) {
+    if promise.kind != JPromise {
+        return
+    }
+    let i = promise.n as usize
+    if readMember(vm, i, num(0)).n != 0 {
+        return
+    }
+    if !rejected && result.kind == JPromise && result.n != promise.n {
+        let _job = queueJs(vm, JsJob.{ kind: FollowJob, promise: promise, depends: result })
+        return
+    }
+    putMember(vm, i, num(0), num(if rejected || (result.kind == JPromise && result.n == promise.n) {
+        -1i32
+    } else {
+        1i32
+    }))
+    putMember(vm, i, num(1), result)
+    // Only settlement makes a reaction runnable. A later microtask may
+    // already be runnable when a chained promise resolves.
+    for j in 0..vm.jobCount {
+        if same(vm, vm.jobs[j].depends, promise) && vm.jobs[j].order == 0 {
+            vm.jobOrder += 1
+            vm.jobs[j].order = vm.jobOrder
+        }
+    }
+}
+
+func collectPromises(vm: &mut Runtime, items: Value) -> Value {
+    if items.kind != JArray {
+        return jsFail(vm)
+    }
+    let count = sequenceLength(vm, items)
+    if count > vm.jobs.len - vm.jobCount {
+        return jsFail(vm)
+    }
+    let promise = newPromise(vm)
+    let values = allocObject(vm, JArray, 0)
+    if vm.failed {
+        return Value.{  }
+    }
+    putMember(vm, promise.n as usize, num(2), num(count as i32))
+    for i in 0..count {
+        let key = num(i as i32)
+        let dep = readMember(vm, items.n as usize, key)
+        jsPush(vm, values, Value.{  })
+        let _queued = queueJs(vm, JsJob.{ kind: CollectJob, depends: dep, promise: promise, key: key, arg: values })
+    }
+    if count == 0 {
+        settle(vm, promise, values, false)
+    }
+    return promise
+}
+
+func saveFrame(vm: &mut Runtime, frame: ResumeFrame) {
+    if !vm.paused || vm.jobCount == 0 {
+        return
+    }
+    let job = &mut vm.jobs[vm.jobCount - 1]
+    if job.frameCount == job.frames.len {
+        vm.jobCount -= 1
+        vm.paused = false
+        vm.failed = true
+        return
+    }
+    job.frames[job.frameCount] = frame
+    job.frameCount += 1
+}
+
+func awaitValue(vm: &mut Runtime, value: Value, scope: usize, key: Value, next: usize) {
+    if vm.failed {
+        return
+    }
+    let _job = queueJs(vm, JsJob.{ kind: ResumeJob, depends: value, scope: scope, key: key, resume: next, promise: vm.asyncResult })
+    vm.paused = !vm.failed
+}
+
+func responseValue(vm: &mut Runtime, response: Value, method: str) -> Value {
+    let data = rawValue(vm, response)
+    let promise = newPromise(vm)
+    var value: Value
+    var ok = false
+    if method == "json" {
+        let parsed = json.ReadValue(data, 0)
+        if parsed.err == 0 && json.SkipWs(data, parsed.val.end) == data.len {
+            value = jsonValue(vm, data, 0)
+            ok = !vm.failed
+        }
+    } else if method == "arrayBuffer" || method == "text" {
+        value = Value.{ kind: if method == "arrayBuffer" {
+            JBuffer
+        } else {
+            JString
+        }, n: response.n, size: response.size }
+        ok = true
+    }
+    settle(vm, promise, value, !ok)
+    return promise
+}
+
+func runJob(st: &mut ScriptState, doc: &mut Document, job: JsJob) {
+    let vm = &mut st.vm
+    var arg = job.depends
+    var rejected = false
+    if arg.kind == JPromise {
+        let obj = arg.n as usize
+        rejected = readMember(vm, obj, num(0)).n < 0
+        arg = readMember(vm, obj, num(1))
+    }
+    if job.kind == CollectJob {
+        if rejected {
+            settle(vm, job.promise, arg, true)
+        } else {
+            putMember(vm, job.arg.n as usize, job.key, arg)
+            let slot = job.promise.n as usize
+            let remaining = readMember(vm, slot, num(2)).n - 1
+            putMember(vm, slot, num(2), num(remaining))
+            if remaining == 0 {
+                settle(vm, job.promise, job.arg, false)
+            }
+        }
+        return
+    }
+    if job.kind == FollowJob || (job.kind == ThenJob && rejected) || (job.kind == CatchJob && !rejected) || (job.kind == ResumeJob && rejected) {
+        settle(vm, job.promise, arg, rejected)
+        return
+    }
+    vm.failed = false
+    vm.returning = false
+    vm.paused = false
+    if job.kind == ResumeJob {
+        if job.arg.kind != JUndefined {
+            jsSet(vm, doc, job.arg, job.key, arg)
+        } else if job.key.kind == JString {
+            putMember(vm, job.scope, job.key, arg)
+        }
+        vm.asyncResult = job.promise
+        runStatements(st, doc, job.scope, job.resume)
+        for i in 0..job.frameCount {
+            if vm.failed || vm.returning {
+                break
+            }
+            let frame = job.frames[i]
+            if vm.paused {
+                saveFrame(vm, frame)
+                continue
+            }
+            if frame.loopNode != 0 {
+                runLoop(st, doc, job.scope, frame)
+            }
+            if !vm.paused && !vm.failed && !vm.returning {
+                runStatements(st, doc, job.scope, frame.next)
+            }
+        }
+        if !vm.paused {
+            settle(vm, job.promise, if vm.returning {
+                vm.result
+            } else {
+                Value.{  }
+            }, vm.failed)
+        }
+        vm.asyncResult = Value.{  }
+    } else {
+        let args = [arg]
+        let result = invokeJs(st, doc, job.fn, args[..], Value.{  })
+        settle(vm, job.promise, result, vm.failed)
+    }
+    vm.returning = false
+    vm.paused = false
+}
+
+// Run ready reactions before returning to the supervisor for I/O. Pending
+// reactions never spin and cannot consume the navigation's resource quota.
+func drainJs(st: &mut ScriptState, doc: &mut Document) {
+    let vm = &mut st.vm
+    while vm.jobCount != 0 && !st.aborted {
+        var ready = vm.jobCount
+        for i in 0..vm.jobCount {
+            let job = &vm.jobs[i]
+            if job.order != 0 && (ready == vm.jobCount || job.order < vm.jobs[ready].order) {
+                ready = i
+            }
+        }
+        if ready == vm.jobCount || !tick(st) {
+            break
+        }
+        let job = removeJob(vm, ready)
+        runJob(st, doc, job)
+    }
+}
+
+func removeJob(vm: &mut Runtime, idx: usize) -> JsJob {
+    let job = vm.jobs[idx]
+    vm.jobCount -= 1
+    for i in idx..vm.jobCount {
+        vm.jobs[i] = vm.jobs[i + 1]
+    }
+    return job
+}
+
+func jsRequest(st: &mut ScriptState, doc: &mut Document, mut out: []mut u8) -> usize {
+    drainJs(st, doc)
+    let vm = &mut st.vm
+    if st.aborted || out.len < 2049 {
+        return 0
+    }
+    for i in 0..vm.jobCount {
+        let kind = vm.jobs[i].kind
+        if kind != TimerJob && kind != FetchJob {
+            continue
+        }
+        let job = removeJob(vm, i)
+        vm.waiting = job
+        if kind == TimerJob {
+            out[0] = protocol.TIMER
+            out[1] = job.arg.n as u8
+            return 2
+        }
+        out[0] = protocol.JS_DATA
+        return text.Put(out, 1, rawValue(vm, job.arg))
+    }
+    return 0
+}
+
+func jsReply(st: &mut ScriptState, doc: &mut Document, data: []u8) {
+    let vm = &mut st.vm
+    let job = vm.waiting
+    vm.waiting = JsJob.{  }
+    vm.failed = false
+    if job.kind == TimerJob {
+        runJob(st, doc, job)
+    } else if job.kind == FetchJob {
+        var response: Value
+        if data.len > 0 && data.len <= 32768 {
+            response = jsString(vm, data)
+            if !vm.failed {
+                response.kind = JResponse
+            }
+        }
+        settle(vm, job.promise, response, response.kind != JResponse)
+    }
+    drainJs(st, doc)
+}

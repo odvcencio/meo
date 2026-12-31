@@ -34,6 +34,8 @@ struct DomNode {
     tag_len: u32,
     text_off: u32,
     text_len: u32,
+    spaceBefore: bool,
+    columnWidth: i32,
     // Layout computed state (populated by Layout()).
     lx: i32,
     ly: i32,
@@ -357,6 +359,9 @@ func CollectText(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usiz
     let nd = doc.nodes[idx as usize]
     if nd.kind == NODE_TEXT {
         let t = NodeText(doc, idx)
+        if nd.spaceBefore && p > 0 && p < out.len && !isWs(out[p - 1]) {
+            p = text.Put(out, p, b" ")
+        }
         if p < out.len {
             let rem = out.len - p
             let n = if t.len < rem {
@@ -398,6 +403,7 @@ func ParseHtml(doc: &mut Document, html: []u8) {
     var depth: usize
     var i: usize
     var tmp: [8192]u8
+    var pendingSpace = false
     while i < html.len {
         if html[i] == 60u8 {
             // Comment <!-- ... -->
@@ -600,6 +606,9 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                 i += 1
             }
             let dn = decodeEntities(html[ts..i], tmp[..])
+            if dn > 0 && isWs(tmp[0]) {
+                pendingSpace = true
+            }
             let trimmed = text.TrimAscii(tmp[0..dn])
             if trimmed.len > 0 {
                 let tn = appendNode(doc, cur, NODE_TEXT)
@@ -609,6 +618,8 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                     let _px = poolAdd(doc, trimmed, &mut xo, &mut xl)
                     doc.nodes[tn as usize].text_off = xo
                     doc.nodes[tn as usize].text_len = xl
+                    doc.nodes[tn as usize].spaceBefore = pendingSpace
+                    pendingSpace = isWs(tmp[dn - 1])
                     if cur > 0i32 && text.Equal(NodeTag(doc, cur), b"title") && doc.title_len == 0u32 {
                         doc.title_off = xo
                         doc.title_len = xl

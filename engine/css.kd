@@ -361,6 +361,17 @@ func applyUADefaults(doc: &mut Document, idx: i32) {
         doc.nodes[idx as usize].pad = 6i32
         doc.nodes[idx as usize].border_color = 0x00334155u32
         doc.nodes[idx as usize].has_border = true
+        var parent = doc.nodes[idx as usize].parent
+        while parent >= 0 {
+            if text.Equal(NodeTag(doc, parent), b"table") {
+                let border = GetAttr(doc, parent, b"border")
+                if border.is_some() && text.Equal(border.val, b"0") {
+                    doc.nodes[idx as usize].has_border = false
+                }
+                break
+            }
+            parent = doc.nodes[parent as usize].parent
+        }
         if text.Equal(tag, b"th") {
             doc.nodes[idx as usize].bold = true
         }

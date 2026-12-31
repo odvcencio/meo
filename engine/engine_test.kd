@@ -192,3 +192,38 @@ test "credential fields stay out of DOM values, script, text, accessibility and 
     let n = Paint(&doc, 800, 600, &mut ps, buf[..])
     assert(n > 0 && !str.contains(buf[..n].as_str(), "private-canary"))
 }
+
+test "Reader and accessible labels preserve spaces across inline links" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<p id='line'>Visit <a>the <strong>root</strong></a> or <b>DNS</b>. A<i>B</i> <i>C</i></p>")
+    ApplyStyles(&mut doc)
+    var buf: [256]u8
+    let n = ExtractMarkdown(&doc, buf[..])
+    assert(text.Equal(text.TrimAscii(buf[..n]), b"Visit the root or DNS. AB C"))
+    let m = CollectText(&doc, FindById(&doc, b"line"), buf[..], 0)
+    assert(text.Equal(buf[..m], b"Visit the root or DNS. AB C"))
+}
+
+test "short table columns yield space to long titles and colspan preserves alignment" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<table border='0'><tbody><tr><td>12.</td><td></td><td id='title'>A long title that needs to wrap across the remaining area of this row</td></tr><tr><td colspan='2'></td><td id='by'>By an author</td></tr></tbody></table>")
+    ApplyStyles(&mut doc)
+    let _height = Layout(&mut doc, 480)
+    let title = doc.nodes[FindById(&doc, b"title") as usize]
+    let by = doc.nodes[FindById(&doc, b"by") as usize]
+    assert(!title.has_border && title.lx == by.lx && title.lw == by.lw)
+    assert(title.lw > 340 && title.lx + title.lw == 480)
+    let _wide = Layout(&mut doc, 960)
+    assert(doc.nodes[FindById(&doc, b"title") as usize].lw > 700)
+    let _small = Layout(&mut doc, 84)
+    assert(doc.nodes[FindById(&doc, b"title") as usize].lw < 84)
+}
+
+test "nested inline links leave room for closing punctuation" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<p>Read <span id='host'>(<a>example.org</a>)</span></p>")
+    ApplyStyles(&mut doc)
+    let _height = Layout(&mut doc, 480)
+    let host = doc.nodes[FindById(&doc, b"host") as usize]
+    assert(doc.nodes[host.first_child as usize].ly == doc.nodes[host.last_child as usize].ly)
+}

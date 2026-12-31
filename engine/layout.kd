@@ -43,6 +43,115 @@ func skipSpaces(t: []u8, pos: usize) -> usize {
     return i
 }
 
+func span(doc: &Document, cell: i32) -> usize {
+    let attr = GetAttr(doc, cell, b"colspan")
+    if attr.is_some() {
+        let n = parsePx(attr.val)
+        if n > 1 && n <= 32 {
+            return n as usize
+        }
+    }
+    return 1
+}
+
+// Measure a row group once. Give short columns their content width,
+// then share the rest among the columns that still need to wrap.
+func columns(doc: &mut Document, group: i32, width: i32) {
+    var sizes: [32]i32
+    var count: usize
+    var gap: i32
+    for pass in 0..2 {
+        var row = doc.nodes[group as usize].first_child
+        while row >= 0 {
+            let r = &doc.nodes[row as usize]
+            if text.Equal(NodeTag(doc, row), b"tr") && r.display == DISP_FLEX && r.flex_row {
+                gap = r.gap
+                var pos: usize
+                var cell = r.first_child
+                while cell >= 0 {
+                    let node = &doc.nodes[cell as usize]
+                    if node.display != DISP_NONE {
+                        let n = span(doc, cell)
+                        if pos + n > sizes.len {
+                            return
+                        }
+                        if pass == 0 && n == 1 {
+                            var label: [512]u8
+                            let length = CollectText(doc, cell, label[..], 0)
+                            let content = protocol.Measure(label[..length], node.font_scale, node.bold)
+                            let wanted = content + (node.pad + node.margin) * 2 + 4
+                            if wanted > sizes[pos] {
+                                sizes[pos] = wanted
+                            }
+                        } else if pass == 1 {
+                            var w = gap * ((n as i32) - 1)
+                            for i in pos..pos + n {
+                                w += sizes[i]
+                            }
+                            doc.nodes[cell as usize].columnWidth = w
+                        }
+                        pos += n
+                    }
+                    cell = node.next_sibling
+                }
+                if pos > count {
+                    count = pos
+                }
+            }
+            row = r.next_sibling
+        }
+        if pass == 1 || count < 2 {
+            return
+        }
+        var available = width - gap * ((count as i32) - 1)
+        if available < (count as i32) * 24 {
+            return
+        }
+        var total: i32
+        for i in 0..count {
+            if sizes[i] < 24 {
+                sizes[i] = 24
+            }
+            total += sizes[i]
+        }
+        // Reserve a minimum for every cell and distribute the balance
+        // in proportion to the measured text. Give the last column
+        // any rounding remainder.
+        var remaining = count as i32
+        for i in 0..count {
+            let want = sizes[i]
+            let extra = available - remaining * 24
+            sizes[i] = 24 + ((extra as i64) * (want as i64) / (total as i64)) as i32
+            total -= want
+            available -= sizes[i]
+            remaining -= 1
+        }
+    }
+}
+
+// Measure the same gaps and font changes that layout applies inside
+// nested links and spans. Concatenated text omits those gaps.
+func inlineWidth(doc: &Document, idx: i32) -> i32 {
+    let node = &doc.nodes[idx as usize]
+    if node.kind == NODE_TEXT {
+        let parent = &doc.nodes[node.parent as usize]
+        return protocol.Measure(NodeText(doc, idx), parent.font_scale, parent.bold)
+    }
+    var content: i32
+    var c = node.first_child
+    while c >= 0 {
+        let child = &doc.nodes[c as usize]
+        if child.display != DISP_NONE {
+            if content > 0 {
+                content += protocol.Advance(32u32, node.font_scale, node.bold)
+            }
+            content += inlineWidth(doc, c)
+        }
+        c = child.next_sibling
+    }
+    return content + 2 * (node.pad + node.margin)
+}
+
 func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i32 {
     let nd = doc.nodes[idx as usize]
     if nd.display == DISP_NONE {
@@ -89,6 +198,9 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
     var innerW = boxW - pad * 2i32
     if innerW < 8i32 {
         innerW = 8i32
+    }
+    if text.Equal(tag, b"table") || text.Equal(tag, b"thead") || text.Equal(tag, b"tbody") || text.Equal(tag, b"tfoot") {
+        columns(doc, idx, innerW)
     }
     // Void interactive element: <input>.
     if text.Equal(tag, b"input") {
@@ -164,11 +276,17 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
             var c = nd.first_child
             while c >= 0i32 {
                 if doc.nodes[c as usize].display != DISP_NONE {
-                    let ch = layoutNode(doc, c, cx, innerY, cellW)
+                    let assigned = doc.nodes[c as usize].columnWidth
+                    let w = if assigned > 0 {
+                        assigned
+                    } else {
+                        cellW
+                    }
+                    let ch = layoutNode(doc, c, cx, innerY, w)
                     if ch > maxH {
                         maxH = ch
                     }
-                    cx += cellW + gap
+                    cx += w + gap
                 }
                 c = doc.nodes[c as usize].next_sibling
             }
@@ -185,18 +303,7 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
                 var w = innerW
                 let inlineRun = child.kind == NODE_TEXT || child.display == DISP_INLINE
                 if inlineRun {
-                    var label: [1024]u8
-                    let n = CollectText(doc, c, label[..], 0)
-                    let scale = if child.kind == NODE_TEXT {
-                        nd.font_scale
-                    } else {
-                        child.font_scale
-                    }
-                    let need = protocol.Measure(label[0..n], scale, if child.kind == NODE_TEXT {
-                        nd.bold
-                    } else {
-                        child.bold
-                    }) + 2i32 * (child.pad + child.margin)
+                    let need = inlineWidth(doc, c)
                     if need > 0i32 && need < w {
                         w = need
                     }
@@ -235,5 +342,8 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
 }
 
 func Layout(doc: &mut Document, viewport_w: i32) -> i32 {
+    for i in 0..doc.node_count {
+        doc.nodes[i].columnWidth = 0
+    }
     return layoutNode(doc, 0i32, 0i32, 0i32, viewport_w)
 }

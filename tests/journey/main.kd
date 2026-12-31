@@ -12,6 +12,8 @@ var actor: cell.CellHandle
 
 var step: usize
 
+var online: bool
+
 var complete: bool
 
 var releaseInput: bool
@@ -60,6 +62,26 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     let page = desk.reader[..desk.readerLen].as_str()
     if name == "home" {
         assert(desk.count == 1 && url == "about:meo" && str.contains(page, "Listening for a signal"))
+    } else if name == "iana" {
+        assert(url == "https://www.iana.org/" && str.contains(page, "Internet Assigned Numbers Authority"))
+        frame()
+    } else if name == "root-page" {
+        assert(desk.panel == 1 && url == "https://www.iana.org/domains/root")
+        assert(str.contains(page, "Root Zone Management") && str.contains(page, "Domain Name System"))
+        frame()
+    } else if name == "scrolled" {
+        assert(desk.lens.scroll > 0)
+    } else if name == "back-home" || name == "restored-site" || name == "web-done" {
+        assert(desk.active == 0 && url == "https://www.iana.org/")
+        assert(str.contains(page, "Internet Assigned Numbers Authority"))
+        if name == "web-done" {
+            assert(desk.count == 1 && captured == 3)
+            complete = true
+        }
+    } else if name == "news" {
+        assert(desk.active == 1 && desk.count == 2 && url == "https://news.ycombinator.com/")
+        assert(str.contains(page, "Hacker News") && str.contains(page, "comments"))
+        frame()
     } else if name == "signal" {
         assert(str.contains(page, "Signal received from Kuda"))
         frame()
@@ -99,7 +121,12 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
         releaseInput = false
         return compositor.WindowAction(&mut desk, ev)
     }
-    let ack = [step as u8]
+    let ack = [(step as u8) | (if online {
+        128u8
+    } else {
+        0u8
+    }
+    )]
     assert(step < 128 && cell.WriteFrame(actor.stdin_w, ack[..], 1).err == 0)
     var buf: [32]u8
     let read = cell.ReadFrame(actor.stdout_r, buf[..], buf.len)
@@ -125,6 +152,8 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
         control(ev, "button", "Send signal")
     } else if name == "mars" {
         control(ev, "button", "Mars")
+    } else if name == "root-link" {
+        control(ev, "link", "Root Zone Management")
     } else if name == "reader" {
         click(ev, 1090, 170)
     } else if name == "wheel" {
@@ -157,7 +186,8 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
 }
 
 func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
-    guard os.argc() == 3 && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
+    online = os.argc() > 3 && os.argv(3) == "--desktop-web"
+    guard (os.argc() == 3 || online) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
         eprintln("usage: journey --window --headless")
         return 2
     }
@@ -175,7 +205,13 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     defer cell.Close(&mut actor)
     let rc = browser()
     assert(rc == 0 && complete)
-    let names = ["signal.png", "guide.png", "mars.png"]
+    let local = ["signal.png", "guide.png", "mars.png"]
+    let sites = ["iana.png", "root.png", "news.png"]
+    let names = if online {
+        sites[..]
+    } else {
+        local[..]
+    }
     for i in 0..names.len {
         assert(savePng(&frames[i], names[i]))
     }

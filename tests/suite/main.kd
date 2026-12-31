@@ -9,6 +9,8 @@ import (
 
 var output: [262144]u8
 
+var used: usize
+
 func run(name: str, args: []str, input: []u8, want: str) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     var buf: [128]u8
     let bin = if os.windows() {
@@ -22,6 +24,7 @@ func run(name: str, args: []str, input: []u8, want: str) -> bool uses /proc:exec
         eprintln("{} failed (error {}, exit {}, {} bytes, expected {})", name, status.err, status.val, n, want)
         return false
     }
+    used = n
     if name != "meo" {
         print("{}", output[..n].as_str())
     }
@@ -106,7 +109,48 @@ func compare(page: str, panel: str, input: []u8) -> bool uses /fs:ro, /proc:exec
     return true
 }
 
+// This mode makes public HTTPS requests. Keep it separate from the
+// offline suite and pass through only DNS and public trust settings.
+func web() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var app = ["--mcp-stdio", "--desktop-web", "--allow-origin", "go.dev", "--window-shot", "docs.png", "--panel", "reader", "", "", "", ""]
+    var journey = ["--window", "--headless", "--desktop-web", "--allow-origin", "www.iana.org", "--allow-origin", "news.ycombinator.com", "", "", "", ""]
+    let extra = os.argc() - 2
+    if extra > 4 || extra % 2 != 0 {
+        return 2
+    }
+    for i in 0..extra {
+        let a = os.argv(2 + i)
+        if i % 2 == 0 && a != "--ca-file" && a != "--dns" {
+            return 2
+        }
+        app[8 + i] = a
+        journey[7 + i] = a
+    }
+    let requests = b"{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://go.dev/doc/\"}}\n{\"name\":\"get_page_text\"}\n{\"name\":\"get_a11y_tree\"}\n{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://www.iana.org/\"}}\n{\"name\":\"list_tabs\"}\n"
+    if !run("meo", app[..8 + extra], requests, "# Documentation") {
+        return 1
+    }
+    let replies = output[..used].as_str()
+    guard str.contains(replies, "Getting Started") && str.contains(replies, "\"a11y\":") && str.contains(replies, "navigation denied by capability envelope") && str.contains(replies, "\"active\":true,\"url\":\"https://go.dev/doc/\"") else {
+        eprintln("Live document, accessibility or navigation policy check failed")
+        return 1
+    }
+    println("PASS go.dev over HTTPS, Markdown, accessibility and denied cross-origin navigation")
+    guard run("journey", journey[..7 + extra], b"", "MEO_JOURNEY_OK") else {
+        return 1
+    }
+    println("MEO_WEB_OK")
+    return 0
+}
+
 func main() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() > 1 {
+        if os.argv(1) == "--web" {
+            return web()
+        }
+        eprintln("usage: e2e [--web [--dns IPv4] [--ca-file PEM]]")
+        return 2
+    }
     let text = ["--text", "about:keys"]
     let readonly = ["--mcp-stdio"]
     let script = ["--mcp-stdio", "--allow-script"]

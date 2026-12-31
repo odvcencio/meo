@@ -34,12 +34,12 @@ On **macOS and Windows**, web navigation requires `--desktop-web`. Use trusted t
 
 ### Build from source
 
-Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/be7bfe7320655abcbf657196de8a4f0d1383b8bf) for direct display, desktop cells and Windows supervisor pipes. The build driver passes `--direct-display` when compiling the Linux browser.
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/d9659d13d6b12f6a72bf1cde50e3a51855c7ab2b) for direct display, desktop cells, Windows supervisor pipes and DNS in outbound-only Mac cells. The build driver passes `--direct-display` when compiling the Linux browser.
 
 ```sh
 git clone https://github.com/odvcencio/kuda.git
 cd kuda
-git checkout be7bfe7320655abcbf657196de8a4f0d1383b8bf
+git checkout d9659d13d6b12f6a72bf1cde50e3a51855c7ab2b
 mkdir -p dist
 kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
 export KUDA_BIN="$PWD/dist/kuda"
@@ -51,6 +51,25 @@ cd meo
 ```
 
 Run `"$KUDA_BIN" run build.kd -- desktops` to cross-compile and package the macOS and Windows apps. Copy the corresponding tar archive from `dist/` to the target computer.
+
+### Browse public pages
+
+Build from source for the macOS DNS fix. Run the matching command in the extracted browser directory. These examples limit requests and redirects to IANA.
+
+```sh
+# Linux
+./meo --window --allow-origin www.iana.org https://www.iana.org/
+# macOS
+./meo --window --desktop-web --allow-origin www.iana.org https://www.iana.org/
+```
+
+On Windows, use a trusted PEM bundle of public roots and your network's IPv4 DNS server. Replace the example resolver and file path as needed.
+
+```powershell
+.\meo.exe --window --desktop-web --dns 1.1.1.1 --ca-file .\roots.pem --allow-origin www.iana.org https://www.iana.org/
+```
+
+Select **Root Zone Management** and open Reader. Press **Alt+Left** to return. Repeat `--allow-origin` for any other hosts you want to visit. On macOS, the outbound network cell needs a resolver that accepts DNS over TCP. Use `--dns` if the resolver in `/etc/resolv.conf` cannot do that.
 
 ### Take a tour offline
 
@@ -188,6 +207,22 @@ The runner checks terminal output, permission defaults, script evaluation and th
 A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
 The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service signs a mutual TLS login. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+
+### Test live HTTPS browsing
+
+Run this optional check in the extracted test directory. It contacts three public sites. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
+
+```sh
+./e2e --web
+```
+
+```powershell
+.\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
+```
+
+The shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one.
+
+A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png` and `news.png`. It checks URLs and page content, so site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
 
 ### Emulate a Linux console with Kuda cells
 

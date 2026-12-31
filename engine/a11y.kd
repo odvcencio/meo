@@ -188,6 +188,10 @@ func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
     }
     if nd.kind == NODE_ELEM {
         let tag = NodeTag(doc, idx)
+        let block = text.Equal(tag, b"div") || text.Equal(tag, b"section") || text.Equal(tag, b"article") || text.Equal(tag, b"nav") || text.Equal(tag, b"br")
+        if (block || text.Equal(tag, b"li") || text.Equal(tag, b"p")) && p > 0 && out[p - 1] != 10u8 {
+            p = text.Put(out, p, b"\n")
+        }
         if text.Equal(tag, b"h1") {
             p = text.Put(out, p, b"# ")
         } else if text.Equal(tag, b"h2") {
@@ -213,6 +217,7 @@ func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
             p = text.Put(out, p, b"]\n")
             return p
         }
+        let start = p
         var c = nd.first_child
         while c >= 0i32 {
             p = mdWalk(doc, c, out, p)
@@ -221,6 +226,12 @@ func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
         if (text.Equal(tag, b"td") || text.Equal(tag, b"th")) && nd.next_sibling >= 0i32 {
             p = text.Put(out, p, b" | ")
         }
+        if block && p == start && !text.Equal(tag, b"br") {
+            return at
+        }
+        if block && p > at && out[p - 1] != 10u8 {
+            p = text.Put(out, p, b"\n")
+        }
         if text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") || text.Equal(tag, b"p") || text.Equal(tag, b"li") || text.Equal(tag, b"button") || text.Equal(tag, b"tr") || (text.Equal(tag, b"a") && nd.display == DISP_BLOCK) {
             p = text.Put(out, p, b"\n")
         }
@@ -228,6 +239,9 @@ func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
     }
     if nd.kind == NODE_TEXT {
         let t = NodeText(doc, idx)
+        if nd.spaceBefore && p > 0 && !isWs(out[p - 1]) {
+            p = text.Put(out, p, b" ")
+        }
         if p + t.len < out.len {
             p = text.Put(out, p, t)
         }

@@ -4,12 +4,27 @@ pkg main
 import std.cell
 
 func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
-    let steps = ["home", "field", "K", "u", "d", "a", "send", "signal", "find", "b", "u", "t", "t", "o", "n", "enter", "match", "escape", "new", "address", "a", "b", "o", "u", "t", ":", "g", "u", "i", "d", "e", "enter", "reader", "wheel", "guide", "save", "saved", "bookmark", "back", "returned", "forward", "reload", "restored", "address", "a", "b", "o", "u", "t", ":", "l", "a", "b", "enter", "mars", "destination", "previous", "preserved", "next", "close", "activity", "finished"]
+    let offline = ["home", "field", "K", "u", "d", "a", "send", "signal", "find", "b", "u", "t", "t", "o", "n", "enter", "match", "escape", "new", "address", "a", "b", "o", "u", "t", ":", "g", "u", "i", "d", "e", "enter", "reader", "wheel", "guide", "save", "saved", "bookmark", "back", "returned", "forward", "reload", "restored", "address", "a", "b", "o", "u", "t", ":", "l", "a", "b", "enter", "mars", "destination", "previous", "preserved", "next", "close", "activity", "finished"]
+    let online = ["home", "address", "w", "w", "w", ".", "i", "a", "n", "a", ".", "o", "r", "g", "/", "enter", "iana", "root-link", "reader", "root-page", "wheel", "scrolled", "back", "back-home", "new", "address", "n", "e", "w", "s", ".", "y", "c", "o", "m", "b", "i", "n", "a", "t", "o", "r", ".", "c", "o", "m", "/", "enter", "news", "previous", "restored-site", "next", "close", "web-done"]
+    // The initial sequence byte selects the journey. The cell receives
+    // no site data, credentials, network settings or agent responses.
+    var ack: [1]u8
+    let first = cell.ReadFrameStdio(ack[..], 1)
+    guard first.err == 0 && first.val == 1 && (ack[0] == 0 || ack[0] == 128) else {
+        return 1
+    }
+    let base = ack[0]
+    let steps = if base == 128 {
+        online[..]
+    } else {
+        offline[..]
+    }
     for i, step in steps {
-        var ack: [1]u8
-        let got = cell.ReadFrameStdio(ack[..], 1)
-        guard got.err == 0 && got.val == 1 && ack[0] == i as u8 else {
-            return 1
+        if i != 0 {
+            let got = cell.ReadFrameStdio(ack[..], 1)
+            guard got.err == 0 && got.val == 1 && ack[0] == base + (i as u8) else {
+                return 1
+            }
         }
         if cell.WriteFrameStdio(step.bytes(), 32).err != 0 {
             return 1

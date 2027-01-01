@@ -21,6 +21,9 @@ struct PageLoad {
 }
 
 func resourceKind(doc: &Document, node: i32, viewport: i32) -> u8 {
+    if doc.nodes[node as usize].inertResource {
+        return 0
+    }
     let tag = NodeTag(doc, node)
     if text.Equal(tag, b"img") {
         return protocol.IMAGE
@@ -68,8 +71,15 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         }
     } else if load.pending == protocol.SCRIPT && load.active > 0 {
         let m = &mut load.modules[load.active - 1]
-        if data.len == 0 || data.len > m.source.len {
+        if data.len == 0 || data.len > protocol.SCRIPT_BYTES {
             finishModule(load, st, false)
+        } else if data.len > m.source.len {
+            m.large = jsString(&mut st.vm, data)
+            if m.large.kind != JString {
+                finishModule(load, st, false)
+            } else {
+                m.length = data.len
+            }
         } else {
             m.length = text.Put(m.source[..], 0, data)
         }
@@ -122,6 +132,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
     if !st.loading && !st.vm.ready {
         st.vm.origin = jsString(&mut st.vm, load.base[..load.baseLen])
     }
+    st.vm.viewport = load.viewport
     st.loading = true
     install(load, doc, st, data)
     load.pending = 0

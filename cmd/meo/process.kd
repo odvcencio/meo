@@ -69,15 +69,29 @@ func ipcCall(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8, mut out:
     return receiveIpc(h, out)
 }
 
+// Only the main event loop drives these synchronous exchanges. Bound
+// ordinary control traffic separately from bulk resource transfers.
+var bulkFrame: [protocol.SCRIPT_FRAME]u8
+
 func sendIpc(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8) -> bool uses /proc:exec {
-    var tx: [524300]u8
+    let limit = if op == protocol.OP_RESOURCE || op == protocol.OP_NET_DECODE {
+        protocol.SCRIPT_FRAME
+    } else {
+        MAX_IPC
+    }
+    let tx = bulkFrame[..limit]
     let tn = protocol.EncodeMsg(op, flags, payload, tx[..])
-    return tn > 0 && cell.WriteFrame(h.stdin_w, tx[..tn], MAX_IPC).err == 0
+    return tn > 0 && cell.WriteFrame(h.stdin_w, tx[..tn], limit).err == 0
 }
 
 func receiveIpc(h: &mut cell.CellHandle, mut out: []mut u8) -> ?[]u8 uses /proc:exec {
-    var tx: [524300]u8
-    let rn = cell.ReadFrame(h.stdout_r, tx[..], MAX_IPC)
+    let limit = if out.len > MAX_IPC {
+        protocol.SCRIPT_FRAME
+    } else {
+        MAX_IPC
+    }
+    let tx = bulkFrame[..limit]
+    let rn = cell.ReadFrame(h.stdout_r, tx[..], limit)
     if rn.err != 0 {
         return none
     }

@@ -24,14 +24,18 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
     return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base)
 }
 
+var resourceBody: [protocol.SCRIPT_BYTES]u8
+
+var fetchReply: [protocol.SCRIPT_BYTES + 4096]u8
+
 func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, first: []u8) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var request: [protocol.PAIR_BYTES]u8
     if first.len > request.len {
         return false
     }
     var sizeIn = text.Put(request[..], 0, first)
-    var payload: [262144]u8
-    var budget = 1048576usize
+    let payload = resourceBody[..]
+    var budget = protocol.PAGE_RESOURCES
     let start = clock.mono_ns()
     var requests: usize
     while requests < protocol.RESOURCE_LIMIT {
@@ -61,7 +65,12 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
         } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.KDB_DATA) {
             var final: [2048]u8
             var len: usize
-            let result = fetchViaNetBroker(broker, policy, url[..n], kind, b"", payload[..262144], final[..], &mut len)
+            let capacity = if kind == protocol.SCRIPT {
+                payload.len
+            } else {
+                262144usize
+            }
+            let result = fetchViaNetBroker(broker, policy, url[..n], kind, b"", payload[..capacity], final[..], &mut len)
             if result.is_some() && result.val.len <= budget && text.Equal(url[..n], final[..len]) {
                 size = result.val.len
                 budget -= size
@@ -165,7 +174,11 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if policy.allow_local {
         flags |= 1u8
     }
-    var respBuf: [protocol.DOCUMENT_BYTES + 4096]u8
+    let respBuf = if resource == protocol.SCRIPT {
+        fetchReply[..]
+    } else {
+        fetchReply[..protocol.DOCUMENT_BYTES + 4096]
+    }
     let respOpt = if useIdentity {
         authenticatedFetch(netCell, flags, req[..rp], respBuf[..])
     } else {

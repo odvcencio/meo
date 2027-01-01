@@ -61,6 +61,40 @@ func newPromise(vm: &mut Runtime) -> Value {
     return allocObject(vm, JPromise, 0)
 }
 
+// The executor runs immediately. Both callbacks share one resolution lock,
+// including while the promise is following another pending promise.
+func resolveOnce(vm: &mut Runtime, promise: Value, result: Value, reject: bool) {
+    let obj = &mut vm.objects[promise.n as usize]
+    if obj.bound.kind == JUndefined {
+        obj.bound = boolean(true)
+        settle(vm, promise, result, reject)
+    }
+}
+
+func constructPromise(st: &mut ScriptState, doc: &mut Document, fn: Value) -> Value {
+    let vm = &mut st.vm
+    if fn.kind != JFunction && fn.kind != JBound && fn.kind != JNative {
+        return jsFail(vm)
+    }
+    let promise = newPromise(vm)
+    var callbacks: [2]Value
+    for i in 0..callbacks.len {
+        let bound = allocObject(vm, JBound, 0)
+        if vm.failed {
+            return Value.{  }
+        }
+        vm.objects[bound.n as usize].bound = promise
+        vm.objects[bound.n as usize].code = i
+        callbacks[i] = bound
+    }
+    let _result = invokeJs(st, doc, fn, callbacks[..], Value.{  })
+    if vm.failed && !st.aborted {
+        vm.failed = false
+        resolveOnce(vm, promise, vm.result, true)
+    }
+    return promise
+}
+
 func settle(vm: &mut Runtime, promise: Value, result: Value, rejected: bool) {
     if promise.kind != JPromise {
         return
@@ -228,7 +262,7 @@ func runJob(st: &mut ScriptState, doc: &mut Document, job: JsJob) {
     } else {
         job.fn
     }
-    if job.kind == FollowJob || ((job.kind == ThenJob || job.kind == FinallyJob) && callback.kind != JFunction) || (job.kind == ResumeJob && rejected) {
+    if job.kind == FollowJob || ((job.kind == ThenJob || job.kind == FinallyJob) && callback.kind != JFunction && callback.kind != JBound && callback.kind != JNative) || (job.kind == ResumeJob && rejected) {
         settle(vm, job.promise, arg, rejected)
         return
     }

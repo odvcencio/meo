@@ -6,16 +6,22 @@ import (
     meo.netbroker
     meo.protocol
     std.cell
-    std.text
 )
 
 const MAX_IPC: usize = 524288
 
+var out: [protocol.SCRIPT_FRAME]u8
+
+var body: [protocol.SCRIPT_BYTES]u8
+
+var tx: [protocol.SCRIPT_BYTES + 4096]u8
+
+var rx: [protocol.SCRIPT_FRAME]u8
+
 func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
-    var out: [524300]u8
     let n = protocol.EncodeMsg(op, 0u8, payload, out[..])
     if n > 0 {
-        let _w = cell.WriteFrameStdio(out[0..n], MAX_IPC)
+        let _w = cell.WriteFrameStdio(out[0..n], out.len)
     }
 }
 
@@ -38,8 +44,6 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
     }
     var transport = netbroker.Transport.{ roots: roots.val, resolvers: resolvers.val }
     sendResp(protocol.OP_RESP_OK, b"ready")
-    var rx: [262156]u8
-    var body: [protocol.DOCUMENT_BYTES]u8
     while true {
         let nRes = cell.ReadFrameStdio(rx[..], rx.len)
         if nRes.err != 0 {
@@ -62,7 +66,12 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
                 sendResp(protocol.OP_RESP_ERR, b"invalid resource type")
                 continue
             }
-            let result = netbroker.DecodeLocalResponse(pay, (hdr.flags & 1u8) != 0, body[..])
+            let maxBody = if hdr.flags >> 1u8 == protocol.SCRIPT {
+                protocol.SCRIPT_BYTES
+            } else {
+                protocol.DOCUMENT_BYTES
+            }
+            let result = netbroker.DecodeLocalResponse(pay, (hdr.flags & 1u8) != 0, body[..maxBody])
             if result.is_none() {
                 sendResp(protocol.OP_RESP_ERR, b"invalid local response")
             } else {
@@ -95,18 +104,24 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             let cert = certOpt.val
             var resp: netbroker.FetchResponse
             transport.resource = hdr.flags >> 1u8
-            let fetched = netbroker.Fetch(&transport, &policy, urlOpt.val, cert, body[..], &mut resp)
+            if transport.resource == protocol.SCRIPT {
+                policy.max_body_bytes = protocol.SCRIPT_BYTES
+            }
+            let maxBody = if transport.resource == protocol.SCRIPT {
+                protocol.SCRIPT_BYTES
+            } else {
+                protocol.DOCUMENT_BYTES
+            }
+            let fetched = netbroker.Fetch(&transport, &policy, urlOpt.val, cert, body[..maxBody], &mut resp)
             if fetched.err != 0 {
                 sendResp(protocol.OP_RESP_ERR, b"fetch denied or failed")
                 continue
             }
-            var tx: [protocol.DOCUMENT_BYTES + 4096]u8
             var tp: usize
             protocol.PutU16Le(tx[..], 0, resp.status)
             tp = 2
             tp = protocol.PutField(tx[..], tp, resp.final_url_buf[0..resp.final_url_len])
             tp = protocol.PutField(tx[..], tp, body[0..resp.body_len])
-            let _unused = text.Put(tx[..], 0, tx[0..0])
             sendResp(protocol.OP_RESP_OK, tx[0..tp])
             continue
         }

@@ -51,6 +51,13 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     let idx = obj.n
     let node = &doc.nodes[idx as usize]
     if obj.kind == JElement {
+        if key == "constructor" {
+            return makeNative(vm, if idx == 0 || node.kind == NODE_TEXT {
+                b"Node"
+            } else {
+                b"HTMLElement"
+            })
+        }
         if key == "nodeType" {
             return num(if idx == 0 {
                 9i32
@@ -59,6 +66,16 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
             } else {
                 1i32
             })
+        }
+        if key == "content" && text.Equal(NodeTag(doc, idx), b"template") {
+            return obj
+        }
+        if key == "previousSibling" && node.parent >= 0 {
+            var i = doc.nodes[node.parent as usize].first_child
+            while i >= 0 && doc.nodes[i as usize].next_sibling != idx {
+                i = doc.nodes[i as usize].next_sibling
+            }
+            return element(i)
         }
         if key == "ownerDocument" {
             return element(0)
@@ -75,7 +92,11 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
             return element(node.last_child)
         }
         if key == "namespaceURI" {
-            return jsString(vm, b"http://www.w3.org/1999/xhtml")
+            return jsString(vm, if node.svgElement {
+                b"http://www.w3.org/2000/svg"
+            } else {
+                b"http://www.w3.org/1999/xhtml"
+            })
         }
         let props = vm.expandos[idx as usize]
         if props > 0 {
@@ -132,11 +153,14 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
         }
         return list
     }
-    if key == "nodeValue" && node.kind == NODE_TEXT {
+    if (key == "data" || key == "nodeValue") && node.kind == NODE_TEXT {
         return jsString(vm, NodeText(doc, idx))
     }
     if key == "textContent" || key == "innerText" || key == "innerHTML" {
         return textOf(vm, doc, idx)
+    }
+    if idx == 0 && (key == "createElement" || key == "createTextNode" || key == "getElementById" || key == "querySelector" || key == "querySelectorAll" || key == "addEventListener") {
+        return makeNative(vm, key.bytes())
     }
     if key == "head" || key == "body" || key == "documentElement" || key == "activeElement" {
         let tag = if key == "head" {
@@ -174,11 +198,43 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
 }
 
 func attrWritable(name: str) -> bool {
-    return name == "role" || name == "tabindex" || name == "tabIndex" || name == "type" || name == "rel" || name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
+    return name == "v-cloak" || name == "alt" || name == "width" || name == "height" || name == "lang" || name == "dir" || name == "for" || name == "autocomplete" || name == "spellcheck" || name == "role" || name == "tabindex" || name == "tabIndex" || name == "type" || name == "rel" || name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
 }
 
 func changeAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove: bool) -> bool {
-    if !attrWritable(name) || idx <= 0 || doc.nodes[idx as usize].privateInput {
+    return changeScriptAttr(doc, idx, name, val, remove, b"")
+}
+
+func changeScriptAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove: bool, base: []u8) -> bool {
+    if idx <= 0 || doc.nodes[idx as usize].privateInput {
+        return false
+    }
+    let tag = NodeTag(doc, idx)
+    if doc.nodes[idx as usize].svgElement && !remove {
+        let attrs = ["xmlns", "fill", "stroke", "viewBox", "stroke-linecap", "stroke-width", "stroke-linejoin", "transform", "fill-rule", "clip-rule", "d", "x", "y", "r", "rx", "ry", "cx", "cy", "x1", "x2", "y1", "y2", "points", "focusable"]
+        for i in 0..attrs.len {
+            if attrs[i] == name {
+                return SetAttr(doc, idx, name.bytes(), val)
+            }
+        }
+    }
+    if name == "src" && text.Equal(tag, b"img") && doc.nodes[idx as usize].inertResource {
+        return remove || SetAttr(doc, idx, b"src", val)
+    }
+    if name == "href" && text.Equal(tag, b"a") && base.len > 0 {
+        if !remove && val.len > 0 {
+            let ref = text.TrimAscii(val)
+            if ref.len != val.len || ref.len > 2048 {
+                return false
+            }
+            var out: [2048]u8
+            var parsed: protocol.UrlParts
+            let n = protocol.ResolveRedirect(base, ref, out[..])
+            if n == 0 || !protocol.ParseUrl(out[..n], &mut parsed) {
+                return false
+            }
+        }
+    } else if !attrWritable(name) && !(name == "target" && text.Equal(tag, b"a")) && !(name == "name" && doc.nodes[idx as usize].inertResource) {
         return false
     }
     if name == "disabled" {
@@ -218,6 +274,34 @@ func setDisplay(doc: &mut Document, idx: i32, val: []u8) -> bool {
     return setStyleProperty(doc, idx, b"display", val)
 }
 
+func assignStyle(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
+    if idx <= 0 || doc.nodes[idx as usize].privateInput || name.len == 0 || name.len > 64 || val.len > 512 {
+        return false
+    }
+    var buf: [128]u8
+    var n: usize
+    for i in 0..name.len {
+        let c = name[i]
+        if c >= 65 && c <= 90 {
+            buf[n] = 45
+            buf[n + 1] = c + 32
+            n += 2
+        } else if c == 45 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            buf[n] = c
+            n += 1
+        } else {
+            return false
+        }
+    }
+    if text.Equal(buf[..n], b"display") {
+        return setDisplay(doc, idx, val)
+    }
+    if text.FindByte(val, 59).is_some() || text.FindByte(val, 92).is_some() || text.FindByte(val, 40).is_some() {
+        return false
+    }
+    return setStyleProperty(doc, idx, buf[..n], val)
+}
+
 func setStyleProperty(doc: &mut Document, idx: i32, key: []u8, val: []u8) -> bool {
     var buf: [4096]u8
     let src = GetAttr(doc, idx, b"style") ?? b""
@@ -245,6 +329,41 @@ func setStyleProperty(doc: &mut Document, idx: i32, key: []u8, val: []u8) -> boo
 }
 
 func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: Value) {
+    if obj.kind >= JBytes && obj.kind <= JSignedBytes && key.kind == JNumber {
+        typedWrite(vm, obj, key.n as usize, value.n)
+        return
+    }
+    if obj.kind == JRegex || (obj.kind >= JBytes && obj.kind <= JSignedBytes) {
+        let fields = nativeProperties(vm, obj)
+        if !vm.failed && key.kind == JString && rawValue(vm, key).as_str() == "__proto__" && objectLike(value) {
+            vm.objects[fields.n as usize].proto = value.n as usize
+        } else {
+            putMember(vm, fields.n as usize, key, value)
+        }
+        return
+    }
+    if obj.kind == JNative && rawValue(vm, obj).as_str() == "location" && key.kind == JString && rawValue(vm, key).as_str() == "href" {
+        if vm.userActivation && value.kind == JString {
+            var url: [2048]u8
+            let length = protocol.ResourceUrl(rawValue(vm, vm.origin), rawValue(vm, value), url[..])
+            if length == 0 {
+                vm.failed = true
+                return
+            }
+            vm.locationChange = jsString(vm, url[..length])
+            vm.keep = true
+        }
+        return
+    }
+    if obj.kind == JNative {
+        let props = nativeProperties(vm, obj)
+        putMember(vm, props.n as usize, key, value)
+        return
+    }
+    if obj.kind == JEvent && obj.n != 4 && obj.size != 0 {
+        putMember(vm, obj.size, key, value)
+        return
+    }
     if obj.kind == JStorage {
         let name = jsText(vm, key)
         let data = jsText(vm, value)
@@ -297,13 +416,34 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         vm.keep = true
         return
     }
-    if obj.kind == JElement && (name.starts_with("_") || name.starts_with("$")) {
+    if obj.kind == JElement && ((doc.nodes[obj.n as usize].inertResource && (name == "defaultValue" || name == "defaultChecked" || name == "multiple" || name == "src" || name == "async" || name == "defer")) || key.kind == JSymbol || name.starts_with("_") || name.starts_with("$")) {
         if vm.expandos[obj.n as usize] == 0 {
             let props = allocObject(vm, JObject, 0)
             vm.keep = true
             vm.expandos[obj.n as usize] = props.n as usize
         }
         putMember(vm, vm.expandos[obj.n as usize], key, value)
+        return
+    }
+    if obj.kind == JElement && obj.n == 0 && name == "title" {
+        let head = domGet(vm, doc, obj, "head")
+        if head.kind != JElement {
+            return
+        }
+        var index = doc.nodes[head.n as usize].first_child
+        while index >= 0 && !text.Equal(NodeTag(doc, index), b"title") {
+            index = doc.nodes[index as usize].next_sibling
+        }
+        if index < 0 {
+            index = makeInert(doc, b"title")
+            if index < 0 || !attachPassive(doc, head.n, index) {
+                vm.failed = true
+                return
+            }
+        }
+        if !SetNodeText(doc, index, jsText(vm, value)) {
+            vm.failed = true
+        }
         return
     }
     if obj.n == 0 {
@@ -317,17 +457,24 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         let n = datasetKey(name, buf[..])
         ok = n > 0 && changeAttr(doc, obj.n, buf[..n].as_str(), val, false)
     } else if obj.kind == JStyle {
-        ok = name == "display" && setDisplay(doc, obj.n, val)
-    } else if (name == "nodeValue" && doc.nodes[obj.n as usize].kind == NODE_TEXT) || name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
+        ok = assignStyle(doc, obj.n, name.bytes(), val)
+    } else if (name == "data" || name == "nodeValue") && doc.nodes[obj.n as usize].kind == NODE_TEXT {
+        ok = SetNodeText(doc, obj.n, val)
+        if ok {
+            childChange(vm, doc, obj.n, -1, false)
+        }
+    } else if name == "innerHTML" && doc.nodes[obj.n as usize].inertResource && text.Equal(NodeTag(doc, obj.n), b"template") {
+        ok = patchMarkup(doc, obj.n, val)
+    } else if name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
         ok = SetNodeText(doc, obj.n, val)
     } else if name == "hidden" || name == "checked" || name == "disabled" {
         ok = changeAttr(doc, obj.n, name, b"", !truth(value))
     } else {
-        ok = changeAttr(doc, obj.n, if name == "className" {
+        ok = changeScriptAttr(doc, obj.n, if name == "className" {
             "class"
         } else {
             name
-        }, val, false)
+        }, val, false, rawValue(vm, vm.origin))
     }
     if !ok {
         vm.failed = true
@@ -488,8 +635,49 @@ func detachChild(doc: &mut Document, parent: i32, child: i32) -> bool {
     return true
 }
 
+// A framework can measure an element immediately after attaching it.
+// Limit synchronous layouts per action, then reuse the latest geometry.
+func clientRect(vm: &mut Runtime, doc: &mut Document, idx: i32) -> Value {
+    let rect = allocObject(vm, JObject, 0)
+    var left: i32
+    var top: i32
+    var width: i32
+    var height: i32
+    if connected(doc, idx) {
+        if vm.measurements < 4 && (vm.measurements == 0 || doc.styleVersion == 0) {
+            vm.measurements += 1
+            ApplyStylesAt(doc, vm.viewport)
+            let _height = Layout(doc, vm.viewport)
+        }
+        var ancestor = idx
+        while ancestor > 0 && doc.nodes[ancestor as usize].display != DISP_NONE {
+            ancestor = doc.nodes[ancestor as usize].parent
+        }
+        if ancestor == 0 {
+            let node = &doc.nodes[idx as usize]
+            left = node.lx
+            top = node.ly - vm.scrollY
+            width = node.lw
+            height = node.lh
+        }
+    }
+    let names = ["x", "y", "left", "top", "right", "bottom", "width", "height"]
+    let values = [left, top, left, top, left + width, top + height, width, height]
+    for i in 0..names.len {
+        let key = jsString(vm, names[i].bytes())
+        putMember(vm, rect.n as usize, key, num(values[i]))
+    }
+    return rect
+}
+
 func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, args: []Value) -> Value {
     let vm = &mut st.vm
+    if method == "getBoundingClientRect" && idx > 0 {
+        return clientRect(vm, doc, idx)
+    }
+    if idx == 0 && method == "queryCommandSupported" {
+        return boolean(false)
+    }
     if method == "focus" && idx > 0 && !doc.nodes[idx as usize].disabled {
         for i in 1..doc.node_count {
             doc.nodes[i].focused = i == idx as usize
@@ -497,13 +685,17 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
         return Value.{  }
     }
     if method == "remove" && idx > 0 {
-        let _removed = detachChild(doc, doc.nodes[idx as usize].parent, idx)
+        let parent = doc.nodes[idx as usize].parent
+        if detachChild(doc, parent, idx) {
+            childChange(vm, doc, parent, idx, false)
+        }
         return Value.{  }
     }
     if method == "removeChild" && args.len > 0 && args[0].kind == JElement {
         if !detachChild(doc, idx, args[0].n) {
             return jsFail(vm)
         }
+        childChange(vm, doc, idx, args[0].n, false)
         return args[0]
     }
     if method == "replaceChildren" && idx > 0 {
@@ -546,10 +738,25 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
     }
     if method == "insertBefore" && idx > 0 && args.len == 2 && arg.kind == JElement {
         let ref = args[1]
+        if text.Equal(NodeTag(doc, arg.n), b"template") && doc.nodes[arg.n as usize].inertResource {
+            if idx == arg.n {
+                return jsFail(vm)
+            }
+            while doc.nodes[arg.n as usize].first_child > 0 && !vm.failed {
+                let child = doc.nodes[arg.n as usize].first_child
+                if !detachChild(doc, arg.n, child) {
+                    return jsFail(vm)
+                }
+                let params = [element(child), ref]
+                let _insert = domCall(st, doc, idx, method, params[..])
+            }
+            return arg
+        }
         if ref.kind == JNull {
             if !attachPassive(doc, idx, arg.n) {
                 return jsFail(vm)
             }
+            childChange(vm, doc, idx, arg.n, true)
             return arg
         }
         if ref.kind != JElement || doc.nodes[ref.n as usize].parent != idx {
@@ -573,20 +780,40 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
             doc.nodes[idx as usize].first_child = arg.n
         }
         doc.nodes[arg.n as usize].next_sibling = ref.n
+        childChange(vm, doc, idx, arg.n, true)
         return arg
     }
     if method == "appendChild" || method == "append" {
+        if arg.kind == JElement && arg.n > 0 && doc.nodes[arg.n as usize].svgElement && text.Equal(NodeTag(doc, idx), b"template") {
+            let parent = doc.nodes[arg.n as usize].parent
+            if parent > 0 && !detachChild(doc, parent, arg.n) {
+                return jsFail(vm)
+            }
+        }
         if arg.kind != JElement || !attachPassive(doc, idx, arg.n) {
             return jsFail(vm)
         }
+        childChange(vm, doc, idx, arg.n, true)
         return arg
     }
     let key = jsText(vm, arg)
     if method == "getElementById" && idx == 0 {
         return element(FindById(doc, key))
     }
+    if method == "createElementNS" && idx == 0 && args.len >= 2 {
+        let svg = text.Equal(key, b"http://www.w3.org/2000/svg")
+        if !svg && !text.Equal(key, b"http://www.w3.org/1999/xhtml") {
+            return jsFail(vm)
+        }
+        let child = makeInert(doc, jsText(vm, args[1]))
+        if child <= 0 {
+            return jsFail(vm)
+        }
+        doc.nodes[child as usize].svgElement = svg
+        return element(child)
+    }
     if method == "createElement" && idx == 0 {
-        let child = makePassive(doc, key)
+        let child = makeInert(doc, key)
         return if child > 0 {
             element(child)
         } else {
@@ -614,7 +841,12 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
         } else {
             jsText(vm, args[1])
         }
-        if !changeAttr(doc, idx, key.as_str(), val, remove) {
+        // Legacy feature detection sets on* attributes on detached nodes.
+        // They never become handlers or executable script in this engine.
+        if key.as_str().starts_with("on") && doc.nodes[idx as usize].inertResource {
+            return Value.{  }
+        }
+        if !changeScriptAttr(doc, idx, key.as_str(), val, remove, rawValue(vm, vm.origin)) {
             return jsFail(vm)
         }
         return Value.{  }

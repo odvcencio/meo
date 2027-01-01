@@ -1,6 +1,9 @@
 pkg meo.engine
 
-import std.text
+import (
+    std.text
+    std.math
+)
 
 func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, method: str, args: []Value) -> Value {
     let vm = &mut st.vm
@@ -10,29 +13,292 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     } else {
         Value.{  }
     }
+    if receiver.kind == JObject && method == "getTime" && vm.objects[receiver.n as usize].bound.kind == JNumber {
+        return vm.objects[receiver.n as usize].bound
+    }
+    if method == "fromCodePoint" {
+        var bytes: [128]u8
+        var count: usize
+        for i in 0..args.len {
+            let n = encodeScalar(args[i].n, bytes[count..])
+            if n == 0 {
+                return jsFail(vm)
+            }
+            count += n
+        }
+        return jsString(vm, bytes[..count])
+    }
+    if method == "raw" && first.kind == JArray {
+        var result = jsString(vm, b"")
+        for i in 0..sequenceLength(vm, first) {
+            if i > 0 && i < args.len {
+                result = joinStrings(vm, result, args[i])
+            }
+            let part = readMember(vm, first.n as usize, num(i as i32))
+            result = joinStrings(vm, result, part)
+            if vm.failed {
+                break
+            }
+        }
+        return result
+    }
+    if global && method == "Boolean" {
+        return boolean(truth(first))
+    }
+    if global && method == "Date" {
+        let date = allocObject(vm, JObject, 0)
+        if vm.failed {
+            return Value.{  }
+        }
+        vm.objects[date.n as usize].bound = num(st.steps as i32)
+        putMember(vm, date.n as usize, jsString(vm, b"getTime"), makeNative(vm, b"getTime"))
+        return date
+    }
+    if receiver.kind == JObject && vm.objects[receiver.n as usize].mediaQuery && args.len > 1 && first.kind == JString && rawValue(vm, first).as_str() == "change" {
+        if method == "addEventListener" || method == "removeEventListener" {
+            let key = jsString(vm, b"onchange")
+            putMember(vm, receiver.n as usize, key, if method == "addEventListener" {
+                args[1]
+            } else {
+                Value.{  }
+            })
+            return Value.{  }
+        }
+    }
+    if global && method == "matchMedia" && first.kind == JString {
+        let result = allocObject(vm, JObject, 0)
+        if vm.failed {
+            return Value.{  }
+        }
+        vm.objects[result.n as usize].mediaQuery = true
+        putMember(vm, result.n as usize, jsString(vm, b"media"), first)
+        let matches = mediaMatches(rawValue(vm, first), vm.viewport)
+        putMember(vm, result.n as usize, jsString(vm, b"matches"), boolean(matches))
+        return result
+    }
+    if method == "toFixed" && isNumeric(receiver) {
+        return fixedText(vm, receiver, first.n as usize, false)
+    }
+    if method == "toLocaleString" && receiver.kind == JNumber {
+        var digits: [24]u8
+        var buf: [32]u8
+        let n = formatI64(digits[..], receiver.n as i64)
+        var used: usize
+        for i in 0..n {
+            if i > 0 && digits[i - 1] != 45 && (n - i) % 3 == 0 {
+                buf[used] = 44
+                used += 1
+            }
+            buf[used] = digits[i]
+            used += 1
+        }
+        return jsString(vm, buf[..used])
+    }
     if (receiver.kind == JNumber || receiver.kind == JFraction) && method == "toString" {
-        if receiver.kind == JNumber {
+        if receiver.kind == JNumber && (args.len == 0 || first.n == 10) {
             return jsString(vm, jsText(vm, receiver))
+        }
+        if receiver.kind == JNumber && first.n >= 2 && first.n <= 36 {
+            let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyz"
+            let radix = first.n as i64
+            var value = if receiver.n < 0 {
+                -(receiver.n as i64)
+            } else {
+                receiver.n as i64
+            }
+            var buf: [36]u8
+            var pos = buf.len
+            while pos == buf.len || value > 0 {
+                pos -= 1
+                buf[pos] = alphabet[(value % radix) as usize]
+                value /= radix
+            }
+            if receiver.n < 0 {
+                pos -= 1
+                buf[pos] = 45
+            }
+            return jsString(vm, buf[pos..])
         }
         let radix = if args.len > 0 {
             first.n as u64
         } else {
             10u64
         }
-        if radix < 2 || radix > 36 {
+        if radix < 2 || radix > 36 || receiver.n < 0 || receiver.size > 2147483647 {
             return jsFail(vm)
         }
-        var buf: [12]u8
-        buf[0] = 48
-        buf[1] = 46
+        var buf: [48]u8
         let digits = b"0123456789abcdefghijklmnopqrstuvwxyz"
+        var start = 37usize
+        buf[start] = 46
+        var whole = receiver.size as u64
+        while start == 37 || whole > 0 {
+            start -= 1
+            buf[start] = digits[(whole % radix) as usize]
+            whole /= radix
+        }
         var val = receiver.n as u64
-        for i in 2..buf.len {
+        for i in 38..buf.len {
             val *= radix
             buf[i] = digits[(val >> 31u64) as usize]
             val &= 2147483647u64
         }
-        return jsString(vm, buf[..])
+        return jsString(vm, buf[start..])
+    }
+    if (global || receiver.kind == JNative) && method == "hasOwn" && args.len >= 2 {
+        return boolean(objectLike(first) && findMember(vm, first.n as usize, args[1]) != 0)
+    }
+    if receiver.kind == JIterator && method == "next" {
+        let iter = &mut vm.objects[receiver.n as usize]
+        let result = allocObject(vm, JObject, 0)
+        let index = num(iter.length as i32)
+        let done = iter.length >= sequenceLength(vm, iter.bound)
+        var value: Value
+        if !done {
+            let item = readMember(vm, iter.bound.n as usize, index)
+            if iter.code == 2 {
+                value = allocObject(vm, JArray, 0)
+                jsPush(vm, value, index)
+                jsPush(vm, value, item)
+            } else {
+                value = if iter.code == 1 {
+                    index
+                } else {
+                    item
+                }
+            }
+            iter.length += 1
+        }
+        let vk = jsString(vm, b"value")
+        let dk = jsString(vm, b"done")
+        putMember(vm, result.n as usize, vk, value)
+        putMember(vm, result.n as usize, dk, boolean(done))
+        return result
+    }
+    if (global || receiver.kind == JNative) && (method == "floor" || method == "round" || method == "ceil" || method == "trunc") {
+        if first.kind == JFraction {
+            let up = (method == "ceil" && first.n > 0) || (method == "round" && first.n >= 1073741824)
+            return num(first.size as i32 + (if up {
+                1i32
+            } else {
+                0i32
+            }
+            ))
+        }
+        if first.kind == JNumber {
+            return first
+        }
+        return jsFail(vm)
+    }
+    if global && (method == "min" || method == "max" || method == "abs") {
+        let math = makeNative(vm, b"Math")
+        return nativeCall(st, doc, math, method, args)
+    }
+    if global && method == "apply" && args.len == 3 {
+        return nativeCall(st, doc, first, "apply", args[1..])
+    }
+    if global && (method == "Error" || method == "TypeError" || method == "RangeError" || method == "SyntaxError") {
+        let err = allocObject(vm, JObject, 0)
+        let key = jsString(vm, b"message")
+        let message = if args.len > 0 {
+            jsString(vm, jsText(vm, first))
+        } else {
+            jsString(vm, b"")
+        }
+        putMember(vm, err.n as usize, key, message)
+        let tag = jsString(vm, b"name")
+        let name = jsString(vm, method.bytes())
+        putMember(vm, err.n as usize, tag, name)
+        return err
+    }
+    if global && (method == "encodeURI" || method == "encodeURIComponent") {
+        return encodeUri(vm, jsText(vm, first), method == "encodeURI")
+    }
+    if receiver.kind >= JBytes && receiver.kind <= JSignedBytes && (method == "slice" || method == "subarray") {
+        let start = if args.len > 0 {
+            sliceIndex(first.n, receiver.size)
+        } else {
+            0usize
+        }
+        let end = if args.len > 1 {
+            sliceIndex(args[1].n, receiver.size)
+        } else {
+            receiver.size
+        }
+        let view = Value.{ kind: receiver.kind, n: receiver.n + (start * typedWidth(receiver.kind)) as i32, size: if end > start {
+            end - start
+        } else {
+            0usize
+        }
+        }
+        return if method == "slice" {
+            typedArray(vm, view.kind, view)
+        } else {
+            view
+        }
+    }
+    if global && (method == "decodeURI" || method == "decodeURIComponent") && first.kind == JString {
+        return decodeUri(vm, first, method == "decodeURI")
+    }
+    if global && method == "ArrayBuffer" {
+        let data = typedArray(vm, JBytes, first)
+        return Value.{ kind: JBuffer, n: data.n, size: data.size }
+    }
+    if global && method == "DataView" && first.kind == JBuffer {
+        let off = if args.len > 1 {
+            args[1].n as usize
+        } else {
+            0usize
+        }
+        if off > first.size {
+            return jsFail(vm)
+        }
+        let size = if args.len > 2 {
+            args[2].n as usize
+        } else {
+            first.size - off
+        }
+        if size > first.size - off {
+            return jsFail(vm)
+        }
+        return Value.{ kind: JDataView, n: first.n + off as i32, size: size }
+    }
+    if receiver.kind == JDataView {
+        return dataCall(vm, receiver, method, args)
+    }
+    if global && method == "Int8Array" {
+        return typedArray(vm, JSignedBytes, first)
+    }
+    if receiver.kind >= JBytes && receiver.kind <= JSignedBytes && method == "fill" && args.len == 1 {
+        for i in 0..receiver.size {
+            typedWrite(vm, receiver, i, first.n)
+        }
+        return receiver
+    }
+    if global && (method == "Uint8Array" || method == "Uint32Array" || method == "Uint16Array" || method == "Int32Array") {
+        return typedArray(vm, if method == "Uint8Array" {
+            JBytes
+        } else if method == "Uint16Array" {
+            JWords
+        } else {
+            JInts
+        }, first)
+    }
+    if global && method == "MutationObserver" {
+        return newObserver(vm, first)
+    }
+    if receiver.kind == JObserver {
+        return observerCall(vm, receiver, method, args)
+    }
+    if global && method == "Proxy" && args.len == 2 {
+        return jsProxy(vm, first, args[1])
+    }
+    if receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Reflect" {
+        return jsReflect(st, doc, method, args)
+    }
+    if global && method == "Symbol" {
+        vm.symbolId += 1
+        return Value.{ kind: JSymbol, n: vm.symbolId }
     }
     if global && (method == "Set" || method == "Map" || method == "WeakSet" || method == "WeakMap") {
         let result = allocObject(vm, if method.ends_with("Map") {
@@ -40,10 +306,70 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         } else {
             JSet
         }, 0)
+        if first.kind == JArray && result.kind == JMap {
+            for i in 0..sequenceLength(vm, first) {
+                let pair = readMember(vm, first.n as usize, num(i as i32))
+                if pair.kind != JArray {
+                    return jsFail(vm)
+                }
+                let name = readMember(vm, pair.n as usize, num(0))
+                let value = readMember(vm, pair.n as usize, num(1))
+                putMember(vm, result.n as usize, name, value)
+            }
+        }
         if first.kind == JArray && result.kind == JSet {
             for i in 0..sequenceLength(vm, first) {
                 let item = readMember(vm, first.n as usize, num(i as i32))
                 putMember(vm, result.n as usize, item, boolean(true))
+            }
+        }
+        return result
+    }
+    let collection = receiver.kind == JMap || receiver.kind == JSet
+    if (collection && (method == "values" || method == "keys" || method == "entries")) || (method == "from" && (global || receiver.kind == JNative)) {
+        let first = if collection {
+            receiver
+        } else {
+            if args.len > 0 {
+                args[0]
+            } else {
+                Value.{  }
+            }
+        }
+        let result = allocObject(vm, JArray, 0)
+        if first.kind == JSet || first.kind == JMap {
+            var current = vm.objects[first.n as usize].head
+            while current != 0 && !vm.failed {
+                let entry = vm.props[current]
+                current = entry.prev
+                if entry.key.kind == JBad {
+                    continue
+                }
+                if method == "entries" || (first.kind == JMap && method == "from") {
+                    let pair = allocObject(vm, JArray, 0)
+                    jsPush(vm, pair, entry.key)
+                    jsPush(vm, pair, if first.kind == JSet {
+                        entry.key
+                    } else {
+                        entry.value
+                    })
+                    jsPush(vm, result, pair)
+                } else {
+                    jsPush(vm, result, if first.kind == JMap && method == "values" {
+                        entry.value
+                    } else {
+                        entry.key
+                    })
+                }
+            }
+            var empty: [0]Value
+            return arrayCall(st, doc, result, "reverse", empty[..])
+        }
+        for i in 0..sequenceLength(vm, first) {
+            let item = jsGet(st, doc, first, num(i as i32))
+            jsPush(vm, result, item)
+            if vm.failed {
+                break
             }
         }
         return result
@@ -124,10 +450,11 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if global && method == "RegExp" {
         var rx = jsString(vm, jsText(vm, first))
         rx.kind = JRegex
+        rx.globalMatch = args.len > 1 && args[1].kind == JString && text.FindByte(rawValue(vm, args[1]), 103).is_some()
         return rx
     }
-    if receiver.kind == JRegex && method == "test" {
-        return boolean(text.Find(jsText(vm, first), rawValue(vm, receiver)).is_some())
+    if receiver.kind == JRegex && (method == "exec" || method == "test") {
+        return regexExec(st, receiver, first, method == "test")
     }
     if receiver.kind == JNative && method == "toString" {
         return jsString(vm, b"function () { [native code] }")
@@ -162,14 +489,50 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         }
         return invokeJs(st, doc, receiver, params[..count], first)
     }
-    if receiver.kind == JFunction && method == "call" && args.len > 0 {
+    if (receiver.kind == JFunction || receiver.kind == JBound) && method == "call" && args.len > 0 {
         return invokeJs(st, doc, receiver, args[1..], first)
+    }
+    if method == "propertyIsEnumerable" {
+        if !objectLike(receiver) {
+            return boolean(false)
+        }
+        let slot = findMember(vm, receiver.n as usize, first)
+        return boolean(slot != 0 && !vm.props[slot].hidden)
     }
     if method == "hasOwnProperty" {
         return boolean(objectLike(receiver) && findMember(vm, receiver.n as usize, first) != 0)
     }
     if receiver.kind == JNative {
         let api = rawValue(vm, receiver).as_str()
+        if method == "call" && api == "call" && args.len > 1 {
+            return invokeJs(st, doc, first, args[2..], args[1])
+        }
+        if api == "Math" && method == "log" && isNumeric(first) {
+            let x = realValue(first)
+            if x == 0.0 {
+                return Value.{ kind: JInfinity, n: -1 }
+            }
+            if x < 0.0 {
+                return Value.{ kind: JNaN }
+            }
+            return realNumber(vm, math.LogF64(x))
+        }
+        if api == "Math" && method == "abs" && first.kind == JNumber {
+            return if first.n < 0 {
+                num((-(first.n as i64)) as i32)
+            } else {
+                first
+            }
+        }
+        if api == "Math" && (method == "min" || method == "max") && args.len > 0 {
+            var result = first
+            for i in 1..args.len {
+                if (method == "min" && realValue(args[i]) < realValue(result)) || (method == "max" && realValue(args[i]) > realValue(result)) {
+                    result = args[i]
+                }
+            }
+            return result
+        }
         if api == "Math" && method == "random" {
             var seed = vm.seed
             seed ^= seed << 13u32
@@ -183,13 +546,23 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             var size: usize
             for i in 0..args.len {
                 let n = args[i].n as u32
-                if n > 127 || size >= buf.len {
+                if n > 255 || size >= buf.len {
                     return jsFail(vm)
                 }
                 buf[size] = n as u8
                 size += 1
             }
             return jsString(vm, buf[..size])
+        }
+        if method == "call" && api == "propertyIsEnumerable" && args.len >= 2 {
+            if !objectLike(first) {
+                return boolean(false)
+            }
+            let slot = findMember(vm, first.n as usize, args[1])
+            return boolean(slot != 0 && !vm.props[slot].hidden)
+        }
+        if method == "call" && api == "toString" && (first.kind == JFraction || first.kind == JNumber) && args.len > 1 {
+            return nativeCall(st, doc, first, "toString", args[1..])
         }
         if method == "call" && api == "toString" {
             return jsString(vm, match first.kind {
@@ -205,7 +578,24 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             })
         }
         if api == "Symbol" && method == "for" {
-            return first
+            if vm.symbols == 0 {
+                let registry = allocObject(vm, JObject, 0)
+                vm.symbols = registry.n as usize
+                vm.keep = true
+            }
+            let key = if first.kind == JString {
+                first
+            } else {
+                jsString(vm, jsText(vm, first))
+            }
+            let known = readMember(vm, vm.symbols, key)
+            if known.kind == JSymbol {
+                return known
+            }
+            vm.symbolId += 1
+            let created = Value.{ kind: JSymbol, n: vm.symbolId }
+            putMember(vm, vm.symbols, key, created)
+            return created
         }
         if api == "Date" && method == "now" {
             return num(st.steps as i32)
@@ -217,8 +607,23 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             return boolean(objectLike(first) && findMember(vm, first.n as usize, args[1]) != 0)
         }
     }
-    if global && (method == "setPrototypeOf" || method == "getPrototypeOf" || method == "assign" || method == "Array" || method == "isArray" || method == "Object" || method == "freeze" || method == "keys" || method == "create" || method == "defineProperty") {
+    if global && (method == "entries" || method == "values" || method == "defineProperties" || method == "getOwnPropertyDescriptors" || method == "getOwnPropertyDescriptor" || method == "getOwnPropertyNames" || method == "getOwnPropertySymbols" || method == "isExtensible" || method == "isFrozen" || method == "seal" || method == "setPrototypeOf" || method == "getPrototypeOf" || method == "assign" || method == "Array" || method == "isArray" || method == "Object" || method == "freeze" || method == "keys" || method == "create" || method == "defineProperty") {
         return builtinObject(vm, method, args)
+    }
+    if (global || receiver.kind == JElement) && method == "removeEventListener" && args.len >= 2 {
+        let idx = if global {
+            0i32
+        } else {
+            receiver.n
+        }
+        for i in 0..vm.listenerCount {
+            let h = vm.listeners[i]
+            if h.node == idx && same(vm, h.event, first) && same(vm, h.callback, args[1]) {
+                vm.listeners[i] = Listener.{ node: -1 }
+                break
+            }
+        }
+        return Value.{  }
     }
     if (global || receiver.kind == JElement) && method == "addEventListener" {
         if args.len > 1 && (args[1].kind == JNull || args[1].kind == JUndefined) {
@@ -242,6 +647,12 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     }
     if receiver.kind == JElement {
         return domCall(st, doc, receiver.n, method, args)
+    }
+    if receiver.kind == JStyle && method == "setProperty" && args.len >= 2 {
+        if !assignStyle(doc, receiver.n, jsText(vm, first), jsText(vm, args[1])) {
+            return jsFail(vm)
+        }
+        return Value.{  }
     }
     if receiver.kind == JClasses {
         return classCall(vm, doc, receiver.n, method, args)
@@ -303,7 +714,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         if method == "call" && first.kind == JArray {
             return arrayCall(st, doc, first, api, args[1..])
         }
-        if api == "console" && method == "log" {
+        if api == "console" && (method == "log" || method == "info" || method == "error" || method == "warn" || method == "debug") {
             for i in 0..args.len {
                 let value = jsText(vm, args[i])
                 if value.len + 2 > st.console_buf.len - st.console_len {
@@ -333,26 +744,60 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if method == "isNaN" {
         return boolean(first.kind != JNumber)
     }
+    if method == "fetch" && args.len > 1 {
+        // Reject request options that the GET broker cannot honor.
+        let promise = newPromise(vm)
+        settle(vm, promise, Value.{  }, true)
+        return promise
+    }
     if method == "fetch" && args.len == 1 && first.kind == JString && first.size > 0 && first.size <= 2048 {
         let promise = newPromise(vm)
         return queueJs(vm, JsJob.{ kind: FetchJob, promise: promise, arg: first })
     }
-    if method == "queueMicrotask" && first.kind == JFunction {
+    if method == "queueMicrotask" && (first.kind == JFunction || first.kind == JBound || first.kind == JNative) {
         return queueJs(vm, JsJob.{ kind: Microtask, fn: first })
     }
-    if method == "setTimeout" && first.kind == JFunction {
-        let delay = if args.len >= 2 {
+    if method == "clearTimeout" || method == "cancelAnimationFrame" {
+        for i in 0..vm.jobCount {
+            if vm.jobs[i].kind == TimerJob && same(vm, vm.jobs[i].key, first) {
+                let _cancelled = removeJob(vm, i)
+                break
+            }
+        }
+        return Value.{  }
+    }
+    if (method == "requestAnimationFrame" || method == "setTimeout") && (first.kind == JFunction || first.kind == JBound) {
+        var delay = if method == "requestAnimationFrame" {
+            16i32
+        } else if args.len >= 2 {
             args[1].n
         } else {
             0i32
         }
-        if delay < 0 || delay > 100 {
-            return jsFail(vm)
+        if delay < 0 {
+            delay = 0
         }
-        let _task = queueJs(vm, JsJob.{ kind: TimerJob, fn: first, arg: num(delay) })
-        return num(vm.jobCount as i32)
+        if delay > 100 {
+            delay = 100
+        }
+        vm.timerId += 1
+        let id = num(vm.timerId)
+        let timestamp = if method == "requestAnimationFrame" {
+            num(st.steps as i32)
+        } else {
+            Value.{  }
+        }
+        let _task = queueJs(vm, JsJob.{ kind: TimerJob, fn: first, arg: num(delay), key: id, depends: timestamp })
+        return id
     }
     return jsFail(vm)
+}
+
+func beginSource(vm: &mut Runtime, size: usize) {
+    vm.scriptBytes += size
+    if size > vm.largest {
+        vm.largest = size
+    }
 }
 
 func runClassic(st: &mut ScriptState, doc: &mut Document, source: []u8) -> bool {
@@ -360,8 +805,10 @@ func runClassic(st: &mut ScriptState, doc: &mut Document, source: []u8) -> bool 
     vm.failed = false
     vm.returning = false
     vm.paused = false
+    beginSource(vm, source.len)
     let root = compileJs(vm, source)
     if root == 0 {
+        vm.rejected += 1
         return false
     }
     runStatements(st, doc, 1, root)
@@ -370,6 +817,11 @@ func runClassic(st: &mut ScriptState, doc: &mut Document, source: []u8) -> bool 
     vm.paused = false
     drainJs(st, doc)
     refreshBindings(st, doc)
+    if ok && !st.aborted {
+        vm.completed += 1
+    } else {
+        vm.rejected += 1
+    }
     return ok && !st.aborted
 }
 
@@ -381,6 +833,7 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
     vm.stopped = false
     vm.immediate = false
     vm.target = target
+    var eventProps: Value
     let count = vm.listenerCount
     var node = target
     var ok = true
@@ -438,7 +891,10 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                 } else {
                     0i32
                 }
-                let args = [Value.{ kind: JEvent, n: event }]
+                if eventProps.kind == JUndefined {
+                    eventProps = allocObject(vm, JObject, 0)
+                }
+                let args = [Value.{ kind: JEvent, n: event, size: eventProps.n as usize }]
                 let _result = invokeJs(st, doc, h.callback, args[..], element(node))
                 if vm.failed {
                     ok = false

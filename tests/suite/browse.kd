@@ -14,6 +14,12 @@ struct Browser {
 
 func ask(b: &Browser, request: str) -> str uses /proc:exec {
     assert(request.len > 0 && proc.cell_pipe_write(b.writer, request.bytes()).err == 0)
+    let reply = readReply(b)
+    assert(reply.starts_with("{\"ok\":true,"))
+    return reply
+}
+
+func readReply(b: &Browser) -> str uses /proc:exec {
     var n: usize
     while n < output.len {
         let read = proc.cell_pipe_read(b.reader, output[n..])
@@ -23,9 +29,7 @@ func ask(b: &Browser, request: str) -> str uses /proc:exec {
             break
         }
     }
-    let reply = output[..n].as_str()
-    assert(reply.starts_with("{\"ok\":true,"))
-    return reply
+    return output[..n].as_str()
 }
 
 func reference(tree: str, pattern: str, last: bool) -> usize {
@@ -170,7 +174,7 @@ func finishBrowser(b: &Browser, pid: i32) uses /proc:exec, /clock:ro {
     proc.cell_pipe_close(b.reader)
     var exit: i32
     var done = false
-    for j in 0..500 {
+    for j in 0..1500 {
         let w = proc.wait_nb(pid, &mut exit)
         assert(w.err == 0)
         if w.val {

@@ -30,9 +30,83 @@ func jsInt(data: []u8) -> Value {
     }
 }
 
+func isNumeric(value: Value) -> bool {
+    return value.kind == JNumber || value.kind == JFraction
+}
+
+func realValue(value: Value) -> f64 {
+    if value.kind == JNumber {
+        return value.n as f64
+    }
+    return value.size as i64 as f64 + value.n as f64 / 2147483648.0
+}
+
+func realNumber(vm: &mut Runtime, v: f64) -> Value {
+    if v < -9007199254740992.0 || v > 9007199254740992.0 {
+        return jsFail(vm)
+    }
+    var whole = v as i64
+    if whole as f64 > v {
+        whole -= 1
+    }
+    let frac = ((v - whole as f64) * 2147483648.0) as i32
+    if frac == 0 && whole >= -2147483648i64 && whole <= 2147483647i64 {
+        return num(whole as i32)
+    }
+    return Value.{ kind: JFraction, n: frac, size: whole as usize }
+}
+
+func fixedText(vm: &mut Runtime, v: Value, places: usize, trim: bool) -> Value {
+    if places > 9 {
+        return jsFail(vm)
+    }
+    let x = realValue(v)
+    var buf: [32]u8
+    var scale = 1i64
+    for i in 0..places {
+        scale *= 10
+    }
+    let abs = if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+    if abs * scale as f64 > 9.22e18 {
+        return jsFail(vm)
+    }
+    let total = (abs * scale as f64 + 0.5) as i64
+    var n: usize
+    if x < 0.0 {
+        buf[n] = 45
+        n += 1
+    }
+    n += formatI64(buf[n..], total / scale)
+    if places > 0 {
+        buf[n] = 46
+        n += 1
+        for i in 0..places {
+            scale /= 10
+            buf[n] = 48 + ((total / scale) % 10) as u8
+            n += 1
+        }
+        if trim {
+            while n > 0 && buf[n - 1] == 48 {
+                n -= 1
+            }
+            if n > 0 && buf[n - 1] == 46 {
+                n -= 1
+            }
+        }
+    }
+    return jsString(vm, buf[..n])
+}
+
 func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
+    if (op == "*" || op == "-") && b.kind == JObject && vm.objects[b.n as usize].bound.kind == JNumber {
+        return jsBinary(vm, op, a, vm.objects[b.n as usize].bound)
+    }
     if op == "==" || op == "===" || op == "!=" || op == "!==" {
-        var equal = same(vm, a, b)
+        var equal = a.kind != JNaN && same(vm, a, b)
         if op.len == 2 && a.kind != b.kind {
             if a.kind == JNull || a.kind == JUndefined {
                 equal = b.kind == JUndefined || b.kind == JNull
@@ -46,10 +120,42 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
             equal
         })
     }
+    if a.kind == JString && b.kind == JString && (op == "<" || op == ">" || op == "<=" || op == ">=") {
+        let lhs = rawValue(vm, a)
+        let rhs = rawValue(vm, b)
+        var i: usize
+        while i < lhs.len && i < rhs.len && lhs[i] == rhs[i] {
+            i += 1
+        }
+        let equal = i == lhs.len && i == rhs.len
+        let less = if i == lhs.len || i == rhs.len {
+            lhs.len < rhs.len
+        } else {
+            lhs[i] < rhs[i]
+        }
+        return boolean(if op == "<" {
+            less
+        } else if op == ">" {
+            !equal && !less
+        } else if op == "<=" {
+            less || equal
+        } else {
+            !less
+        })
+    }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        if a.kind == JUndefined || b.kind == JUndefined {
+            return boolean(false)
+        }
+    }
     if op == "in" {
         return boolean(objectLike(b) && inheritedSlot(vm, b.n as usize, a) != 0)
     }
     if op == "instanceof" {
+        if a.kind == JElement && b.kind == JNative {
+            let name = rawValue(vm, b).as_str()
+            return boolean(name == "Node" || (a.n > 0 && (name == "Element" || name == "HTMLElement")))
+        }
         if !objectLike(a) || b.kind != JFunction {
             return boolean(false)
         }
@@ -71,6 +177,111 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
     }
     if (op == "+" || op == "+=") && (a.kind == JString || b.kind == JString) {
         return joinStrings(vm, a, b)
+    }
+    if a.kind == JNaN || b.kind == JNaN {
+        return if op == "<" || op == ">" || op == "<=" || op == ">=" {
+            boolean(false)
+        } else {
+            Value.{ kind: JNaN }
+        }
+    }
+    if a.kind == JInfinity || b.kind == JInfinity {
+        let x = if a.kind == JInfinity {
+            a.n
+        } else {
+            0i32
+        }
+        let y = if b.kind == JInfinity {
+            b.n
+        } else {
+            0i32
+        }
+        if op == "<" {
+            return boolean(x < y)
+        }
+        if op == ">" {
+            return boolean(x > y)
+        }
+        if op == "<=" {
+            return boolean(x <= y)
+        }
+        if op == ">=" {
+            return boolean(x >= y)
+        }
+        if op == "-" || op == "+" {
+            let sign = if op == "-" {
+                x - y
+            } else {
+                x + y
+            }
+            if sign == 0 {
+                return Value.{ kind: JNaN }
+            }
+            return Value.{ kind: JInfinity, n: if sign < 0 {
+                -1i32
+            } else {
+                1i32
+            }
+            }
+        }
+    }
+    if op == "/" && b.kind == JNumber && b.n == 0 && isNumeric(a) {
+        if a.n == 0 {
+            return Value.{ kind: JNaN }
+        }
+        return Value.{ kind: JInfinity, n: if a.n < 0 {
+            -1i32
+        } else {
+            1i32
+        }
+        }
+    }
+    if a.kind == JBool || a.kind == JNull {
+        return jsBinary(vm, op, num(a.n), b)
+    }
+    if b.kind == JBool || b.kind == JNull {
+        return jsBinary(vm, op, a, num(b.n))
+    }
+    if (op == "|" || op == "&" || op == "^" || op == "|=" || op == "&=" || op == "<<" || op == ">>" || op == ">>>") && (a.kind != JNumber || b.kind != JNumber) {
+        let x = if a.kind == JNumber || a.kind == JBool {
+            num(a.n)
+        } else {
+            num(0)
+        }
+        let y = if b.kind == JNumber || b.kind == JBool {
+            num(b.n)
+        } else {
+            num(0)
+        }
+        return jsBinary(vm, op, x, y)
+    }
+    if (a.kind == JFraction || b.kind == JFraction) && isNumeric(a) && isNumeric(b) {
+        let x = realValue(a)
+        let y = realValue(b)
+        if op == "*" || op == "*=" {
+            return realNumber(vm, x * y)
+        }
+        if op == "+" || op == "+=" {
+            return realNumber(vm, x + y)
+        }
+        if op == "-" || op == "-=" {
+            return realNumber(vm, x - y)
+        }
+        if op == "/" && y != 0.0 {
+            return realNumber(vm, x / y)
+        }
+        if op == "<" {
+            return boolean(x < y)
+        }
+        if op == "<=" {
+            return boolean(x <= y)
+        }
+        if op == ">" {
+            return boolean(x > y)
+        }
+        if op == ">=" {
+            return boolean(x >= y)
+        }
     }
     if a.kind != JNumber || b.kind != JNumber {
         return jsFail(vm)
@@ -119,6 +330,13 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
     if op == "-" || op == "-=" {
         return num((x - y) as i32)
     }
+    if op == "**" && y >= 0 && y <= 53 {
+        var power = 1.0
+        for i in 0..y as usize {
+            power *= x as f64
+        }
+        return realNumber(vm, power)
+    }
     if op == "*" || op == "*=" {
         return num((x * y) as i32)
     }
@@ -135,7 +353,8 @@ func functionValue(vm: &mut Runtime, index: usize, scope: usize) -> Value {
     let fn = &vm.code[index]
     var param = fn.a
     while param != 0 {
-        if vm.code[param].op != Variable {
+        let entry = vm.code[param]
+        if entry.op != Variable && entry.op != Spread && entry.op != RecordLiteral && entry.op != ArrayLiteral && !(entry.op == Binary && rawValue(vm, entry.token).as_str() == "=") {
             return jsFail(vm)
         }
         param = vm.code[param].next
@@ -149,18 +368,90 @@ func functionValue(vm: &mut Runtime, index: usize, scope: usize) -> Value {
     return value
 }
 
+// A frame that is still the newest object cannot have created a
+// surviving closure. Release only its own contiguous member suffix.
+func dropFrame(vm: &mut Runtime, scope: usize) {
+    if scope != vm.allocated || vm.paused || vm.waiting.kind != 0 {
+        return
+    }
+    var i = vm.objects[scope].head
+    while i != 0 && i == vm.members {
+        vm.members -= 1
+        i = vm.props[i].prev
+    }
+    vm.allocated -= 1
+}
+
 func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value, receiver: Value) -> Value {
     let vm = &mut st.vm
     if fn.kind == JNative {
         let method = rawValue(vm, fn).as_str()
-        if method == "push" && receiver.kind == JArray {
+        if receiver.kind == JProxy {
+            let target = proxyTarget(vm, receiver)
+            if target.kind == JArray {
+                if method == "push" {
+                    let start = sequenceLength(vm, target)
+                    for i in 0..args.len {
+                        let accepted = proxyAccess(st, doc, receiver, num((start + i) as i32), args[i], "set")
+                        if !truth(accepted) {
+                            return jsFail(vm)
+                        }
+                    }
+                    let key = jsString(vm, b"length")
+                    let len = num((start + args.len) as i32)
+                    let _length = proxyAccess(st, doc, receiver, key, len, "set")
+                    return len
+                }
+                return arrayCall(st, doc, target, method, args)
+            }
+        }
+        if receiver.kind == JString && method == "toString" {
+            return receiver
+        }
+        if receiver.kind == JRegex {
             return nativeCall(st, doc, receiver, method, args)
         }
-        return nativeCall(st, doc, Value.{  }, method, args)
+        if method == "getTime" || method == "hasOwnProperty" || method == "propertyIsEnumerable" {
+            return nativeCall(st, doc, receiver, method, args)
+        }
+        if (receiver.kind == JArray && method != "toString") || receiver.kind == JMap || receiver.kind == JSet || receiver.kind == JString || receiver.kind == JPromise {
+            return nativeCall(st, doc, receiver, method, args)
+        }
+        if method == "toString" && receiver.kind != JNumber && receiver.kind != JFraction {
+            if receiver.kind == JFunction || receiver.kind == JNative {
+                return jsString(vm, b"function () { [native code] }")
+            }
+            let values = [receiver]
+            return nativeCall(st, doc, fn, "call", values[..])
+        }
+        if method == "bind" && (receiver.kind == JNative || receiver.kind == JFunction) {
+            return nativeCall(st, doc, receiver, method, args)
+        }
+        if method == "apply" && (receiver.kind == JFunction || receiver.kind == JBound) {
+            return nativeCall(st, doc, receiver, method, args)
+        }
+        if method == "call" && args.len > 0 && (receiver.kind == JNative || receiver.kind == JFunction || receiver.kind == JBound) {
+            let r = nativeCall(st, doc, receiver, method, args)
+            return r
+        }
+        if (method == "toString" && (receiver.kind == JNumber || receiver.kind == JFraction)) || (method == "push" && receiver.kind == JArray) {
+            return nativeCall(st, doc, receiver, method, args)
+        }
+        let native = nativeCall(st, doc, Value.{  }, method, args)
+        return native
     }
     if fn.kind == JBound {
         let idx = fn.n as usize
         let target = vm.objects[idx].bound
+        if target.kind == JPromise {
+            let value = if args.len > 0 {
+                args[0]
+            } else {
+                Value.{  }
+            }
+            resolveOnce(vm, target, value, vm.objects[idx].code == 1)
+            return Value.{  }
+        }
         let count = vm.objects[idx].length
         var all: [32]Value
         var n: usize
@@ -178,7 +469,7 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
         let self = readMember(vm, idx, num(0))
         return invokeJs(st, doc, target, all[..n], self)
     }
-    if fn.kind != JFunction || vm.depth >= 180 || vm.failed || !tick(st) {
+    if fn.kind != JFunction || vm.depth >= callLimit || vm.failed || !tick(st) {
         return jsFail(vm)
     }
     let code = vm.objects[fn.n as usize].code
@@ -191,15 +482,32 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
         return Value.{  }
     }
     let scope = local.n as usize
+    vm.depth += 1
+    defer {
+        vm.depth -= 1
+    }
     var param = node.a
     var i: usize
     while param != 0 {
-        let v = if i < args.len {
+        let entry = vm.code[param]
+        var v = if i < args.len {
             args[i]
         } else {
             Value.{  }
         }
-        putMember(vm, scope, vm.code[param].token, v)
+        var key = entry.token
+        if entry.op == Spread {
+            key = vm.code[entry.a].token
+            v = allocObject(vm, JArray, 0)
+            for k in i..args.len {
+                jsPush(vm, v, args[k])
+            }
+        }
+        if entry.op == RecordLiteral || entry.op == ArrayLiteral || entry.op == Binary {
+            bindPattern(st, doc, scope, param, v, 0)
+        } else {
+            putMember(vm, scope, key, v)
+        }
         param = vm.code[param].next
         i += 1
     }
@@ -215,6 +523,30 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
         let self = jsString(vm, b"this")
         putMember(vm, scope, self, receiver)
     }
+    if node.derived {
+        let parent = jsName(vm, scope, jsString(vm, b"super"))
+        let _base = invokeJs(st, doc, parent, args, receiver)
+    }
+    var field = vm.objects[fn.n as usize].length
+    while field != 0 && !vm.failed {
+        let item = vm.code[field]
+        if item.b == 3 && item.c % 4 == 0 {
+            let key = if item.c >= 4 {
+                evaluate(st, doc, scope, item.c / 4)
+            } else {
+                item.token
+            }
+            let initial = evaluate(st, doc, scope, item.a)
+            jsSet(vm, doc, receiver, key, initial)
+        }
+        field = item.next
+    }
+    let savedYield = vm.yielded
+    vm.yielded = if node.generator {
+        allocObject(vm, JArray, 0)
+    } else {
+        Value.{  }
+    }
     let savedAsync = vm.asyncResult
     let asyncFn = node.op == AsyncLambda
     vm.asyncResult = if asyncFn {
@@ -222,10 +554,8 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
     } else {
         Value.{  }
     }
-    vm.depth += 1
     hoistNames(vm, scope, node.b, 0)
     runStatements(st, doc, scope, node.b)
-    vm.depth -= 1
     var ret = if vm.returning {
         vm.result
     } else {
@@ -237,6 +567,12 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
         }
         ret = vm.asyncResult
     }
+    if node.generator && !vm.failed {
+        var empty: [0]Value
+        ret = arrayCall(st, doc, vm.yielded, "values", empty[..])
+    }
+    vm.yielded = savedYield
+    dropFrame(vm, scope)
     vm.asyncResult = savedAsync
     vm.returning = false
     vm.paused = false
@@ -251,30 +587,84 @@ func callJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax
     var key: Value
     if callee.op == Property {
         receiver = evaluate(st, doc, scope, callee.a)
+        if callee.c == 1 && (receiver.kind == JNull || receiver.kind == JUndefined) {
+            return Value.{  }
+        }
         key = if callee.b == 0 {
             callee.token
         } else {
             evaluate(st, doc, scope, callee.b)
         }
-        if objectLike(receiver) {
+        if superAccess(vm, callee.a) {
+            let parent = receiver
+            receiver = jsName(vm, scope, jsString(vm, b"this"))
+            fn = superProperty(st, doc, parent, key, receiver)
+        } else if objectLike(receiver) || (receiver.kind >= JBytes && receiver.kind <= JSignedBytes) {
             fn = jsGet(st, doc, receiver, key)
         }
     } else {
         fn = evaluate(st, doc, scope, node.a)
     }
-    var args: [12]Value
+    if key.kind == JSymbol && key.n == -1 && fn.kind == JUndefined {
+        var empty: [0]Value
+        if receiver.kind == JIterator {
+            return receiver
+        }
+        if receiver.kind == JSet || receiver.kind == JMap {
+            let entries = nativeCall(st, doc, receiver, if receiver.kind == JMap {
+                "entries"
+            } else {
+                "values"
+            }, empty[..])
+            if vm.failed {
+                return Value.{  }
+            }
+            return arrayCall(st, doc, entries, "values", empty[..])
+        }
+        if receiver.kind == JArray {
+            return arrayCall(st, doc, receiver, "values", empty[..])
+        }
+    }
+    if node.c == 1 && (fn.kind == JNull || fn.kind == JUndefined) {
+        return Value.{  }
+    }
+    var args: [32]Value
     var n: usize
     var arg = node.b
     while arg != 0 && !vm.failed {
         if n >= args.len {
             return jsFail(vm)
         }
-        args[n] = evaluate(st, doc, scope, arg)
-        n += 1
+        if vm.code[arg].op == Spread {
+            let list = evaluate(st, doc, scope, vm.code[arg].a)
+            if list.kind != JArray || sequenceLength(vm, list) > args.len - n {
+                return jsFail(vm)
+            }
+            for k in 0..sequenceLength(vm, list) {
+                args[n] = readMember(vm, list.n as usize, num(k as i32))
+                n += 1
+            }
+        } else {
+            args[n] = evaluate(st, doc, scope, arg)
+            n += 1
+        }
         arg = vm.code[arg].next
     }
     if vm.failed {
         return Value.{  }
+    }
+    if callee.op == Variable && callee.token.kind == JString {
+        let name = rawValue(vm, callee.token).as_str()
+        if name == "super" && fn.kind == JFunction {
+            let self = jsString(vm, b"this")
+            receiver = jsName(vm, scope, self)
+        }
+        if name == "eval" && fn.kind == JUndefined && vm.cellSource && n == 1 && vm.code[node.b].op == Literal && args[0].kind == JString && scopeFor(vm, scope, callee.token) == 0 {
+            return literalScript(st, doc, scope, args[0])
+        }
+    }
+    if node.op == Construct && fn.kind == JNative && rawValue(vm, fn).as_str() == "Promise" && n > 0 {
+        return constructPromise(st, doc, args[0])
     }
     if node.op == Construct && fn.kind == JFunction {
         let instance = allocObject(vm, JObject, 0)
@@ -321,6 +711,11 @@ func assignmentTarget(st: &mut ScriptState, doc: &mut Document, scope: usize, no
 
 func assignJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax, op: str) -> Value {
     let vm = &mut st.vm
+    if op == "=" && (vm.code[node.a].op == ArrayLiteral || vm.code[node.a].op == RecordLiteral) {
+        let value = evaluate(st, doc, scope, node.b)
+        assignPattern(st, doc, scope, node.a, value, 0)
+        return value
+    }
     var owner: Value
     var key: Value
     assignmentTarget(st, doc, scope, node, &mut owner, &mut key)
@@ -331,6 +726,9 @@ func assignJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Synt
     if op != "=" {
         old = jsGet(st, doc, owner, key)
     }
+    if (op == "||=" && truth(old)) || (op == "&&=" && !truth(old)) || (op == "??=" && old.kind != JNull && old.kind != JUndefined) {
+        return old
+    }
     var value: Value
     if op == "++" || op == "--" {
         value = jsBinary(vm, if op == "++" {
@@ -340,15 +738,23 @@ func assignJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Synt
         }, old, num(1))
     } else {
         value = evaluate(st, doc, scope, node.b)
-        if op != "=" {
+        if op != "=" && op != "||=" && op != "&&=" && op != "??=" {
             value = jsBinary(vm, op, old, value)
         }
     }
     if !vm.failed {
+        if owner.kind == JProxy {
+            let _trap = proxyAccess(st, doc, owner, key, value, "set")
+            return if node.op == Postfix {
+                old
+            } else {
+                value
+            }
+        }
         if objectLike(owner) {
             let slot = inheritedSlot(vm, owner.n as usize, key)
             let setter = vm.props[slot].setter
-            if setter.kind == JFunction {
+            if setter.kind == JFunction || setter.kind == JBound {
                 let args = [value]
                 let _set = invokeJs(st, doc, setter, args[..], owner)
                 return if node.op == Postfix {
@@ -372,7 +778,7 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
     if index == 0 || vm.failed {
         return Value.{  }
     }
-    if vm.depth >= 180 || !tick(st) {
+    if vm.depth >= callLimit || !tick(st) {
         return jsFail(vm)
     }
     vm.depth += 1
@@ -389,6 +795,9 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
         }
         return result
     }
+    if node.op == ClassExpr {
+        return buildClass(st, doc, scope, node)
+    }
     if node.op == Literal {
         return node.token
     }
@@ -403,12 +812,30 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
     }
     if node.op == Property {
         let obj = evaluate(st, doc, scope, node.a)
+        if node.c == 1 && (obj.kind == JNull || obj.kind == JUndefined) {
+            return Value.{  }
+        }
         let key = if node.b == 0 {
             node.token
         } else {
             evaluate(st, doc, scope, node.b)
         }
+        if superAccess(vm, node.a) {
+            let receiver = jsName(vm, scope, jsString(vm, b"this"))
+            return superProperty(st, doc, obj, key, receiver)
+        }
         return jsGet(st, doc, obj, key)
+    }
+    if node.op == TaggedParts {
+        let list = allocObject(vm, JArray, 0)
+        var item = node.a
+        while item != 0 && !vm.failed {
+            jsPush(vm, list, vm.code[item].token)
+            item = vm.code[item].next
+        }
+        let raw = jsString(vm, b"raw")
+        putMember(vm, list.n as usize, raw, list)
+        return list
     }
     if node.op == ArrayLiteral || node.op == RecordLiteral {
         let arr = node.op == ArrayLiteral
@@ -420,6 +847,36 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
         var item = node.a
         while item != 0 && !vm.failed {
             let entry = vm.code[item]
+            if entry.op == Spread {
+                var source = evaluate(st, doc, scope, entry.a)
+                if arr {
+                    if source.kind == JSet || source.kind == JMap {
+                        var empty: [0]Value
+                        source = nativeCall(st, doc, source, if source.kind == JMap {
+                            "entries"
+                        } else {
+                            "values"
+                        }, empty[..])
+                    }
+                    if source.kind != JArray {
+                        return jsFail(vm)
+                    }
+                    for j in 0..sequenceLength(vm, source) {
+                        let part = readMember(vm, source.n as usize, num(j as i32))
+                        jsPush(vm, obj, part)
+                    }
+                } else {
+                    let fields = [obj, source]
+                    let _copied = builtinObject(vm, "assign", fields[..])
+                }
+                item = entry.next
+                continue
+            }
+            let field = if !arr && entry.c != 0 {
+                evaluate(st, doc, scope, entry.c)
+            } else {
+                entry.token
+            }
             let val = evaluate(st, doc, scope, if arr {
                 item
             } else {
@@ -428,13 +885,13 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
             if arr {
                 jsPush(vm, obj, val)
             } else {
-                putMember(vm, obj.n as usize, entry.token, if entry.b == 0 {
+                putMember(vm, obj.n as usize, field, if entry.b == 0 {
                     val
                 } else {
                     Value.{  }
                 })
                 if entry.b != 0 {
-                    let slot = findMember(vm, obj.n as usize, entry.token)
+                    let slot = findMember(vm, obj.n as usize, field)
                     if slot != 0 {
                         if entry.b == 1 {
                             vm.props[slot].getter = val
@@ -498,12 +955,18 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
         if op == "void" {
             return Value.{  }
         }
+        if op == "yield" {
+            jsPush(vm, vm.yielded, left)
+            return Value.{  }
+        }
         if op == "typeof" {
             let kind = if left.kind == JFunction || left.kind == JBound || left.kind == JNative {
                 b"function"
+            } else if left.kind == JSymbol {
+                b"symbol"
             } else if left.kind == JString {
                 b"string"
-            } else if left.kind == JNumber {
+            } else if left.kind == JNumber || left.kind == JFraction || left.kind == JNaN || left.kind == JInfinity {
                 b"number"
             } else if left.kind == JUndefined {
                 b"undefined"
@@ -513,6 +976,19 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
                 b"object"
             }
             return jsString(vm, kind)
+        }
+        if left.kind == JFraction && op == "-" {
+            return realNumber(vm, -realValue(left))
+        }
+        if left.kind == JBool || left.kind == JNull {
+            return num(if op == "-" {
+                -left.n
+            } else {
+                left.n
+            })
+        }
+        if op == "+" && left.kind == JString {
+            return jsInt(rawValue(vm, left))
         }
         if left.kind != JNumber {
             return jsFail(vm)
@@ -527,12 +1003,15 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
         return left
     }
     let right = evaluate(st, doc, scope, node.b)
+    if op == "in" && right.kind == JProxy {
+        return proxyAccess(st, doc, right, left, Value.{  }, "has")
+    }
     return jsBinary(vm, op, left, right)
 }
 
 func runStatements(st: &mut ScriptState, doc: &mut Document, scope: usize, start: usize) {
     let vm = &mut st.vm
-    if vm.depth >= 180 {
+    if vm.depth >= callLimit {
         vm.failed = true
         return
     }
@@ -567,27 +1046,71 @@ func runStatements(st: &mut ScriptState, doc: &mut Document, scope: usize, start
         i = node.next
         if node.op == FunctionDecl {
             continue
+        } else if node.op == NamedExports {
+            for j in 1..vm.scopes.len {
+                if vm.scopes[j] != scope {
+                    continue
+                }
+                if vm.exported[j] == 0 {
+                    let exports = allocObject(vm, JObject, 0)
+                    vm.exported[j] = exports.n as usize
+                }
+                var entry = node.a
+                while entry != 0 && !vm.failed {
+                    let binding = vm.code[entry]
+                    let index = findMember(vm, scope, binding.token)
+                    if index == 0 {
+                        vm.failed = true
+                        break
+                    }
+                    putMember(vm, vm.exported[j], vm.code[binding.a].token, num(index as i32))
+                    entry = binding.b
+                }
+            }
         } else if node.op == Declare {
-            if node.a == 0 && findMember(vm, scope, node.token) != 0 {
+            var target = scope
+            if node.c == 1 {
+                while target > 0 && vm.objects[target].blockScope {
+                    target = vm.objects[target].parent
+                }
+            }
+            if node.a == 0 && findMember(vm, target, node.token) != 0 {
                 continue
             }
             let value = evaluate(st, doc, scope, node.a)
-            if vm.code[node.a].op == Await {
+            if node.b != 0 {
+                bindPattern(st, doc, target, node.b, value, 0)
+            } else if vm.code[node.a].op == Await {
                 awaitValue(vm, value, scope, node.token, i)
             } else {
-                putMember(vm, scope, node.token, value)
+                putMember(vm, target, node.token, value)
             }
         } else if node.op == Await {
             let value = evaluate(st, doc, scope, node.a)
             awaitValue(vm, value, scope, Value.{  }, i)
         } else if node.op == Block {
-            runStatements(st, doc, scope, node.a)
+            var local = scope
+            if node.c == 1 && node.a != 0 {
+                let frame = allocObject(vm, JObject, scope)
+                if vm.failed {
+                    return
+                }
+                local = frame.n as usize
+                vm.objects[local].blockScope = true
+            }
+            runStatements(st, doc, local, node.a)
+            if local != scope {
+                dropFrame(vm, local)
+            }
             if vm.breaking && node.token.kind == JString && same(vm, node.token, vm.breakLabel) {
                 vm.breaking = false
             }
         } else if node.op == ReturnStmt {
-            vm.result = evaluate(st, doc, scope, node.a)
-            vm.returning = true
+            let result = evaluate(st, doc, scope, node.a)
+            if !vm.failed {
+                vm.result = result
+                vm.returning = true
+            }
         } else if node.op == Branch {
             let test = evaluate(st, doc, scope, node.a)
             runStatements(st, doc, scope, if truth(test) {
@@ -654,6 +1177,13 @@ func runStatements(st: &mut ScriptState, doc: &mut Document, scope: usize, start
                 frame.seq = evaluate(st, doc, scope, node.a)
                 if node.op == Enumerate {
                     frame.seq = objectKeys(vm, frame.seq)
+                } else if frame.seq.kind == JSet || frame.seq.kind == JMap {
+                    var empty: [0]Value
+                    frame.seq = nativeCall(st, doc, frame.seq, if frame.seq.kind == JMap {
+                        "entries"
+                    } else {
+                        "values"
+                    }, empty[..])
                 }
             }
             runLoop(st, doc, scope, frame)
@@ -680,12 +1210,25 @@ func runLoop(st: &mut ScriptState, doc: &mut Document, scope: usize, saved: Resu
     var frame = saved
     let node = vm.code[frame.loopNode]
     while !vm.failed && !vm.returning && !vm.paused {
+        var local = scope
         if node.op == Iterate || node.op == Enumerate {
             if frame.index >= sequenceLength(vm, frame.seq) || !tick(st) {
                 return
             }
             let val = jsGet(st, doc, frame.seq, num(frame.index as i32))
-            putMember(vm, scope, node.token, val)
+            if node.c != 0 && vm.code[node.c].c == 0 {
+                let block = allocObject(vm, JObject, scope)
+                if vm.failed {
+                    return
+                }
+                local = block.n as usize
+                vm.objects[local].blockScope = true
+            }
+            if node.c != 0 && vm.code[node.c].b != 0 {
+                bindPattern(st, doc, local, vm.code[node.c].b, val, 0)
+            } else {
+                putMember(vm, local, node.token, val)
+            }
         } else {
             if frame.index > 0 && node.c != 0 {
                 let _step = evaluate(st, doc, scope, node.c)
@@ -695,7 +1238,10 @@ func runLoop(st: &mut ScriptState, doc: &mut Document, scope: usize, saved: Resu
             }
         }
         frame.index += 1
-        runStatements(st, doc, scope, node.b)
+        runStatements(st, doc, local, node.b)
+        if local != scope {
+            dropFrame(vm, local)
+        }
         if vm.continuing {
             vm.continuing = false
             vm.breaking = false

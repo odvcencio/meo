@@ -1,0 +1,373 @@
+pkg meo.engine
+
+func classExpr(vm: &mut Runtime, p: &mut JsParser, name: Value) -> usize {
+    var base: usize
+    if acceptToken(p, "extends") {
+        base = parseJsExpr(vm, p, 13)
+    }
+    expect(p, "{")
+    var ctor: usize
+    var methods: usize
+    var tail: usize
+    while !p.bad && !acceptToken(p, "}") {
+        if acceptToken(p, ";") {
+            continue
+        }
+        let staticMember = acceptToken(p, "static")
+        if staticMember && p.token.as_str() == "{" {
+            let block = parseLambda(vm, p, 0, false, false)
+            let slot = syntax(vm, p, Declare, Value.{  }, block, 0, 2)
+            if slot == 0 {
+                return 0
+            }
+            if tail == 0 {
+                methods = slot
+            } else {
+                vm.code[tail].next = slot
+            }
+            tail = slot
+            continue
+        }
+        let _generator = acceptToken(p, "*")
+        var key: Value
+        var computed: usize
+        if acceptToken(p, "[") {
+            computed = parseJsExpr(vm, p, 1)
+            expect(p, "]")
+        } else {
+            key = parseName(vm, p)
+        }
+        if p.token.as_str() == "=" || p.token.as_str() == ";" || p.token.as_str() == "}" {
+            let init = if acceptToken(p, "=") {
+                parseJsExpr(vm, p, 1)
+            } else {
+                0usize
+            }
+            let slot = syntax(vm, p, Declare, key, init, 3, computed * 4 + (if staticMember {
+                1usize
+            } else {
+                0usize
+            }
+            ))
+            if slot == 0 {
+                return 0
+            }
+            if tail == 0 {
+                methods = slot
+            } else {
+                vm.code[tail].next = slot
+            }
+            tail = slot
+            let _end = acceptToken(p, ";")
+            continue
+        }
+        var accessor: usize
+        var asyncFn = false
+        if p.token.as_str() != "(" && key.kind == JString {
+            let name = rawValue(vm, key).as_str()
+            if name == "async" {
+                asyncFn = true
+            } else if name == "get" {
+                accessor = 1
+            } else if name == "set" {
+                accessor = 2
+            } else {
+                p.bad = true
+                return 0
+            }
+            if acceptToken(p, "[") {
+                computed = parseJsExpr(vm, p, 1)
+                expect(p, "]")
+                key = Value.{  }
+            } else {
+                key = parseName(vm, p)
+            }
+        }
+        expect(p, "(")
+        let params = parseList(vm, p, ")", false)
+        let method = parseLambda(vm, p, params, asyncFn, false)
+        if _generator && method != 0 {
+            vm.code[method].generator = true
+        }
+        if p.bad {
+            return 0
+        }
+        if computed == 0 && rawValue(vm, key).as_str() == "constructor" && !staticMember {
+            ctor = method
+        } else {
+            let slot = syntax(vm, p, Declare, key, method, accessor, computed * 4 + (if staticMember {
+                1usize
+            } else {
+                0usize
+            }
+            ))
+            if slot == 0 {
+                return 0
+            }
+            if tail == 0 {
+                methods = slot
+            } else {
+                vm.code[tail].next = slot
+            }
+            tail = slot
+        }
+    }
+    if ctor == 0 {
+        ctor = syntax(vm, p, Lambda, Value.{  }, 0, 0, 0)
+        if ctor != 0 {
+            vm.code[ctor].derived = base != 0
+        }
+    }
+    return syntax(vm, p, ClassExpr, name, ctor, base, methods)
+}
+
+func superAccess(vm: &Runtime, base: usize) -> bool {
+    let node = vm.code[base]
+    return node.op == Variable && node.token.kind == JString && rawValue(vm, node.token).as_str() == "super"
+}
+
+// Start lookup at the lexical base, but invoke accessors and methods
+// with the derived instance (or constructor, for static members).
+func superProperty(st: &mut ScriptState, doc: &mut Document, parent: Value, key: Value, receiver: Value) -> Value {
+    let vm = &mut st.vm
+    if parent.kind != JFunction {
+        return jsFail(vm)
+    }
+    let base = if receiver.kind == JFunction {
+        parent
+    } else {
+        property(vm, parent, b"prototype")
+    }
+    if !objectLike(base) {
+        return jsFail(vm)
+    }
+    let slot = inheritedSlot(vm, base.n as usize, key)
+    if slot == 0 {
+        return Value.{  }
+    }
+    let getter = vm.props[slot].getter
+    if getter.kind == JFunction || getter.kind == JBound {
+        var empty: [0]Value
+        return invokeJs(st, doc, getter, empty[..], receiver)
+    }
+    return vm.props[slot].value
+}
+
+func buildClass(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax) -> Value {
+    let vm = &mut st.vm
+    let parent = evaluate(st, doc, scope, node.b)
+    var local = scope
+    if parent.kind == JFunction || node.token.kind == JString {
+        let frame = allocObject(vm, JObject, scope)
+        local = frame.n as usize
+        if parent.kind == JFunction {
+            let key = jsString(vm, b"super")
+            putMember(vm, local, key, parent)
+        }
+    }
+    let ctor = functionValue(vm, node.a, local)
+    if node.token.kind == JString {
+        putMember(vm, local, node.token, ctor)
+    }
+    let proto = allocObject(vm, JObject, 0)
+    let pk = jsString(vm, b"prototype")
+    putMember(vm, ctor.n as usize, pk, proto)
+    let name = jsString(vm, b"constructor")
+    putMember(vm, proto.n as usize, name, ctor)
+    if vm.failed {
+        return Value.{  }
+    }
+    let own = proto.n as usize
+    vm.props[vm.objects[own].head].hidden = true
+    if parent.kind == JFunction {
+        let inherited = jsGet(st, doc, parent, pk)
+        if objectLike(inherited) {
+            vm.objects[own].proto = inherited.n as usize
+        }
+        vm.objects[ctor.n as usize].proto = parent.n as usize
+    }
+    var i = node.c
+    while i != 0 && !vm.failed {
+        let item = vm.code[i]
+        if item.b == 3 {
+            if item.c % 4 == 0 {
+                vm.objects[ctor.n as usize].length = node.c
+            } else {
+                let value = evaluate(st, doc, local, item.a)
+                putMember(vm, ctor.n as usize, item.token, value)
+            }
+            i = item.next
+            continue
+        }
+        if item.c == 2 {
+            i = item.next
+            continue
+        }
+        let fn = functionValue(vm, item.a, local)
+        let field = if item.c >= 4 {
+            evaluate(st, doc, scope, item.c / 4)
+        } else {
+            item.token
+        }
+        let target = if item.c % 4 == 1 {
+            ctor.n as usize
+        } else {
+            own
+        }
+        putMember(vm, target, field, if item.b == 0 {
+            fn
+        } else {
+            Value.{  }
+        })
+        let slot = findMember(vm, target, field)
+        if slot == 0 {
+            return jsFail(vm)
+        }
+        vm.props[slot].hidden = true
+        if item.b == 1 {
+            vm.props[slot].getter = fn
+        }
+        if item.b == 2 {
+            vm.props[slot].setter = fn
+        }
+        i = item.next
+    }
+    i = node.c
+    while i != 0 && !vm.failed {
+        let item = vm.code[i]
+        if item.c == 2 {
+            let fn = functionValue(vm, item.a, local)
+            var args: [0]Value
+            let _run = invokeJs(st, doc, fn, args[..], ctor)
+        }
+        i = item.next
+    }
+    return ctor
+}
+
+func bindPattern(st: &mut ScriptState, doc: &mut Document, scope: usize, pattern: usize, value: Value, depth: usize) {
+    let vm = &mut st.vm
+    if depth > 24 || vm.failed {
+        vm.failed = true
+        return
+    }
+    let node = vm.code[pattern]
+    if node.op == Variable {
+        putMember(vm, scope, node.token, value)
+        return
+    }
+    if node.op == Binary && rawValue(vm, node.token).as_str() == "=" {
+        let v = if value.kind == JUndefined {
+            evaluate(st, doc, scope, node.b)
+        } else {
+            value
+        }
+        bindPattern(st, doc, scope, node.a, v, depth + 1)
+        return
+    }
+    if node.op != RecordLiteral && node.op != ArrayLiteral {
+        vm.failed = true
+        return
+    }
+    var i = node.a
+    var index = 0i32
+    while i != 0 && !vm.failed {
+        let field = vm.code[i]
+        if field.op == Spread {
+            let rest = allocObject(vm, if node.op == ArrayLiteral {
+                JArray
+            } else {
+                JObject
+            }, 0)
+            if node.op == ArrayLiteral {
+                for j in index as usize..sequenceLength(vm, value) {
+                    let part = jsGet(st, doc, value, num(j as i32))
+                    jsPush(vm, rest, part)
+                    if vm.failed {
+                        break
+                    }
+                }
+            } else if objectLike(value) {
+                var slot = vm.objects[value.n as usize].head
+                while slot != 0 && !vm.failed {
+                    let pair = vm.props[slot]
+                    slot = pair.prev
+                    if pair.hidden || pair.key.kind == JBad {
+                        continue
+                    }
+                    var prior = node.a
+                    while prior != i && !same(vm, vm.code[prior].token, pair.key) {
+                        prior = vm.code[prior].next
+                    }
+                    if prior == i {
+                        let part = jsGet(st, doc, value, pair.key)
+                        putMember(vm, rest.n as usize, pair.key, part)
+                    }
+                }
+            }
+            bindPattern(st, doc, scope, field.a, rest, depth + 1)
+            return
+        }
+        if node.op == ArrayLiteral && field.op == Literal && field.token.kind == JUndefined {
+            index += 1
+            i = field.next
+            continue
+        }
+        let key = if node.op == ArrayLiteral {
+            num(index)
+        } else {
+            field.token
+        }
+        let v = jsGet(st, doc, value, key)
+        bindPattern(st, doc, scope, if node.op == ArrayLiteral {
+            i
+        } else {
+            field.a
+        }, v, depth + 1)
+        index += 1
+        i = field.next
+    }
+}
+
+func assignPattern(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usize, value: Value, depth: usize) {
+    let vm = &mut st.vm
+    if depth >= 24 || vm.failed {
+        vm.failed = true
+        return
+    }
+    let node = vm.code[index]
+    if node.op == ArrayLiteral || node.op == RecordLiteral {
+        var item = node.a
+        var i: i32
+        while item != 0 && !vm.failed {
+            let part = vm.code[item]
+            let array = node.op == ArrayLiteral
+            let val = jsGet(st, doc, value, if array {
+                num(i)
+            } else {
+                part.token
+            })
+            if part.op != Literal {
+                assignPattern(st, doc, scope, if array {
+                    item
+                } else {
+                    part.a
+                }, val, depth + 1)
+            }
+            item = part.next
+            i += 1
+        }
+        return
+    }
+    var owner: Value
+    var key: Value
+    assignmentTarget(st, doc, scope, Syntax.{ a: index }, &mut owner, &mut key)
+    if vm.failed {
+        return
+    }
+    if owner.kind == JProxy {
+        let _ok = proxyAccess(st, doc, owner, key, value, "set")
+    } else {
+        jsSet(vm, doc, owner, key, value)
+    }
+}

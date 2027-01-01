@@ -1,0 +1,108 @@
+// Exercise live sites with their own documents, scripts and handlers.
+// No script injection, saved markup, or application-specific renderer code.
+pkg main
+
+import std.text
+
+func checkPlayground(file: str) -> bool uses /fs:ro, /io/stdout:wo {
+    let capture = fs.mmap_ro(file)
+    if capture.err != 0 {
+        return false
+    }
+    defer fs.munmap(capture.val)
+    if !decode(capture.val, nativeRgb[..]) {
+        return false
+    }
+    var blue: usize
+    var green: usize
+    for y in 96..736 {
+        for x in 0..1264 {
+            let i = y * rowBytes + 1 + x * 3
+            let r = nativeRgb[i]
+            let g = nativeRgb[i + 1]
+            let b = nativeRgb[i + 2]
+            if r < 80 && g < 150 && b > 190 {
+                blue += 1
+            }
+            if r < 112 && g > 130 && b < 180 {
+                green += 1
+            }
+        }
+    }
+    println("{} blue pixels={} green pixels={}", file, blue, green)
+    return blue > 2500 && green > 500
+}
+
+func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let extra = os.argc() - 2
+    if extra > 4 || extra % 2 != 0 {
+        return 2
+    }
+    let hosts = ["hn.algolia.com", "play.vuejs.org"]
+    let pages = ["https://hn.algolia.com/", "https://play.vuejs.org/"]
+    let shots = ["about.png", "toggle.png"]
+    let minimum = [2097152u64, 5242880u64]
+    let actions = ["\",\"role\":\"link\",\"name\":\"About\"", "\",\"role\":\"button\",\"name\":\"SSR OFF\""]
+    for i in 0..hosts.len {
+        var args = ["--desktop-web", "--mcp-stdio", "--script-stats", "--allow-mutate", "--allow-origin", hosts[i], "--renderer", "gpu", "--window-shot", shots[i], pages[i], "", "", "", ""]
+        for j in 0..extra {
+            let a = os.argv(2 + j)
+            if j % 2 == 0 && a != "--ca-file" && a != "--dns" {
+                return 2
+            }
+            args[11 + j] = a
+        }
+        var b: Browser
+        var env: [0]str
+        let bin = if os.windows() {
+            ".\\meo.exe"
+        } else {
+            "./meo"
+        }
+        let child = proc.start_pipes(bin, args[..11 + extra], env[..], "", &mut b.writer, &mut b.reader)
+        assert(child.err == 0)
+        // Read the supervisor's one diagnostic line before sending any MCP requests.
+        let stats = readReply(&b)
+        assert(stats.starts_with("scripts bytes="))
+        print("{} {}", hosts[i], stats)
+        let field = text.Find(stats.bytes(), b" largest=")
+        assert(field.is_some())
+        let size = text.ScanU64(stats.bytes()[field.val + 9..], 8388608u64)
+        assert(size.ok && size.val >= minimum[i] && str.contains(stats, " completed=2 failed=0 "))
+        let initial = ask(&b, "{\"name\":\"get_page_text\"}\n")
+        if i == 0 {
+            assert(str.contains(initial, "Search stories by title, url or author") && str.contains(initial, "All time"))
+            let home = ask(&b, "{\"name\":\"get_a11y_tree\"}\n")
+            clickRef(&b, reference(home, "\",\"role\":\"link\",\"name\":\"Help\"", false))
+            let help = ask(&b, "{\"name\":\"get_page_text\"}\n")
+            assert(str.contains(help, "Advanced search syntax") && !str.contains(help, "How it works"))
+        } else {
+            assert(str.contains(initial, "SSR OFF") && str.contains(initial, "TypeScript Version"))
+            assert(!str.contains(initial, "Error parsing JavaScript expression"))
+        }
+        let tree = ask(&b, "{\"name\":\"get_a11y_tree\"}\n")
+        clickRef(&b, reference(tree, actions[i], false))
+        let after = ask(&b, "{\"name\":\"get_page_text\"}\n")
+        if i == 0 {
+            assert(str.contains(after, "How it works") && str.contains(after, "HackerNews API") && !str.contains(after, "Advanced search syntax"))
+            let tabs = ask(&b, "{\"name\":\"list_tabs\"}\n")
+            assert(str.contains(tabs, "https://hn.algolia.com/about"))
+        } else {
+            assert(str.contains(after, "SSR ON") && !str.contains(after, "SSR OFF"))
+            assert(str.contains(after, "src/App.vue") && str.contains(after, "Import Map"))
+            assert(str.contains(after, "ssr output") && !str.contains(after, "Error parsing JavaScript expression"))
+            let controls = ask(&b, "{\"name\":\"get_a11y_tree\"}\n")
+            clickRef(&b, reference(controls, "\",\"role\":\"button\",\"name\":\"AutoSave ON\"", false))
+            let toggled = ask(&b, "{\"name\":\"get_page_text\"}\n")
+            assert(str.contains(toggled, "SSR ON") && str.contains(toggled, "AutoSave OFF"))
+        }
+        finishBrowser(&b, child.val)
+        println("PASS {} live app interaction and {}", hosts[i], shots[i])
+    }
+    guard checkWebPixels(shots[0], false) && checkPlayground(shots[1]) else {
+        eprintln("Missing app content in the GPU capture")
+        return 1
+    }
+    println("MEO_HOSTED_OK")
+    return 0
+}

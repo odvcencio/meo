@@ -319,7 +319,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
     if os.argc() > 1 {
         if os.argv(1) == "--bundles" && os.argc() == 2 {
             let args = ["--beside", "--bundles"]
-            guard run("identity", args[..], b"", "MEO production bundles passed vue.png") && checkPagination("react.png") && checkPagination("vue.png") else {
+            guard run("identity", args[..], b"", "MEO production bundles passed vue3.png") && checkPagination("react.png") && checkPagination("vue.png") && checkPagination("vue3.png") else {
                 return 1
             }
             println("MEO_BUNDLES_OK")
@@ -328,10 +328,13 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--browse" {
             return browse()
         }
+        if os.argv(1) == "--hosted" {
+            return hosted()
+        }
         if os.argv(1) == "--web" {
             return web()
         }
-        eprintln("usage: e2e [--bundles|--web|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--bundles|--hosted|--web|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.
@@ -343,7 +346,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
     let script = ["--mcp-stdio", "--allow-script"]
     let blocked = b"{\"name\":\"new_tab\"}\n"
     let eval = b"{\"name\":\"eval_script\",\"arguments\":{\"code\":\"document.getElementById('status').textContent='Ready for orbit'\"}}\n{\"name\":\"get_page_text\"}\n"
-    guard run("meo", text[..], b"", "Keyboard shortcuts") && run("meo", readonly[..], blocked, "mutation denied") && run("meo", script[..], eval, "Ready for orbit") else {
+    guard run("meo", text[..], b"", "Keyboard shortcuts") && run("meo", readonly[..], blocked, "mutation denied") && run("meo", readonly[..], eval, "script eval denied") && run("meo", script[..], eval, "Ready for orbit") else {
         return 1
     }
     println("PASS terminal output, default mutation denial and opt-in script evaluation")

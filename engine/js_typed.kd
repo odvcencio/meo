@@ -1,0 +1,133 @@
+pkg meo.engine
+
+import meo.protocol
+
+func typedWidth(kind: u8) -> usize {
+    return if kind == JBytes || kind == JSignedBytes {
+        1usize
+    } else if kind == JWords {
+        2usize
+    } else {
+        4usize
+    }
+}
+
+func typedArray(vm: &mut Runtime, kind: u8, source: Value) -> Value {
+    let count = if source.kind == JNumber {
+        source.n as usize
+    } else {
+        sequenceLength(vm, source)
+    }
+    let width = typedWidth(kind)
+    if source.kind == JBuffer {
+        if source.size % width != 0 {
+            return jsFail(vm)
+        }
+        return Value.{ kind: kind, n: source.n, size: source.size / width }
+    }
+    if count > 1048576 || count > (vm.arena.len - vm.used) / width {
+        return jsFail(vm)
+    }
+    let start = vm.used
+    vm.used += count * width
+    let view = Value.{ kind: kind, n: start as i32, size: count }
+    if source.kind == JArray {
+        for i in 0..count {
+            let item = readMember(vm, source.n as usize, num(i as i32))
+            typedWrite(vm, view, i, item.n)
+        }
+    } else if source.kind >= JBytes && source.kind <= JSignedBytes {
+        for i in 0..count {
+            let item = typedRead(vm, source, i)
+            typedWrite(vm, view, i, item.n)
+        }
+    } else {
+        for i in start..vm.used {
+            vm.arena[i] = 0
+        }
+    }
+    return view
+}
+
+func typedRead(vm: &Runtime, view: Value, index: usize) -> Value {
+    if index >= view.size {
+        return Value.{  }
+    }
+    let pos = view.n as usize + index * typedWidth(view.kind)
+    if view.kind == JSignedBytes {
+        return num(vm.arena[pos] as i8 as i32)
+    }
+    if view.kind == JBytes {
+        return num(vm.arena[pos] as i32)
+    }
+    if view.kind == JWords {
+        return num(protocol.GetU16Le(vm.arena[..], pos) as i32)
+    }
+    return num(protocol.GetI32Le(vm.arena[..], pos))
+}
+
+func typedWrite(vm: &mut Runtime, view: Value, index: usize, value: i32) {
+    if index >= view.size {
+        return
+    }
+    let pos = view.n as usize + index * typedWidth(view.kind)
+    if view.kind == JBytes || view.kind == JSignedBytes {
+        vm.arena[pos] = value as u8
+    } else if view.kind == JWords {
+        protocol.PutU16Le(vm.arena[..], pos, value as u16)
+    } else {
+        protocol.PutI32Le(vm.arena[..], pos, value)
+    }
+}
+
+func dataCall(vm: &mut Runtime, view: Value, name: str, args: []Value) -> Value {
+    let write = name.starts_with("set")
+    let index = if write {
+        2usize
+    } else {
+        1usize
+    }
+    if args.len < index || (!write && !name.starts_with("get")) {
+        return jsFail(vm)
+    }
+    let op = name.bytes()[3..].as_str()
+    let size = if op == "Uint8" || op == "Int8" {
+        1usize
+    } else if op == "Uint16" || op == "Int16" {
+        2usize
+    } else if op == "Int32" || op == "Uint32" {
+        4usize
+    } else {
+        0usize
+    }
+    let start = args[0].n as usize
+    if size == 0 || start > view.size || size > view.size - start {
+        return jsFail(vm)
+    }
+    let little = args.len > index && truth(args[index])
+    var n: u32
+    for i in 0..size {
+        let pos = view.n as usize + start + (if little {
+            i
+        } else {
+            size - i - 1
+        }
+        )
+        let shift = (8 * i) as u32
+        if write {
+            vm.arena[pos] = ((args[1].n as u32) >> shift) as u8
+        } else {
+            n |= (vm.arena[pos] as u32) << shift
+        }
+    }
+    if write {
+        return Value.{  }
+    }
+    if op == "Int8" {
+        return num(n as i8 as i32)
+    }
+    if op == "Int16" {
+        return num(n as i16 as i32)
+    }
+    return num(n as i32)
+}

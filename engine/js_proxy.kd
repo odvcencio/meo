@@ -1,0 +1,97 @@
+pkg meo.engine
+
+// Keep the target and handler on the ordinary object graph. A proxy
+// never points into the DOM or exposes the supervisor's capabilities.
+func proxyTarget(vm: &Runtime, input: Value) -> Value {
+    var obj = input
+    for i in 0..32 {
+        if obj.kind != JProxy {
+            return obj
+        }
+        obj = readMember(vm, obj.n as usize, num(0))
+    }
+    return Value.{  }
+}
+
+func jsProxy(vm: &mut Runtime, target: Value, handler: Value) -> Value {
+    if !objectLike(target) || !objectLike(handler) {
+        return jsFail(vm)
+    }
+    let proxy = allocObject(vm, JProxy, 0)
+    if !vm.failed {
+        vm.objects[proxy.n as usize].bound = handler
+        putMember(vm, proxy.n as usize, num(0), target)
+    }
+    return proxy
+}
+
+func proxyAccess(st: &mut ScriptState, doc: &mut Document, proxy: Value, key: Value, val: Value, method: str) -> Value {
+    let vm = &mut st.vm
+    if vm.depth >= callLimit || !tick(st) {
+        return jsFail(vm)
+    }
+    vm.depth += 1
+    defer {
+        vm.depth -= 1
+    }
+    let target = readMember(vm, proxy.n as usize, num(0))
+    let handler = vm.objects[proxy.n as usize].bound
+    let name = jsString(vm, method.bytes())
+    let trap = jsGet(st, doc, handler, name)
+    if trap.kind == JFunction {
+        if method == "set" {
+            let args = [target, key, val, proxy]
+            return invokeJs(st, doc, trap, args[..], handler)
+        }
+        let args = [target, key, proxy]
+        let count = if method == "has" {
+            2usize
+        } else {
+            3usize
+        }
+        return invokeJs(st, doc, trap, args[..count], handler)
+    }
+    if target.kind == JProxy {
+        return proxyAccess(st, doc, target, key, val, method)
+    }
+    if method == "get" {
+        return jsGet(st, doc, target, key)
+    }
+    if method == "has" {
+        return boolean(inheritedSlot(vm, target.n as usize, key) != 0)
+    }
+    jsSet(vm, doc, target, key, val)
+    return boolean(!vm.failed)
+}
+
+func jsReflect(st: &mut ScriptState, doc: &mut Document, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    if args.len == 0 || !objectLike(args[0]) {
+        return jsFail(vm)
+    }
+    let target = args[0]
+    if method == "ownKeys" {
+        return objectKeys(vm, target)
+    }
+    if method == "getPrototypeOf" || method == "defineProperty" {
+        return builtinObject(vm, method, args)
+    }
+    if args.len < 2 {
+        return jsFail(vm)
+    }
+    let key = args[1]
+    if method == "get" {
+        return jsGet(st, doc, target, key)
+    }
+    if method == "set" && args.len >= 3 {
+        if target.kind == JProxy {
+            return proxyAccess(st, doc, target, key, args[2], "set")
+        }
+        jsSet(vm, doc, target, key, args[2])
+        return boolean(!vm.failed)
+    }
+    if method == "has" {
+        return boolean(inheritedSlot(vm, target.n as usize, key) != 0)
+    }
+    return jsFail(vm)
+}

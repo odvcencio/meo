@@ -48,6 +48,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     var smokeFrames: usize
     var mcpAddr: str = ""
     var plan9Addr: str = ""
+    var showScripts = false
     var stdio = false
     var i: usize = 1
     while i < os.argc() {
@@ -72,6 +73,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --allow-local             Permit local navigation")
             println("  --allow-post-origin URL   Permit agent form submissions to this HTTPS origin")
             println("  --allow-mutate            Permit agent input, scrolling and tab controls")
+            println("  --script-stats            Show renderer script counts after navigation")
             println("  --allow-script            Permit agent script evaluation")
             return 0
         } else if a == "--factotum" || a == "--client-origin" || a == "--client-cert" || a == "--client-key" {
@@ -88,6 +90,8 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             } else {
                 identityKey = os.argv(i)
             }
+        } else if a == "--script-stats" {
+            showScripts = true
         } else if a == "--desktop-web" {
             desktopWeb = true
         } else if a == "--dns" && i + 1 < os.argc() {
@@ -288,6 +292,14 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     if !navigate(url.bytes(), &policy, &mut originRes.val, &mut netRes.val, &mut curUrl, &mut curUrlLen) {
         eprintln("Mèo: navigation refused or failed")
         return 1
+    }
+    if showScripts {
+        let r = ipcCall(&mut originRes.val, protocol.OP_SCRIPT_STATS, 0u8, b"", scratch[..])
+        if r.is_none() || r.val.len != 24 {
+            return 1
+        }
+        let data = r.val
+        println("scripts bytes={} largest={} completed={} failed={} steps={} literals={}", protocol.GetU32Le(data, 0), protocol.GetU32Le(data, 4), protocol.GetU32Le(data, 8), protocol.GetU32Le(data, 12), protocol.GetU32Le(data, 16), protocol.GetU32Le(data, 20))
     }
     if dumpA11y {
         let r = ipcCall(&mut originRes.val, protocol.OP_QUERY_A11Y, 1u8, b"", scratch[..])

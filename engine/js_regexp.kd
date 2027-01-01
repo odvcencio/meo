@@ -1,0 +1,292 @@
+pkg meo.engine
+
+// Route matchers use nested alternatives, optional segments, captures and
+// lookahead. Compile a bounded instruction list, then search iteratively.
+// Pattern size, pending alternatives and work per call are independent caps.
+const (
+    RxByte: u8 = 1
+    RxStart: u8 = 2
+    RxEnd: u8 = 3
+    RxSplit: u8 = 4
+    RxSave: u8 = 5
+    RxRestore: u8 = 6
+    RxJump: u8 = 7
+)
+
+struct RxInst {
+    op: u8,
+    arg: usize,
+    next: usize,
+}
+
+struct RxProgram {
+    pattern: []u8,
+    items: [192]RxInst,
+    count: usize,
+    pos: usize,
+    groups: usize,
+    bad: bool,
+}
+
+struct RxState {
+    pc: usize,
+    pos: usize,
+    marks: [32]u32,
+}
+
+func rxEmit(p: &mut RxProgram, op: u8, arg: usize) -> usize {
+    if p.count + 1 >= p.items.len {
+        p.bad = true
+        return 0
+    }
+    p.count += 1
+    p.items[p.count] = RxInst.{ op: op, arg: arg }
+    return p.count
+}
+
+func rxTake(p: &mut RxProgram, c: u8) -> bool {
+    if p.pos >= p.pattern.len || p.pattern[p.pos] != c {
+        return false
+    }
+    p.pos += 1
+    return true
+}
+
+func rxBranch(p: &mut RxProgram, depth: usize) -> usize {
+    if depth >= 12 {
+        p.bad = true
+        return 0
+    }
+    let entry = rxEmit(p, RxJump, 0)
+    var tail = entry
+    while p.pos < p.pattern.len && !p.bad {
+        let c = p.pattern[p.pos]
+        if c == 41 || c == 124 {
+            break
+        }
+        var first: usize
+        var last: usize
+        if rxTake(p, 40) {
+            var start: usize
+            var end: usize
+            var ahead = false
+            if rxTake(p, 63) {
+                ahead = rxTake(p, 61)
+                if !ahead && !rxTake(p, 58) {
+                    p.bad = true
+                    break
+                }
+                if ahead {
+                    start = 20 + depth
+                }
+            } else {
+                p.groups += 1
+                if p.groups > 9 {
+                    p.bad = true
+                    break
+                }
+                start = 2 * p.groups
+                end = start + 1
+            }
+            first = rxEmit(p, if start == 0 {
+                RxJump
+            } else {
+                RxSave
+            }, start)
+            let inner = rxBranch(p, depth + 1)
+            p.items[first].next = inner
+            if !rxTake(p, 41) {
+                p.bad = true
+                break
+            }
+            last = rxEmit(p, if ahead {
+                RxRestore
+            } else if end > 0 {
+                RxSave
+            } else {
+                RxJump
+            }, if ahead {
+                start
+            } else {
+                end
+            })
+            p.items[inner].arg = last
+        } else {
+            let offset = p.pos
+            if c == 94 || c == 36 {
+                p.pos += 1
+                first = rxEmit(p, if c == 94 {
+                    RxStart
+                } else {
+                    RxEnd
+                }, 0)
+            } else {
+                var next = offset
+                let _sample = atomMatches(p.pattern, &mut next, 0)
+                if next <= offset || (c == 91 && p.pattern[next - 1] != 93) {
+                    p.bad = true
+                    break
+                }
+                p.pos = next
+                first = rxEmit(p, RxByte, offset)
+            }
+            last = first
+        }
+        if p.pos < p.pattern.len && !p.bad {
+            let q = p.pattern[p.pos]
+            if q == 42 || q == 43 || q == 63 {
+                p.pos += 1
+                let lazy = rxTake(p, 63)
+                let exit = rxEmit(p, RxJump, 0)
+                let split = rxEmit(p, RxSplit, if lazy {
+                    first
+                } else {
+                    exit
+                })
+                p.items[split].next = if lazy {
+                    exit
+                } else {
+                    first
+                }
+                p.items[last].next = if q == 63 {
+                    exit
+                } else {
+                    split
+                }
+                if q != 43 {
+                    first = split
+                }
+                last = exit
+            }
+        }
+        p.items[tail].next = first
+        tail = last
+    }
+    let done = rxEmit(p, RxJump, 0)
+    p.items[tail].next = done
+    if !p.bad && rxTake(p, 124) {
+        let other = rxBranch(p, depth + 1)
+        let split = rxEmit(p, RxSplit, other)
+        p.items[split].next = p.items[entry].next
+        p.items[entry].next = split
+        p.items[other].arg = done
+    }
+    // The entry is also the handle for its continuation. Carry it in
+    // the last instruction so a parent can patch it after parsing.
+    p.items[done].arg = entry
+    return entry
+}
+
+func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result: &mut RxState) -> bool {
+    var pending: [128]RxState
+    var fuel = 65536usize
+    var offset = start
+    while offset <= src.len {
+        var state = RxState.{ pc: 1, pos: offset }
+        state.marks[0] = (offset + 1) as u32
+        var count: usize
+        while state.pc != 0 {
+            if fuel == 0 || (fuel % 16 == 0 && !tick(st)) {
+                return false
+            }
+            fuel -= 1
+            let op = p.items[state.pc]
+            state.pc = op.next
+            var ok = true
+            if op.op == RxByte {
+                var cursor = op.arg
+                ok = state.pos < src.len && atomMatches(p.pattern, &mut cursor, src[state.pos])
+                if ok {
+                    state.pos += 1
+                }
+            } else if op.op == RxStart {
+                ok = state.pos == 0
+            } else if op.op == RxEnd {
+                ok = state.pos == src.len
+            } else if op.op == RxSave {
+                state.marks[op.arg] = (state.pos + 1) as u32
+            } else if op.op == RxRestore {
+                state.pos = state.marks[op.arg] as usize - 1
+            } else if op.op == RxSplit {
+                if count == pending.len {
+                    return false
+                }
+                pending[count] = state
+                pending[count].pc = op.arg
+                count += 1
+            } else if op.op == RxJump && op.next == 0 && op.arg != 0 {
+                state.pc = p.items[op.arg].arg
+            }
+            if !ok {
+                if count == 0 {
+                    break
+                }
+                count -= 1
+                state = pending[count]
+            } else if state.pc == 0 {
+                state.marks[1] = (state.pos + 1) as u32
+                * result = state
+                return true
+            }
+        }
+        offset += 1
+    }
+    return false
+}
+
+func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Value {
+    let vm = &mut st.vm
+    let data = if input.kind == JString {
+        input
+    } else {
+        jsString(vm, jsText(vm, input))
+    }
+    let src = rawValue(vm, data)
+    let pattern = rawValue(vm, rx)
+    var state: RxState
+    var p = RxProgram.{ pattern: pattern }
+    var start: usize
+    var fields: Value
+    var key: Value
+    if rx.globalMatch {
+        fields = nativeProperties(vm, rx)
+        key = jsString(vm, b"lastIndex")
+        let prev = readMember(vm, fields.n as usize, key)
+        if prev.kind == JNumber && prev.n > 0 {
+            start = prev.n as usize
+        }
+    }
+    if pattern.len > 512 {
+        return jsFail(vm)
+    }
+    let _entry = rxBranch(&mut p, 0)
+    let hit = !p.bad && p.pos == pattern.len && rxFind(st, &p, src, start, &mut state)
+    if rx.globalMatch {
+        putMember(vm, fields.n as usize, key, num(if hit {
+            state.pos as i32
+        } else {
+            0i32
+        }))
+    }
+    if test {
+        return boolean(hit)
+    }
+    if !hit {
+        return Value.{ kind: JNull }
+    }
+    let list = allocObject(vm, JArray, 0)
+    for i in 0..p.groups + 1 {
+        let lo = state.marks[i * 2]
+        let hi = state.marks[i * 2 + 1]
+        if lo == 0 || hi < lo {
+            jsPush(vm, list, Value.{  })
+        } else {
+            jsPush(vm, list, Value.{ kind: JString, n: data.n + lo as i32 - 1, size: (hi - lo) as usize })
+        }
+    }
+    let index = jsString(vm, b"index")
+    putMember(vm, list.n as usize, index, num(state.marks[0] as i32 - 1))
+    let name = jsString(vm, b"input")
+    putMember(vm, list.n as usize, name, data)
+    return list
+}

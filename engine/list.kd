@@ -19,8 +19,27 @@ func createElement(doc: &mut Document, st: &mut ScriptState, s: &mut Scanner, na
     return node >= 0 && bind(st, name, ELEMENT, node as i64, b"")
 }
 
+func inertElement(tag: []u8) -> bool {
+    let tags = ["g", "line", "circle", "polyline", "polygon", "rect", "ellipse", "defs", "use", "img", "title", "script", "template", "link", "input", "form", "label", "select", "option", "textarea", "table", "tbody", "thead", "tr", "th", "td", "br", "i", "b", "code", "pre", "footer", "aside", "details", "summary", "fieldset", "legend", "figure", "blockquote", "canvas", "h4", "h5", "h6", "progress", "time", "output", "dl", "dt", "dd", "hr", "svg", "path"]
+    for i in 0..tags.len {
+        if text.Equal(tag, tags[i].bytes()) {
+            return true
+        }
+    }
+    return false
+}
+
 func makePassive(doc: &mut Document, tag: []u8) -> i32 {
-    if !passiveTag(tag) || doc.node_count >= doc.nodes.len {
+    if !passiveTag(tag) {
+        return -1
+    }
+    return makeInert(doc, tag)
+}
+
+// Browser-created nodes cannot enqueue network resources or scripts.
+// Managed patches and the small template evaluator keep their own tag list.
+func makeInert(doc: &mut Document, tag: []u8) -> i32 {
+    if (!passiveTag(tag) && !inertElement(tag)) || doc.node_count >= doc.nodes.len {
         return -1
     }
     let idx = doc.node_count
@@ -29,7 +48,7 @@ func makePassive(doc: &mut Document, tag: []u8) -> i32 {
     if !poolAdd(doc, tag, &mut off, &mut n) {
         return -1
     }
-    doc.nodes[idx] = DomNode.{ kind: NODE_ELEM, parent: -1, first_attr: -1, first_child: -1, last_child: -1, next_sibling: -1, tag_off: off, tag_len: n, display: DISP_BLOCK, font_scale: 1 }
+    doc.nodes[idx] = DomNode.{ inertResource: true, kind: NODE_ELEM, parent: -1, first_attr: -1, first_child: -1, last_child: -1, next_sibling: -1, tag_off: off, tag_len: n, display: DISP_BLOCK, font_scale: 1 }
     doc.node_count += 1
     return idx as i32
 }

@@ -19,6 +19,23 @@ func linkJs(vm: &mut Runtime, module: usize, dep: usize, remote: []u8, local: []
     if dst == 0 || vm.failed || findMember(vm, dst, key) != 0 {
         return false
     }
+    if vm.exported[dep] != 0 {
+        let alias = jsString(vm, if remote.len == 0 {
+            b"default"
+        } else {
+            remote
+        })
+        let target = readMember(vm, vm.exported[dep], alias)
+        if target.kind == JNumber && target.n > 0 {
+            putMember(vm, dst, key, Value.{  })
+            let slot = findMember(vm, dst, key)
+            if slot == 0 {
+                return false
+            }
+            vm.props[slot].imported = target.n as usize
+            return true
+        }
+    }
     var i = vm.objects[vm.scopes[dep]].head
     while i != 0 {
         let entry = &vm.props[i]
@@ -36,13 +53,13 @@ func linkJs(vm: &mut Runtime, module: usize, dep: usize, remote: []u8, local: []
     return false
 }
 
-func startJsModule(st: &mut ScriptState, doc: &mut Document, module: usize, source: []u8) -> Value {
+func startJsModule(st: &mut ScriptState, doc: &mut Document, module: usize, source: []u8, base: usize) -> Value {
     let vm = &mut st.vm
     vm.failed = false
     vm.returning = false
     vm.paused = false
     let local = moduleScope(vm, module)
-    let root = compileJs(vm, source)
+    let root = compileStored(vm, source, base)
     if local == 0 || (root == 0 && text.TrimAscii(source).len > 0) {
         return Value.{  }
     }

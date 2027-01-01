@@ -59,7 +59,9 @@ func copyMarkup(doc: &mut Document, parent: i32, src: &Document, root: i32, dept
                 break
             }
         }
-        if !keep {
+        let template = doc.nodes[parent as usize].inertResource && text.Equal(NodeTag(doc, parent), b"template")
+        let vector = (template && text.Equal(tag, b"svg")) || (doc.nodes[parent as usize].svgElement && (text.Equal(tag, b"g") || text.Equal(tag, b"path") || text.Equal(tag, b"circle") || text.Equal(tag, b"rect")))
+        if !keep && !vector {
             if text.Equal(tag, b"a") && !copyMarkup(doc, parent, src, idx, depth) {
                 return false
             }
@@ -74,6 +76,8 @@ func copyMarkup(doc: &mut Document, parent: i32, src: &Document, root: i32, dept
         if !poolAdd(doc, tag, &mut off, &mut len) {
             return false
         }
+        doc.nodes[child as usize].inertResource = true
+        doc.nodes[child as usize].svgElement = vector
         doc.nodes[child as usize].tag_off = off
         doc.nodes[child as usize].tag_len = len
         let attrs = ["title", "aria-label", "lang", "dir"]

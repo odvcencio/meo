@@ -92,9 +92,42 @@ fetch("/react.json").then(r => r.json()).then(react => {
 });
 """
 
-var vendor: [7][132000]u8
+const vue3Scripts = """
+<script src="/vue.runtime.global.prod.js"></script>
+<script src="/catalog.js"></script></body>
+"""
 
-var sizes: [7]usize
+const vue3Reader = """
+fetch("/react.json").then(r => r.json()).then(react => {
+    fetch("/vue.json").then(r => r.json()).then(vue => {
+        const packages = [react, vue];
+        const h = Vue.h;
+        const page = Vue.ref(0);
+        function link(label, n, active) {
+            return h("li", {class: active ? "active" : ""},
+                [h("a", {onClick: () => {page.value = n}}, label)]);
+        }
+        Vue.createApp({
+            render: function() {
+                const pkg = packages[page.value];
+                return h("section", [
+                    h("h2", pkg.name + "  /  " + pkg.version),
+                    h("p", pkg.description),
+                    h("p", pkg.license + " license   /   " + pkg.dist.fileCount + " files"),
+                    h("ul", [link("Back", 0, false), link("1", 0, page.value === 0),
+                             link("2", 1, page.value === 1), link("Next", 1, false)])
+                ]);
+            }
+        }).mount("#app");
+    });
+});
+"""
+
+var vendor: [8][132000]u8
+
+var sizes: [8]usize
+
+var usingThree: bool
 
 var usingVue: bool
 
@@ -105,7 +138,10 @@ func bundleResponse(fd: i32, request: []u8, index: usize) uses /net:rw, /clock:r
     var mime = "application/javascript"
     let react = ["", "react.production.min.js", "react-dom.production.min.js", "react-paginate@8.3.0.js", "catalog.js", "react.json", "vue.json"]
     let vue = ["", "vue.runtime.min.js", "vuejs-paginate@2.1.0.js", "catalog.js", "react.json", "vue.json"]
-    let name = if usingVue {
+    let three = ["", "vue.runtime.global.prod.js", "catalog.js", "react.json", "vue.json"]
+    let name = if usingThree {
+        three[index]
+    } else if usingVue {
         vue[index]
     } else {
         react[index]
@@ -113,7 +149,9 @@ func bundleResponse(fd: i32, request: []u8, index: usize) uses /net:rw, /clock:r
     let prefix = format(path[..], "GET /{} HTTP/1.1\r\n", name) ?? ""
     assert(prefix.len > 0 && request.as_str().starts_with(prefix))
     if index == 0 {
-        let html = format(buf[..], "{}{}", catalog, if usingVue {
+        let html = format(buf[..], "{}{}", catalog, if usingThree {
+            vue3Scripts
+        } else if usingVue {
             vueScripts
         } else {
             reactScripts
@@ -121,7 +159,9 @@ func bundleResponse(fd: i32, request: []u8, index: usize) uses /net:rw, /clock:r
         body = html.bytes()
         mime = "text/html"
     } else if name == "catalog.js" {
-        body = if usingVue {
+        body = if usingThree {
+            vue3Reader.bytes()
+        } else if usingVue {
             vueReader.bytes()
         } else {
             reactReader.bytes()
@@ -129,7 +169,10 @@ func bundleResponse(fd: i32, request: []u8, index: usize) uses /net:rw, /clock:r
     } else {
         let reactAssets = [0usize, 0, 1, 2, 0, 5, 6]
         let vueAssets = [0usize, 3, 4, 0, 5, 6]
-        let i = if usingVue {
+        let threeAssets = [0usize, 7, 0, 5, 6]
+        let i = if usingThree {
+            threeAssets[index]
+        } else if usingVue {
             vueAssets[index]
         } else {
             reactAssets[index]
@@ -166,9 +209,12 @@ func bundleSignatures(n: usize) uses /net:rw, /clock:ro {
     }
 }
 
-func bundleBrowser(vue: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /io/stdout:wo {
-    usingVue = vue
-    let capture = if vue {
+func bundleBrowser(mode: u8) uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /io/stdout:wo {
+    usingThree = mode == 3
+    usingVue = mode == 2
+    let capture = if usingThree {
+        "vue3.png"
+    } else if usingVue {
         "vue.png"
     } else {
         "react.png"
@@ -186,7 +232,9 @@ func bundleBrowser(vue: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /io
     assert(pid.err == 0)
     defer proc.cell_pipe_close(reader)
     assert(proc.cell_pipe_write(writer, b"{\"name\":\"get_a11y_tree\"}\n").err == 0)
-    let count = if vue {
+    let count = if usingThree {
+        5usize
+    } else if usingVue {
         6usize
     } else {
         7usize
@@ -201,7 +249,13 @@ func bundleBrowser(vue: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /io
     var treeSize = n
     for step in 0..5 {
         let forward = step % 2 == 0
-        let label = if forward {
+        let label = if mode == 0 {
+            if forward {
+                "\",\"role\":\"button\",\"name\":\"Next page\""
+            } else {
+                "\",\"role\":\"button\",\"name\":\"Previous page\""
+            }
+        } else if forward {
             "\",\"role\":\"link\",\"name\":\"Next\""
         } else {
             "\",\"role\":\"link\",\"name\":\"Back\""
@@ -254,19 +308,20 @@ func bundleBrowser(vue: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /io
 
 @budget(threads = 3)
 func bundleTests() uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /fs:ro, /io/stdout:wo {
-    let names = ["react.production.min.js", "react-dom.production.min.js", "react-paginate@8.3.0.js", "vue.runtime.min.js", "vuejs-paginate@2.1.0.js", "react.json", "vue.json"]
-    let hashes = ["d949f1c3687aedadcedac85261865f29b17cd273997e7f6b2bfc53b2f9d4c4dd", "35f4f974f4b2bcd44da73963347f8952e341f83909e4498227d4e26b98f66f0d", "00a966c0563f5a91c046c622e5accab3e80d0bc319ae7bff7e2ade27bd8b1291", "c403020f02111ef6dde6088c72e4baf584adb5b408a562bef1413e1f53e0b899", "21674287d3ebe9c47528fa8e3d4bb4ebe0596101528bbb264a05983e8f3b2004"]
+    let names = ["react.production.min.js", "react-dom.production.min.js", "react-paginate@8.3.0.js", "vue.runtime.min.js", "vuejs-paginate@2.1.0.js", "react.json", "vue.json", "vue.runtime.global.prod.js"]
+    let hashes = ["d949f1c3687aedadcedac85261865f29b17cd273997e7f6b2bfc53b2f9d4c4dd", "35f4f974f4b2bcd44da73963347f8952e341f83909e4498227d4e26b98f66f0d", "00a966c0563f5a91c046c622e5accab3e80d0bc319ae7bff7e2ade27bd8b1291", "c403020f02111ef6dde6088c72e4baf584adb5b408a562bef1413e1f53e0b899", "21674287d3ebe9c47528fa8e3d4bb4ebe0596101528bbb264a05983e8f3b2004", "", "", "c30803c46b41d8bbd0ff02e4a790a06a5e3d7a39f72df3cf380389926044cbd4"]
     for i in 0..names.len {
         let read = files.ReadFileAll(names[i], vendor[i][..])
         assert(read.err == 0 && read.val > 0 && read.val < vendor[i].len)
         sizes[i] = read.val
-        if i < hashes.len {
+        if hashes[i].len > 0 {
             var digest: [32]u8
             var encoded: [64]u8
             assert(crypto.Sha256Into(vendor[i][..read.val], digest[..]))
             assert(hex.Encode(digest[..], encoded[..]).err == 0 && encoded[..].as_str() == hashes[i])
         }
     }
-    bundleBrowser(false)
-    bundleBrowser(true)
+    bundleBrowser(0)
+    bundleBrowser(2)
+    bundleBrowser(3)
 }

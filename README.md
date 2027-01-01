@@ -128,13 +128,13 @@ The default policy lets agents inspect the page and call `navigate`. Use `--allo
 
 ## Load styles, images and scripts
 
-Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. Mèo accepts identity and gzip responses and limits decoded documents to 480 KiB. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 1 MiB of response bodies. Mèo stops starting requests after 15 seconds.
+Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. Mèo accepts identity and gzip responses and limits decoded documents to 480 KiB. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 8 MiB of response bodies. Mèo stops starting requests after 15 seconds.
 
 - Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries.
 - Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations, axis-aligned scaling and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
 - Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
-- Mèo compiles classic scripts and ordinary modules to a reusable syntax tree in the renderer cell. Functions can close over local state. Use objects, arrays, integer arithmetic, template strings, conditionals and loops. The interpreter accepts classic scripts up to 256 KiB. For scripts over 4 KiB it compiles function bodies on first call. Each load or input action has a budget of 150,000 steps. A page has room for 28,671 syntax nodes, 6,143 objects including scopes, 20,479 properties and 64 pending jobs. Between input events Mèo can reclaim unused objects from idle classic scripts. Compiled code and source bytes stay with the page.
-- Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules of 32 KiB each. Cycles and dynamic imports are unsupported.
+- Mèo runs page JavaScript in the renderer cell. External classic scripts and modules can each be up to 6 MiB. For scripts over 4 KiB the interpreter compiles function bodies on first call. Each load or input action has a budget of 150,000 steps, or 10 million once the page loads a script over 256 KiB. The renderer reserves 16 MiB for source and strings, 262,143 syntax nodes, 131,071 objects including scopes, 524,287 properties and 64 pending jobs.
+- Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules per page. Cycles and dynamic imports are unsupported.
 
 ### Fetch data after a click
 
@@ -154,7 +154,7 @@ Use `DOMContentLoaded`, `click` and `input` listeners, bubbling, `preventDefault
 
 Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search and single-select controls and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
 
-The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch`, `finally`, `Promise.all`, `Promise.allSettled` and `Promise.race`. Microtasks run before the next request. Mèo can send two independent script GETs through separate network cells. Each counts against the request budget. Mèo delivers their replies to JavaScript in request order, so a slow first response can delay the second. Factotum sessions use one broker. Timers support delays of 0–100 ms. The browser waits for this work before completing the action.
+The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Use `new Promise` for callbacks. Promise chains support `then`, `catch`, `finally`, `Promise.all`, `Promise.allSettled` and `Promise.race`. Microtasks run before the next request. Mèo can send two independent script GETs through separate network cells. Each counts against the request budget. Mèo delivers their replies to JavaScript in request order, so a slow first response can delay the second. Factotum sessions use one broker. Mèo clamps timer delays to 0–100 ms. The browser waits for this work before completing the action.
 
 ### Keep site preferences
 
@@ -236,7 +236,11 @@ For direct calls, `document.applyPatch(frame)` returns a boolean and leaves revi
 
 ### Load React or Vue from a script tag
 
-Serve the production scripts from the same origin as your HTML. The [package reader test](#exercise-production-javascript-bundles) uses React and React DOM 18.3.1 with React Paginate 8.3.0, and Vue 2.7.16 with Vuejs Paginate 2.1.0. Both use the framework’s own renderer. Mèo supports a subset of the JavaScript these packages use, including constructors, prototype methods, accessors, bound callbacks and DOM updates. Large bundles, dynamic code generation, Vue 3’s proxy-based reactivity and JSX compilation are outside this subset.
+Serve production JavaScript from the same origin as your HTML. The [package readers](#exercise-production-javascript-bundles) use React and React DOM 18.3.1 with React Paginate 8.3.0, Vue 2.7.16 with Vuejs Paginate 2.1.0, and Vue 3.5.13 with reactive pagination. These scripts use their own renderers. Mèo supports a subset of classes, proxies, typed arrays, regular expressions, DOM mutations and event handlers. Precompile JSX and Vue templates before shipping them.
+
+The renderer accepts direct `eval` calls with a single string literal for bundles that embed module factories. It interprets those literals in the same cell and charges them to the same page budget. It refuses computed source strings. Scripts inserted through DOM operations stay inert. Agent script requests require `--allow-script` and go through the renderer cell too.
+
+Use `--script-stats` to print the total script bytes, largest script, completed and failed top-level scripts, interpreter steps and literal evaluations after the first navigation. These counters do not track errors an app catches or failures in later event handlers.
 
 ### Try built-in component imports
 
@@ -339,22 +343,23 @@ The live clients type through 9P, click through MCP and compare the two views of
 
 ### Exercise production JavaScript bundles
 
-In an extracted test directory, download these five published scripts and two npm package records. The test checks the scripts against pinned SHA-256 digests before serving them. On Windows, use `curl.exe` and run `.\e2e.exe --bundles`.
+In an extracted test directory, download these six published scripts and two npm package records. The test checks the scripts against pinned SHA-256 digests before serving them. On Windows, use `curl.exe` and run `.\e2e.exe --bundles`.
 
 ```sh
 curl -fsSL https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js -o react.production.min.js
 curl -fsSL https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js -o react-dom.production.min.js
 curl -fsSL https://cdn.jsdelivr.net/npm/react-paginate@8.3.0/dist/react-paginate.js -o react-paginate@8.3.0.js
 curl -fsSL https://cdn.jsdelivr.net/npm/vue@2.7.16/dist/vue.runtime.min.js -o vue.runtime.min.js
+curl -fsSL https://cdn.jsdelivr.net/npm/vue@3.5.13/dist/vue.runtime.global.prod.js -o vue.runtime.global.prod.js
 curl -fsSL https://cdn.jsdelivr.net/npm/vuejs-paginate@2.1.0/dist/index.js -o vuejs-paginate@2.1.0.js
 curl -fsSL https://registry.npmjs.org/react/18.3.1 -o react.json
 curl -fsSL https://registry.npmjs.org/vue/2.7.16 -o vue.json
 ./e2e --bundles
 ```
 
-The [package readers](tests/identity/bundles.kd) run on a local HTTPS origin with a disposable Factotum identity. Each reader loads its production runtime, pagination component and application script through the network cell. The script fetches both records and mounts the component. The test follows **Next** and **Back** five times through the accessibility tree and checks the description and file count after every click. The runner checks that the highlight moved to page two in both GPU captures, `react.png` and `vue.png`. Look for `MEO_BUNDLES_OK`.
+The [package readers](tests/identity/bundles.kd) run on a local HTTPS origin with a disposable Factotum identity. Each reader loads its scripts through the network cell. The script fetches both records and mounts the component. The test follows **Next** and **Back** five times through the accessibility tree and checks the description and file count after every click. The runner checks that the highlight moved to page two in the three GPU captures, `react.png`, `vue3.png` and `vue.png`. Look for `MEO_BUNDLES_OK`.
 
-This exercises the published renderers and pagination components with local application code. It does not test a hosted React or Vue site. The public browsing checks below cover separate workflows.
+The [hosted app check](#test-live-https-browsing) uses the sites’ own HTML, styles and scripts.
 
 ### Verify a physical Linux console
 
@@ -368,17 +373,21 @@ Follow the instructions in the bottom bar within 90 seconds. Move the pointer, c
 
 ### Test live HTTPS browsing
 
-Run these optional checks in the extracted test directory. Together they contact six public sites. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
+Run these optional checks in the extracted test directory. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
 
 ```sh
+./e2e --hosted
 ./e2e --browse
 ./e2e --web
 ```
 
 ```powershell
+.\e2e.exe --hosted --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --browse --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
+
+The `--hosted` check opens [HN Search](https://hn.algolia.com/) and [Vue SFC Playground](https://play.vuejs.org/) with agent script evaluation disabled. It requires a script of at least 2 MiB on HN Search and 5 MiB on Vue Playground. It checks the search controls, follows **Help** and **About**, switches **SSR** on and **AutoSave** off, and checks the resulting content and GPU captures (`about.png` and `toggle.png`). Look for `MEO_HOSTED_OK`. This covers React navigation and Vue reactivity. HN Search’s cross-origin search requests, the full playground editor and its preview remain unsupported.
 
 The `--browse` check searches [docs.rs](https://docs.rs/) for `serde`, follows the result and verifies the documentation. It then opens [Mèo on GitHub](https://github.com/odvcencio/meo), clicks **Skip to content** and jumps to the README heading. On [Alpine](https://alpinejs.dev/start-here), the check opens and closes the site navigation and verifies two updates to a bound counter. On [HN Search](https://hn.algolia.com/), a separate session uses `--allow-script` to fetch two live stories, check the titles and verify storage across tabs. The check exercises the public JSON API independently of the site's bundled search UI. It saves `serde.png`, `github.png`, `alpine.png` and `stories.png` and prints `MEO_BROWSE_OK`.
 

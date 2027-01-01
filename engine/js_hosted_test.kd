@@ -1,0 +1,169 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "literal source evaluation is off in a standalone engine" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    assert(!runClassic(&mut st, &mut doc, b"eval('console.log(1)')"))
+    assert(st.console_len == 0 && st.vm.literals == 0 && st.vm.rejected == 1)
+}
+
+test "production module keeps lazy callbacks after the resource frame is reused" {
+    var st: ScriptState
+    var doc: Document
+    var load: PageLoad
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<button>Run</button><script type='module' src='/controls.js'></script>")
+    BeginLoad(&mut load, b"https://example.org/app/")
+    var request: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, request[..]) > 0)
+    var data: [40000]u8
+    let n = text.Put(data[..], 0, b"export const label='ready'; document.querySelector('button').addEventListener('click',()=>{console.log(label);location.href='/next'});")
+    for i in n..data.len {
+        data[i] = 32
+    }
+    assert(Advance(&mut load, &mut doc, &mut st, data[..], false, request[..]) == 0)
+    assert(st.vm.completed == 1 && st.vm.rejected == 0)
+    assert(st.vm.largest == data.len && st.vm.scriptBytes == data.len)
+    for i in 0..n {
+        data[i] = 0
+    }
+    assert(runClassic(&mut st, &mut doc, b"location.href='/without-activation'"))
+    assert(st.vm.locationChange.kind == JUndefined)
+    assert(Dispatch(&mut st, &mut doc, 1, true))
+    assert(st.console_buf[..st.console_len].as_str() == "ready\n")
+    assert(rawValue(&st.vm, st.vm.locationChange).as_str() == "https://example.org/next")
+    assert(!st.vm.userActivation)
+}
+
+test "app-created scripts stay inert and active URL schemes are refused" {
+    var st: ScriptState
+    var doc: Document
+    var load: PageLoad
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<body><main></main><script>let s=document.createElement('script');s.src='/extra.js';s.textContent='console.log(1)';document.querySelector('main').appendChild(s);</script></body>")
+    BeginLoad(&mut load, b"https://example.org/")
+    var request: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, request[..]) == 0)
+    assert(st.vm.completed == 1 && st.vm.rejected == 0 && st.console_len == 0)
+    assert(runClassic(&mut st, &mut doc, b"let a=document.createElement('a');a.href='../read'"))
+    assert(!runClassic(&mut st, &mut doc, b"a.href='javascript:console.log(2)'"))
+    assert(st.console_len == 0)
+}
+
+test "class accessors, destructuring, symbols and regex captures" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let code = """
+    class Base { get total(){return this.amount+1} }
+    class Sale extends Base { amount=3 }
+    let sale=new Sale();
+    let sum=0; for (let [name,n] of Object.entries({a:2,b:4})) sum+=n;
+    let match=/^pkg-([0-9]+)$/.exec('pkg-42');
+    console.log(sale.total,sum,match[1],Symbol.for('a')===Symbol.for('a'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "4 6 42 true\n")
+}
+
+test "proxy writes through array methods notify observers and share typed array data" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let code = """
+    let seen=0;
+    const arr=new Proxy([], {set(t,k,v){seen++;return Reflect.set(t,k,v)}});
+    Array.prototype.push.apply(arr,[4,8]);
+    let bytes=new Uint8Array(4);
+    let view=new Uint16Array(bytes.buffer);
+    view[0]=513;
+    console.log(arr[0],arr[1],arr.length,seen>0,bytes[0],bytes[1]);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "4 8 2 true 1 2\n")
+}
+
+test "settled modules do not spend the stylesheet budget on timers" {
+    var doc: Document
+    var st: ScriptState
+    var load: PageLoad
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<script type='module'>setTimeout(()=>console.log('later'),5)</script><link rel='stylesheet' href='/main.css'>")
+    BeginLoad(&mut load, b"https://example.org/")
+    var out: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) > 0 && out[0] == protocol.STYLE)
+    assert(Advance(&mut load, &mut doc, &mut st, b"body{color:red}", false, out[..]) == 2 && out[0] == protocol.TIMER)
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
+    assert(st.console_buf[..st.console_len].as_str() == "later\n" && doc.sheetBytes > 0)
+}
+
+test "promise executors follow pending promises once and deliver bound reactions" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let code = """
+    let send;
+    const a=new Promise(ok=>{send=ok});
+    const b=new Promise((ok,no)=>{ok(a);no('too late')});
+    b.then(function(label,n){console.log(label,n)}.bind(null,'got'));
+    const c=new Promise((ok,no)=>{throw 'bad'});
+    c.catch(reason=>console.log(reason));
+    Promise.resolve(7).then(send);
+    console.log('scheduled');
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "scheduled\nbad\ngot 7\n")
+}
+
+test "unbound Math helpers preserve safe integer limits for iterable lengths" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let code = """
+    const min=Math.min, max=Math.max;
+    function toLength(v){return v>0 ? min(Math.trunc(v),0x1FFFFFFFFFFFFF) : 0}
+    console.log(toLength(12),max(-2,7),0x1fffffffffffff);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "12 7 9007199254740991\n")
+}
+
+test "super methods and inherited getters use the derived receiver" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let code = """
+    class A { get label(){return this.id} next(n){this.id+=n} static who(){return this.kind} }
+    class B extends A { id=4; static kind='B'; next(n){super.next(n);return super.label} static who(){return super.who()} }
+    const x=new B();
+    console.log(x.next(3),x.label,B.who());
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "7 7 B\n")
+}
+
+test "positioned menus can measure viewport bounds during mounting" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<main><button id='b'>Search</button></main>")
+    st.vm.scrollY = 12
+    let code = """
+    const b=document.getElementById('b');
+    const r=b.getBoundingClientRect();
+    const detached=document.createElement('div').getBoundingClientRect();
+    console.log(r.width>0,r.bottom-r.top===r.height,r.x===r.left,r.y,detached.width);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let idx = FindById(&doc, b"b")
+    assert(idx > 0 && doc.nodes[idx as usize].lh > 0)
+    var buf: [64]u8
+    let expected = format(buf[..], "true true true {} 0\n", doc.nodes[idx as usize].ly - 12) ?? ""
+    assert(st.console_buf[..st.console_len].as_str() == expected)
+}

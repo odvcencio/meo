@@ -312,6 +312,22 @@ func testIsolation() -> i32 uses /fs:rw, /proc:exec, /env:ro, /rand:ro, /io/stdo
         eprintln("ISOLATION FAIL: OP_QUERY_A11Y missing expected content")
         return 1
     }
+    // Webpack's literal factories can see page bindings, never a host runtime.
+    tx[4] = 5u8 // OP_EVAL_SCRIPT
+    let scriptEnd = text.Put(tx[..], 8, b"eval(\"console.log(typeof process,typeof require,typeof Deno,typeof fetch)\")")
+    assert(cell.WriteFrame(h.val.stdin_w, tx[..scriptEnd], 4096).err == 0)
+    let evaluated = cell.ReadFrame(h.val.stdout_r, rx[..], 4096)
+    assert(evaluated.err == 0 && evaluated.val >= 8 && rx[4] == 128)
+    qtx[4] = 16u8 // OP_QUERY_CONSOLE
+    qtx[5] = 0u8
+    assert(cell.WriteFrame(h.val.stdin_w, qtx[..], 4096).err == 0)
+    let messages = cell.ReadFrame(h.val.stdout_r, rx[..], 4096)
+    assert(messages.err == 0 && messages.val >= 8 && rx[4] == 128)
+    assert(str.contains(rx[8..messages.val].as_str(), "undefined undefined undefined function"))
+    let dynamicEnd = text.Put(tx[..], 8, b"const code='console.log(123)';eval(code)")
+    assert(cell.WriteFrame(h.val.stdin_w, tx[..dynamicEnd], 4096).err == 0)
+    let denied = cell.ReadFrame(h.val.stdout_r, rx[..], 4096)
+    assert(denied.err == 0 && denied.val >= 8 && rx[4] == 129)
     cell.Close(&mut h.val)
     println("PASS sealed meo-origin spawned and completed IPC round trip under empty CLONE_NEWNET + empty tmpfs + Landlock v3")
     // 2. Tampered meo-origin copy must be refused fail-closed by dist/meo with exit 71.

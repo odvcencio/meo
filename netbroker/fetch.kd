@@ -123,6 +123,10 @@ func headerContainsCI(hdrVal: []u8, needle: []u8) -> bool {
     return false
 }
 
+// Each broker owns a single connection at a time. The wire image is
+// separate from both the decoded body and the chunked gzip buffer.
+var wire: [protocol.SCRIPT_WIRE]u8
+
 func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
     *next_url_len = 0
     * body_len = 0
@@ -169,12 +173,19 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
         }
         sent += w.val
     }
-    var raw: [524288]u8
+    let raw = if config.resource == protocol.SCRIPT {
+        wire[..]
+    } else {
+        wire[..524288]
+    }
     var total: usize
     var sawEof = false
     var expected: usize
     var headerDone = false
     while total < raw.len {
+        if !headerDone && total >= 65536 {
+            fail protocol.PolicyErr.BadUrl
+        }
         var count: usize
         if encrypted {
             let r = tls.Read(&mut conn, fd, raw[total..raw.len])
@@ -267,7 +278,7 @@ func DecodeLocalResponse(raw: []u8, eof: bool, mut body: []mut u8) -> ?[]u8 {
 
 // The broker handles one reply at a time. Only chunked gzip needs a
 // separate buffer to remove the chunk framing before decompression.
-var compressed: [524288]u8
+var compressed: [protocol.SCRIPT_WIRE]u8
 
 func inflate(data: []u8, mut out: []mut u8) -> usize ! protocol.PolicyErr {
     var z: flate.Reader

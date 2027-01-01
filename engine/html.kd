@@ -25,6 +25,8 @@ struct Attr {
 }
 
 struct DomNode {
+    inertResource: bool,
+    svgElement: bool,
     kind: u8,
     parent: i32,
     first_child: i32,
@@ -193,6 +195,17 @@ func numericEntity(src: []u8, mut out: []mut u8, used: &mut usize) -> usize {
         cp = 0xfffd
     }
     * used = i
+    return encodeScalar(cp, out)
+}
+
+func encodeScalar(point: i32, mut out: []mut u8) -> usize {
+    if out.len == 0 || point < 0 || point > 0x10ffff {
+        return 0
+    }
+    var cp = point
+    if cp >= 0xd800 && cp <= 0xdfff {
+        cp = 0xfffd
+    }
     if cp < 128 {
         out[0] = cp as u8
         return 1

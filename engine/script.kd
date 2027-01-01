@@ -213,14 +213,18 @@ func quoted(s: &mut Scanner, mut buf: []mut u8) -> ?usize {
     }
     let q = s.src[s.pos]
     s.pos += 1
+    return stringBytes(s, buf, q)
+}
+
+func stringBytes(s: &mut Scanner, mut buf: []mut u8, q: u8) -> ?usize {
     var n: usize
     while s.pos < s.src.len {
         var c = s.src[s.pos]
         s.pos += 1
-        if c == q {
+        if q != 0 && c == q {
             return some(n)
         }
-        if n >= buf.len || c == 10u8 {
+        if n >= buf.len || (q != 0 && c == 10u8) {
             return none
         }
         if c == 92u8 {
@@ -229,12 +233,58 @@ func quoted(s: &mut Scanner, mut buf: []mut u8) -> ?usize {
             }
             c = s.src[s.pos]
             s.pos += 1
+            if c == 117 || c == 120 {
+                let digits = if c == 117 {
+                    4usize
+                } else {
+                    2usize
+                }
+                if digits > s.src.len - s.pos {
+                    return none
+                }
+                var point: i32
+                for i in 0..digits {
+                    let d = hexNibble(s.src[s.pos + i])
+                    if d < 0 {
+                        return none
+                    }
+                    point = point * 16 + d
+                }
+                s.pos += digits
+                if point >= 0xd800 && point <= 0xdbff && s.src.len - s.pos >= 6 && s.src[s.pos] == 92 && s.src[s.pos + 1] == 117 {
+                    var low: i32
+                    for i in 2..6 {
+                        let d = hexNibble(s.src[s.pos + i])
+                        if d < 0 {
+                            return none
+                        }
+                        low = low * 16 + d
+                    }
+                    if low >= 0xdc00 && low <= 0xdfff {
+                        point = 65536 + (point - 0xd800) * 1024 + low - 0xdc00
+                        s.pos += 6
+                    }
+                }
+                let count = encodeScalar(point, buf[n..])
+                if count == 0 {
+                    return none
+                }
+                n += count
+                continue
+            }
             if c == 110u8 {
                 c = 10u8
+            } else if c == 116u8 {
+                c = 9u8
+            } else if c == 114u8 {
+                c = 13u8
             }
         }
         buf[n] = c
         n += 1
+    }
+    if q == 0 {
+        return some(n)
     }
     return none
 }
@@ -261,7 +311,12 @@ func domTarget(s: &mut Scanner, doc: &Document) -> i32 {
 }
 
 func tick(st: &mut ScriptState) -> bool {
-    if st.steps >= protocol.MAX_SCRIPT_STEPS {
+    let limit = if st.vm.largest > 262144 {
+        10000000usize
+    } else {
+        protocol.MAX_SCRIPT_STEPS
+    }
+    if st.steps >= limit {
         st.aborted = true
         return false
     }

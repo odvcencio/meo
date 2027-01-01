@@ -11,6 +11,8 @@ struct Module {
     url: [2048]u8,
     urlLen: usize,
     source: [32768]u8,
+    large: Value,
+    started: bool,
     length: usize,
     pos: usize,
     parent: usize,
@@ -108,6 +110,8 @@ func pushModule(load: &mut PageLoad, url: []u8, source: []u8, inlineCode: bool) 
     m.urlLen = text.Put(m.url[..], 0, url)
     m.length = text.Put(m.source[..], 0, source)
     m.pos = 0
+    m.large = Value.{  }
+    m.started = false
     m.parent = load.active
     m.inlineCode = inlineCode
     m.component = false
@@ -122,6 +126,13 @@ func pushModule(load: &mut PageLoad, url: []u8, source: []u8, inlineCode: bool) 
 
 func finishModule(load: &mut PageLoad, st: &mut ScriptState, ok: bool) {
     let m = &mut load.modules[load.active - 1]
+    if m.started {
+        if ok && !st.aborted {
+            st.vm.completed += 1
+        } else {
+            st.vm.rejected += 1
+        }
+    }
     m.done = true
     m.failed = !ok
     load.active = m.parent
@@ -245,20 +256,46 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             return text.Put(out, 1, m.url[..m.urlLen])
         }
         if m.running {
-            let size = jsRequest(st, doc, out)
-            if size != 0 {
-                load.pending = out[0]
-                return size
-            }
+            // Once top-level await settles, resume document loading. A
+            // module's background timers must not starve later stylesheets.
+            drainJs(st, doc)
             let status = readMember(&st.vm, m.completion.n as usize, num(0))
+            if status.n == 0 {
+                let size = jsRequest(st, doc, out)
+                if size != 0 {
+                    load.pending = out[0]
+                    return size
+                }
+            }
             finishModule(load, st, status.n == 1)
             continue
         }
-        var s = Scanner.{ src: m.source[..m.length], pos: m.pos }
+        if !m.started {
+            beginSource(&mut st.vm, m.length)
+            m.started = true
+        }
+        let smallLen = if m.large.kind == JString {
+            0usize
+        } else {
+            m.length
+        }
+        let small: []u8 = m.source[..smallLen]
+        let data = if m.large.kind == JString {
+            rawValue(&st.vm, m.large)
+        } else {
+            small
+        }
+        var s = Scanner.{ src: data, pos: m.pos }
         moduleTrivia(&mut s)
-        if !take(&mut s, b"import ") {
+        let tail = data[s.pos..].as_str()
+        if !tail.starts_with("import") || tail.len <= 6 || (!isWs(data[s.pos + 6]) && data[s.pos + 6] != 123 && data[s.pos + 6] != 34 && data[s.pos + 6] != 39) {
             if !m.component {
-                m.completion = startJsModule(st, doc, load.active, s.src[s.pos..])
+                let base = if m.large.kind == JString {
+                    m.large.n as usize + 1 + s.pos
+                } else {
+                    0usize
+                }
+                m.completion = startJsModule(st, doc, load.active, s.src[s.pos..], base)
                 if m.completion.kind != JPromise {
                     finishModule(load, st, false)
                 } else {
@@ -273,6 +310,7 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             finishModule(load, st, drainJobs(st, doc) && ok)
             continue
         }
+        s.pos += 6
         let start = s.pos
         var path: [2048]u8
         let len = readImport(&mut s, st, 0, path[..])

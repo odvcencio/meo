@@ -1,0 +1,104 @@
+pkg meo.engine
+
+// Coalesce child-list notifications per observer until its microtask runs.
+struct Observer {
+    handle: Value,
+    target: i32,
+    subtree: bool,
+    text: bool,
+}
+
+func observerCall(vm: &mut Runtime, receiver: Value, method: str, args: []Value) -> Value {
+    for i in 0..vm.observers.len {
+        let o = &mut vm.observers[i]
+        if receiver.kind != JObserver || !same(vm, o.handle, receiver) {
+            continue
+        }
+        if method == "disconnect" {
+            o.target = -1
+            return Value.{  }
+        }
+        if method == "observe" && args.len == 2 && args[0].kind == JElement && objectLike(args[1]) {
+            o.text = truth(property(vm, args[1], b"characterData"))
+            if !o.text && !truth(property(vm, args[1], b"childList")) {
+                return jsFail(vm)
+            }
+            o.target = args[0].n
+            o.subtree = truth(property(vm, args[1], b"subtree"))
+            return Value.{  }
+        }
+        return jsFail(vm)
+    }
+    return jsFail(vm)
+}
+
+func newObserver(vm: &mut Runtime, fn: Value) -> Value {
+    if fn.kind != JFunction {
+        return jsFail(vm)
+    }
+    for i in 0..vm.observers.len {
+        if vm.observers[i].handle.kind != JUndefined {
+            continue
+        }
+        let handle = allocObject(vm, JObserver, 0)
+        if vm.failed {
+            break
+        }
+        vm.keep = true
+        vm.objects[handle.n as usize].bound = fn
+        vm.observers[i] = Observer.{ handle: handle, target: -1 }
+        return handle
+    }
+    return jsFail(vm)
+}
+
+func childChange(vm: &mut Runtime, doc: &Document, parent: i32, child: i32, added: bool) {
+    for i in 0..vm.observers.len {
+        let watcher = vm.observers[i]
+        if watcher.text != (child < 0) || watcher.handle.kind == JUndefined || watcher.target < 0 {
+            continue
+        }
+        var ancestor = parent
+        while ancestor > 0 && watcher.subtree && ancestor != watcher.target {
+            ancestor = doc.nodes[ancestor as usize].parent
+        }
+        if ancestor != watcher.target {
+            continue
+        }
+        var list: Value
+        for j in 0..vm.jobCount {
+            let job = &vm.jobs[j]
+            if job.kind == Microtask && same(vm, job.key, watcher.handle) {
+                list = job.depends
+                break
+            }
+        }
+        if list.kind == JUndefined {
+            list = allocObject(vm, JArray, 0)
+            let fn = vm.objects[watcher.handle.n as usize].bound
+            let _job = queueJs(vm, JsJob.{ kind: Microtask, fn: fn, key: watcher.handle, depends: list })
+        }
+        let record = allocObject(vm, JObject, 0)
+        let inserted = allocObject(vm, JArray, 0)
+        let removed = allocObject(vm, JArray, 0)
+        if child > 0 {
+            jsPush(vm, if added {
+                inserted
+            } else {
+                removed
+            }, element(child))
+        }
+        let fields = ["type", "target", "addedNodes", "removedNodes"]
+        let kind = jsString(vm, if child < 0 {
+            b"characterData"
+        } else {
+            b"childList"
+        })
+        let values = [kind, element(parent), inserted, removed]
+        for j in 0..fields.len {
+            let key = jsString(vm, fields[j].bytes())
+            putMember(vm, record.n as usize, key, values[j])
+        }
+        jsPush(vm, list, record)
+    }
+}

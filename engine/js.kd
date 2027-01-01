@@ -8,6 +8,7 @@ import (
 // Classic scripts compile once per navigation. All source, closures and
 // object references belong to this origin's arena. Index zero is empty.
 const (
+    callLimit: usize = 580
     JUndefined: u8 = 0
     JString: u8 = 1
     JNumber: u8 = 2
@@ -33,6 +34,17 @@ const (
     JSet: u8 = 21
     JMap: u8 = 22
     JNavigator: u8 = 20
+    JSymbol: u8 = 25
+    JProxy: u8 = 26
+    JIterator: u8 = 27
+    JObserver: u8 = 28
+    JBytes: u8 = 29
+    JWords: u8 = 30
+    JInts: u8 = 31
+    JSignedBytes: u8 = 32
+    JDataView: u8 = 33
+    JInfinity: u8 = 34
+    JNaN: u8 = 35
     JBad: u8 = 255
 )
 
@@ -45,6 +57,8 @@ struct Value {
 
 struct Syntax {
     usesArguments: bool,
+    generator: bool,
+    derived: bool,
     arrow: bool,
     op: u8,
     exportKind: u8,
@@ -64,9 +78,12 @@ struct Member {
     prev: usize,
     exportKind: u8,
     imported: usize,
+    bucketNext: u32,
 }
 
 struct JsObject {
+    mediaQuery: bool,
+    blockScope: bool,
     head: usize,
     parent: usize,
     length: usize,
@@ -87,6 +104,21 @@ struct Listener {
 }
 
 struct Runtime {
+    yielded: Value,
+    builtins: usize,
+    buckets: [8192]u32,
+    observers: [16]Observer,
+    symbols: usize,
+    symbolId: i32,
+    cellSource: bool,
+    viewport: i32,
+    scrollY: i32,
+    measurements: usize,
+    scriptBytes: usize,
+    largest: usize,
+    literals: usize,
+    completed: usize,
+    rejected: usize,
     bindings: [256]Directive,
     bindingCount: usize,
     stores: [2]protocol.WebMap,
@@ -94,15 +126,20 @@ struct Runtime {
     continuing: bool,
     breaking: bool,
     seed: u32,
-    arena: [655360]u8,
+    smallArena: [655360]u8,
+    arena: []mut u8,
     used: usize,
-    code: [28672]Syntax,
+    smallCode: [16384]Syntax,
+    code: []mut Syntax,
     compiled: usize,
-    props: [20480]Member,
+    smallProps: [16384]Member,
+    props: []mut Member,
     members: usize,
-    objects: [6144]JsObject,
+    smallObjects: [6144]JsObject,
+    objects: []mut JsObject,
     allocated: usize,
     scopes: [9]usize,
+    exported: [9]usize,
     savedObjects: usize,
     savedMembers: usize,
     savedBytes: usize,
@@ -112,6 +149,8 @@ struct Runtime {
     listenerCount: usize,
     inlineCode: [8192]usize,
     origin: Value,
+    locationChange: Value,
+    userActivation: bool,
     current: i32,
     target: i32,
     prevented: bool,
@@ -124,6 +163,7 @@ struct Runtime {
     failed: bool,
     jobs: [64]JsJob,
     jobCount: usize,
+    timerId: i32,
     jobOrder: usize,
     waiting: JsJob,
     partner: JsJob,
@@ -137,16 +177,42 @@ func initRuntime(vm: &mut Runtime) {
     for i in 0..2 {
         vm.stores[i] = protocol.WebMap.{  }
     }
+    vm.yielded = Value.{  }
+    vm.builtins = 0
+    for i in 0..vm.buckets.len {
+        vm.buckets[i] = 0
+    }
+    for i in 0..vm.observers.len {
+        vm.observers[i] = Observer.{  }
+    }
+    vm.symbolId = 0
+    vm.symbols = 0
+    vm.viewport = 960
+    vm.scrollY = 0
+    vm.measurements = 0
+    vm.cellSource = false
+    vm.scriptBytes = 0
+    vm.largest = 0
+    vm.literals = 0
+    vm.completed = 0
+    vm.rejected = 0
     vm.seed = 0x712acd83u32
+    vm.code = vm.smallCode[..]
+    vm.props = vm.smallProps[..]
+    vm.objects = vm.smallObjects[..]
+    vm.arena = vm.smallArena[..]
     vm.used = 0
     vm.compiled = 0
     vm.members = 0
     vm.inTurn = false
     for i in 0..vm.scopes.len {
         vm.scopes[i] = 0
+        vm.exported[i] = 0
     }
     vm.allocated = 1
     vm.objects[1] = JsObject.{  }
+    vm.locationChange = Value.{  }
+    vm.userActivation = false
     vm.listenerCount = 0
     for i in 0..vm.expandos.len {
         vm.expandos[i] = 0
@@ -160,6 +226,7 @@ func initRuntime(vm: &mut Runtime) {
     vm.returning = false
     vm.failed = false
     vm.jobCount = 0
+    vm.timerId = 0
     vm.jobOrder = 0
     vm.partner = JsJob.{  }
     vm.waiting = JsJob.{  }
@@ -220,11 +287,31 @@ func jsText(vm: &mut Runtime, v: Value) -> []u8 {
     if v.kind == JString || v.kind == JNative || v.kind == JRegex {
         return rawValue(vm, v)
     }
+    if v.kind == JFraction && v.n == 0 {
+        var buf: [24]u8
+        let n = formatI64(buf[..], v.size as i64)
+        let strVal = jsString(vm, buf[..n])
+        return rawValue(vm, strVal)
+    }
+    if v.kind == JFraction {
+        let strVal = fixedText(vm, v, 8, true)
+        return rawValue(vm, strVal)
+    }
     if v.kind == JNumber {
         var buf: [24]u8
         let n = formatI64(buf[..], v.n as i64)
         let strVal = jsString(vm, buf[..n])
         return rawValue(vm, strVal)
+    }
+    if v.kind == JNaN {
+        return b"NaN"
+    }
+    if v.kind == JInfinity {
+        return if v.n < 0 {
+            b"-Infinity"
+        } else {
+            b"Infinity"
+        }
     }
     if v.kind == JBool {
         return if v.n != 0 {
@@ -247,6 +334,9 @@ func truth(v: Value) -> bool {
     if v.kind == JString {
         return v.size > 0
     }
+    if v.kind == JNaN {
+        return false
+    }
     if v.kind == JNumber || v.kind == JBool {
         return v.n != 0
     }
@@ -266,6 +356,13 @@ func same(vm: &Runtime, a: Value, b: Value) -> bool {
 func joinStrings(vm: &mut Runtime, left: Value, right: Value) -> Value {
     let a = jsText(vm, left)
     let b = jsText(vm, right)
+    if left.kind == JString && right.kind == JString && left.n as usize + a.len == right.n as usize {
+        return Value.{ kind: JString, n: left.n, size: a.len + b.len }
+    }
+    if left.kind == JString && left.n as usize + a.len == vm.used && b.len <= vm.arena.len - vm.used {
+        vm.used = text.Put(vm.arena[..], vm.used, b)
+        return Value.{ kind: JString, n: left.n, size: a.len + b.len }
+    }
     if a.len + b.len > vm.arena.len - vm.used {
         return jsFail(vm)
     }
@@ -284,6 +381,25 @@ func allocObject(vm: &mut Runtime, kind: u8, parent: usize) -> Value {
     return Value.{ kind: kind, n: vm.allocated as i32 }
 }
 
+// Bundlers often put thousands of variables in one outer scope. Keep
+// property order for enumeration and a separate index for name lookup.
+func nameBucket(vm: &Runtime, obj: usize, key: Value) -> usize {
+    let name = rawValue(vm, key)
+    let h = if obj == 1 {
+        0usize
+    } else {
+        4096usize
+    }
+    var code = name.len
+    for i in 0..name.len {
+        if i == 6 {
+            break
+        }
+        code = (code * 33 + name[i] as usize) % 4096
+    }
+    return h + code % 4096
+}
+
 func findMember(vm: &Runtime, obj: usize, key: Value) -> usize {
     // Contiguous arrays (including querySelectorAll results) can index
     // straight into the member arena. Interleaved allocations fall back
@@ -294,6 +410,16 @@ func findMember(vm: &Runtime, obj: usize, key: Value) -> usize {
             return 0
         }
         return object.head + 1 - object.length + key.n as usize
+    }
+    if obj != 0 && (obj == 1 || obj == vm.scopes[1]) && key.kind == JString {
+        var slot = vm.buckets[nameBucket(vm, obj, key)] as usize
+        while slot != 0 {
+            if same(vm, vm.props[slot].key, key) {
+                return slot
+            }
+            slot = vm.props[slot].bucketNext as usize
+        }
+        return 0
     }
     var i = object.head
     while i != 0 {
@@ -356,12 +482,17 @@ func putMember(vm: &mut Runtime, obj: usize, key: Value, value: Value) {
         }
         vm.props[i] = Member.{ key: key, prev: vm.objects[obj].head }
         vm.objects[obj].head = i
+        if (obj == 1 || obj == vm.scopes[1]) && key.kind == JString {
+            let index = nameBucket(vm, obj, key)
+            vm.props[i].bucketNext = vm.buckets[index]
+            vm.buckets[index] = i as u32
+        }
     }
     vm.props[i].value = value
 }
 
 func jsPush(vm: &mut Runtime, arr: Value, value: Value) {
-    if vm.failed || arr.kind != JArray || vm.objects[arr.n as usize].length >= 2048 {
+    if vm.failed || arr.kind != JArray || vm.objects[arr.n as usize].length >= 16384 {
         vm.failed = true
         return
     }
@@ -389,6 +520,12 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
         return readMember(vm, obj, key)
     }
     let name = rawValue(vm, key)
+    if text.Equal(name, b"Infinity") {
+        return Value.{ kind: JInfinity, n: 1 }
+    }
+    if text.Equal(name, b"NaN") {
+        return Value.{ kind: JNaN }
+    }
     if text.Equal(name, b"document") {
         return element(0)
     }
@@ -413,7 +550,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"navigator") {
         return Value.{ kind: JNavigator }
     }
-    let globals = ["Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "requestAnimationFrame", "URL", "Array", "location", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener"]
+    let globals = ["Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "Array", "location", "history", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

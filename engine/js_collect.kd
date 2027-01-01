@@ -1,11 +1,16 @@
 pkg meo.engine
 
-// Run between input events only. Slots and the work queue fit in u16.
+const (
+    RendererObjects: usize = 131072
+    RendererSlots: usize = 524288
+)
+
+// Run between input events only.
 // Keep source offsets stable so lazy functions still point at their bytes.
 struct LiveGraph {
-    objects: [6144]u16,
-    members: [20480]u16,
-    queue: [6144]u16,
+    objects: [RendererObjects]u32,
+    members: [RendererSlots]u32,
+    queue: [RendererObjects]u32,
     count: usize,
 }
 
@@ -14,12 +19,12 @@ func markObject(g: &mut LiveGraph, i: usize) {
         return
     }
     g.objects[i] = 1
-    g.queue[g.count] = i as u16
+    g.queue[g.count] = i as u32
     g.count += 1
 }
 
 func refersToObject(v: Value) -> bool {
-    return objectLike(v) || v.kind == JBound || v.kind == JMap || v.kind == JSet || v.kind == JPromise
+    return objectLike(v) || v.kind == JObserver || v.kind == JMap || v.kind == JSet || v.kind == JPromise
 }
 
 func markValue(g: &mut LiveGraph, v: Value) {
@@ -40,6 +45,9 @@ func relocate(g: &LiveGraph, v: &mut Value) {
     }
 }
 
+// Scratch space belongs to the single-threaded renderer process.
+var liveGraph: LiveGraph
+
 func collectFrames(vm: &mut Runtime) {
     if vm.allocated < 3500 && vm.members < 14000 {
         return
@@ -53,9 +61,20 @@ func collectFrames(vm: &mut Runtime) {
             return
         }
     }
-    var graph: LiveGraph
-    let g = &mut graph
+    let g = &mut liveGraph
+    g.count = 0
+    for i in 0..vm.allocated + 1 {
+        g.objects[i] = 0
+    }
+    for i in 0..vm.members + 1 {
+        g.members[i] = 0
+    }
+    for i in 0..vm.observers.len {
+        markValue(g, vm.observers[i].handle)
+    }
     markObject(g, 1)
+    markObject(g, vm.builtins)
+    markObject(g, vm.symbols)
     for i in 0..vm.listenerCount {
         markValue(g, vm.listeners[i].callback)
     }
@@ -92,7 +111,7 @@ func collectFrames(vm: &mut Runtime) {
             continue
         }
         count += 1
-        g.objects[i] = count as u16
+        g.objects[i] = count as u32
     }
     var slots: usize
     for i in 1..vm.members + 1 {
@@ -100,9 +119,10 @@ func collectFrames(vm: &mut Runtime) {
             continue
         }
         slots += 1
-        g.members[i] = slots as u16
+        g.members[i] = slots as u32
         var m = vm.props[i]
         m.prev = g.members[m.prev] as usize
+        m.bucketNext = g.members[m.bucketNext as usize]
         relocate(g, &mut m.key)
         relocate(g, &mut m.value)
         relocate(g, &mut m.getter)
@@ -130,7 +150,15 @@ func collectFrames(vm: &mut Runtime) {
     for i in 0..vm.bindingCount {
         vm.bindings[i].scope = g.objects[vm.bindings[i].scope] as usize
     }
+    vm.builtins = g.objects[vm.builtins] as usize
+    vm.symbols = g.objects[vm.symbols] as usize
+    for i in 0..vm.observers.len {
+        relocate(g, &mut vm.observers[i].handle)
+    }
     vm.result = Value.{  }
     vm.allocated = count
+    for i in 0..vm.buckets.len {
+        vm.buckets[i] = g.members[vm.buckets[i] as usize]
+    }
     vm.members = slots
 }

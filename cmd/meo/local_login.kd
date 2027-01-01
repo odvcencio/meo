@@ -13,6 +13,8 @@ var localRoots: [524272]u8
 
 var localSize: usize
 
+var localWire: [protocol.SCRIPT_WIRE]u8
+
 func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlParts, resource: u8, form: []u8, mut out: []mut u8) -> ?[]u8 uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /factotum:ctl {
     guard localSize != 0 && publicSize != 0 else {
         return none
@@ -42,7 +44,11 @@ func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlPar
     guard size > 0 && tls.Write(&mut conn, socket.val, request[..size]).err == 0 else {
         return none
     }
-    var response: [262144]u8
+    let response = if resource == protocol.SCRIPT {
+        localWire[..]
+    } else {
+        localWire[..262144]
+    }
     var used: usize
     let deadline = clock.mono_ns() + 10000000000u64
     while used < response.len && clock.mono_ns() < deadline {

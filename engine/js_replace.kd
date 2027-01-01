@@ -85,6 +85,34 @@ func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, patte
     let vm = &mut st.vm
     let s = rawValue(vm, value)
     let pat = jsText(vm, pattern)
+    // A global single character class can filter a long string in one pass.
+    if pattern.kind == JRegex && pattern.globalMatch && replace.kind == JString && replace.size == 0 && pat.len > 2 && pat.len <= 256 && pat[0] == 91 {
+        var drop: [256]bool
+        var end: usize
+        for i in 0..drop.len {
+            end = 0
+            drop[i] = atomMatches(pat, &mut end, i as u8)
+        }
+        if end == pat.len {
+            let start = vm.used
+            for i in 0..s.len {
+                if drop[s[i] as usize] {
+                    continue
+                }
+                if vm.used >= vm.arena.len {
+                    vm.used = start
+                    return jsFail(vm)
+                }
+                vm.arena[vm.used] = s[i]
+                vm.used += 1
+            }
+            if vm.used - start == s.len {
+                vm.used = start
+                return value
+            }
+            return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+        }
+    }
     if pat.len == 0 || pat.len > 256 || s.len > 8192 {
         return jsFail(vm)
     }
@@ -115,7 +143,21 @@ func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, patte
             return jsFail(vm)
         }
         used = text.Put(out[..], used, s[start..pos])
-        used = text.Put(out[..], used, bytes)
+        let group = if capture.kind == JString && replace.kind == JString {
+            text.Find(bytes, b"$1")
+        } else {
+            none
+        }
+        if group.is_some() {
+            if bytes.len - 2 + capture.size > out.len - used {
+                return jsFail(vm)
+            }
+            used = text.Put(out[..], used, bytes[..group.val])
+            used = text.Put(out[..], used, rawValue(vm, capture))
+            used = text.Put(out[..], used, bytes[group.val + 2..])
+        } else {
+            used = text.Put(out[..], used, bytes)
+        }
         pos += n
         start = pos
         if pattern.kind != JRegex || !pattern.globalMatch {

@@ -1,9 +1,12 @@
 pkg main
 
-import std.window
+import (
+    std.cell
+    std.window
+)
 
 // The shipping executable reads only native window events.
-func nextAction(ev: &mut window.WindowEvent) -> u8 uses /window:rw {
+func nextAction(ev: &mut window.WindowEvent, _origin: &mut cell.CellHandle) -> u8 uses /window:rw {
     return pollDesktop(ev)
 }
 

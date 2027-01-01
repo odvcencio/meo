@@ -126,8 +126,8 @@ func agents(tasks: bool) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
     }
     let agentUrls = ["https://example.com/", "https://docs.rs/", "https://hn.algolia.com/", "https://www.wikipedia.org/"]
     let agentShots = ["modules.png", "agent-docs.png", "agent-search.png", "agent-wiki.png"]
-    let taskUrls = ["https://www.rapidtables.com/convert/temperature/celsius-to-fahrenheit.html", "https://requests.readthedocs.io/en/latest/search/", "https://docs.python.org/3/search.html", "https://www.epochconverter.com/", "https://webaim.org/resources/contrastchecker/", "https://www.urlencoder.org/", "https://www.charactercountonline.com/"]
-    let taskShots = ["task-temperature.png", "task-timeouts.png", "task-itertools.png", "task-epoch.png", "task-contrast.png", "task-encoder.png", "task-count.png"]
+    let taskUrls = ["https://www.rapidtables.com/convert/temperature/celsius-to-fahrenheit.html", "https://requests.readthedocs.io/en/latest/search/", "https://docs.python.org/3/search.html", "https://www.epochconverter.com/", "https://webaim.org/resources/contrastchecker/", "https://www.urlencoder.org/", "https://www.charactercountonline.com/", "https://webaim.org/resources/contrastchecker/", "https://docs.rs/", "https://www.charactercountonline.com/"]
+    let taskShots = ["task-temperature.png", "task-timeouts.png", "task-itertools.png", "task-epoch.png", "task-contrast.png", "task-encoder.png", "task-count.png", "trial-colors.png", "trial-search.png", "trial-counter.png"]
     let urls = if tasks {
         taskUrls[..]
     } else {
@@ -139,9 +139,15 @@ func agents(tasks: bool) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
         agentShots[..]
     }
     for i in 0..urls.len {
-        var args = ["--agent", "--renderer", "gpu", "--window-shot", shots[i], urls[i], "", "", "", "", ""]
+        var args = ["--agent", "--renderer", "gpu", "--window-shot", shots[i], urls[i], "", "", "", "", "", "", ""]
         var count = 6usize
-        if !tasks && i == 0 {
+        let review = tasks && i >= 7
+        if review {
+            args[count] = "--review"
+            args[count + 1] = "--allow-mutate"
+            args[count + 2] = "--allow-script"
+            count += 3
+        } else if !tasks && i == 0 {
             args[count] = "--allow-script"
             count += 1
         }
@@ -167,7 +173,10 @@ func agents(tasks: bool) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
         } else {
             let policy = ask(&b, "{\"name\":\"get_policy\"}\n")
             assert(str.contains(policy, "\"web_resources\":true") && str.contains(policy, "\"allow_script\":false"))
-            if tasks {
+            if review {
+                assert(str.contains(policy, "\"allow_mutate\":false") && str.contains(policy, "\"review\":true"))
+                trialTask(&b, i)
+            } else if tasks {
                 productionTask(&b, i)
             } else if i == 1 {
                 agentSearch(&b)

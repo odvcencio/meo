@@ -433,9 +433,18 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
     if b.lensOpen {
         side(f, b)
     }
+    if b.review.pending {
+        drawReview(f, b)
+    }
     fillRect(f, 0, 736, 1264, 32, BASE)
     fillRect(f, 0, 736, 1264, 1, LINE)
-    if b.note.len > 0 {
+    if b.review.pending {
+        Label(f, 35, 744, 1150, 5u8, true, LILAC, if b.review.nativeWindow {
+            b"Native review    /    Only you can confirm    /    Esc discards all trials"
+        } else {
+            b"Preview only    /    Approval requires a visible Mèo window"
+        })
+    } else if b.note.len > 0 {
         Label(f, 18, 744, 920, 5u8, false, AMBER, b.note.bytes())
     } else if b.tabs[b.active].offline {
         let tab = &b.tabs[b.active]
@@ -444,6 +453,13 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
         rounded(f, 19, 749, 7, 7, 3, LILAC)
         Label(f, 35, 744, 141, 5u8, true, LILAC, b"Offline replay")
         Label(f, 180, 744, 1060, 5u8, false, MUTED, status.bytes())
+    } else if b.review.enabled {
+        rounded(f, 19, 749, 7, 7, 3, LILAC)
+        Label(f, 35, 744, 1100, 5u8, true, LILAC, if b.review.count > 0 {
+            b"Offline trials in progress    /    Interacting with the page will discard the trials"
+        } else {
+            b"Review mode    /    Agent changes stay offline until you approve"
+        })
     } else {
         rounded(f, 19, 749, 7, 7, 3, MINT)
         Label(f, 35, 744, 151, 5u8, false, MINT, if os.windows() || os.darwin() {

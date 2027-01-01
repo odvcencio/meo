@@ -53,6 +53,10 @@ const (
     ACT_SELECT: u8 = 25
     ACT_REPLAY: u8 = 26
     ACT_COMPARE: u8 = 27
+    ACT_TRY: u8 = 28
+    ACT_PROPOSE: u8 = 29
+    ACT_REVIEW: u8 = 30
+    ACT_DISCARD: u8 = 31
 )
 
 func readNumber(args: []u8, field: []u8) -> ?u32 {
@@ -154,6 +158,34 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         return MCP_ERR_BAD_REQ
     }
     let name = nameBuf[0..nameOpt.val].as_str()
+    if name == "try_actions" {
+        let steps = json.FindFieldValue(args, b"steps")
+        if steps.is_none() || args[steps.val.start] != 91 || steps.val.end - steps.val.start > act.arg_buf.len {
+            *err_out = b"expected a bounded array of steps"
+            return MCP_ERR_BAD_REQ
+        }
+        act.arg_len = text.Put(act.arg_buf[..], 0, args[steps.val.start..steps.val.end])
+        act.kind = ACT_TRY
+        return MCP_OK
+    }
+    if name == "propose_trial" {
+        let id = readNumber(args, b"id")
+        if id.is_none() || id.val == 0 {
+            *err_out = b"expected a positive trial ID"
+            return MCP_ERR_BAD_REQ
+        }
+        act.number = id.val
+        act.kind = ACT_PROPOSE
+        return MCP_OK
+    }
+    if name == "review_status" || name == "discard_trials" {
+        act.kind = if name == "review_status" {
+            ACT_REVIEW
+        } else {
+            ACT_DISCARD
+        }
+        return MCP_OK
+    }
     if name == "find_elements" {
         if field.is_none() {
             args = b"{}"
@@ -427,6 +459,10 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
 func ToolsListJson() -> []u8 {
     return """
 {"tools":[
+  {"name":"try_actions","description":"In --review mode, try 1 to 4 steps offline in a fresh cell. Use live refs. Enter may follow typing. Returns a trial ID and untrusted page changes or an unsent same-origin GET. Up to 3 alternatives.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"steps":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"name":{"enum":["type_text","select_option","click","press_key"]},"ref":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"label":{"type":"string"},"key":{"enum":["Enter"]}},"required":["name"]}}},"required":["steps"]}},
+  {"name":"review_status","description":"Compare the retained trial outcomes and read the native review decision.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
+  {"name":"propose_trial","description":"Recommend a trial by ID for human approval in the native window. This cannot approve or apply it.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
+  {"name":"discard_trials","description":"Clear the current alternatives before asking for review.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
   {"name":"list_tabs","description":"List open tabs. IDs survive closing earlier tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"new_tab","description":"Open and select an isolated tab at about:meo.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"replay_tab","description":"Open a disposable offline replay of the active tab's initial page load. Requires replayable=true. Later edits are excluded. Close the new tab to discard it.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},

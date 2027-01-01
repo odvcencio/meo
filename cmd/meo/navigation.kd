@@ -37,6 +37,7 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
     let reply = ipcCall(origin, protocol.OP_LOAD_DOC, flags, payload[..endHtml], request[..])
     let ok = reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base)
     finishRecording(ok)
+    desk.tabs[desk.active].edited = !ok
     return ok
 }
 
@@ -343,6 +344,7 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
         }
         dropRecording(desk.tabs[desk.active].id)
         desk.tabs[desk.active].replayable = recordLoads
+        desk.tabs[desk.active].edited = false
         * urlLen = text.Put(url[..], 0, target)
         return true
     }
@@ -373,6 +375,7 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
 }
 
 func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    desk.tabs[desk.active].edited = true
     var href: [protocol.FORM_REQUEST]u8
     // Keep agent Enter distinct from physical input when authorizing POST.
     let wire = if op == protocol.OP_ACT_KEY {

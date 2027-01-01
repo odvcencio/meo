@@ -121,15 +121,20 @@ func restoreReplay(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:e
 }
 
 func activePolicy(policy: &protocol.PolicyEnvelope, mut out: []mut u8) -> usize {
-    if !desk.tabs[desk.active].offline {
-        return protocol.FormatPolicyJson(policy, out)
-    }
     var effective = *policy
-    effective.web_resources = false
-    effective.allow_local = false
-    effective.allow_origin_count = 0
-    let n = protocol.FormatPolicyJson(&effective, out)
-    return text.Put(out, n - 1, b",\"offline\":true}")
+    if desk.tabs[desk.active].offline {
+        effective.web_resources = false
+        effective.allow_local = false
+        effective.allow_origin_count = 0
+    }
+    var n = protocol.FormatPolicyJson(&effective, out)
+    if desk.tabs[desk.active].offline {
+        n = text.Put(out, n - 1, b",\"offline\":true}")
+    }
+    if desk.review.enabled {
+        n = text.Put(out, n - 1, b",\"review\":true}")
+    }
+    return n
 }
 
 func blockOffline() -> bool {

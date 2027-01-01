@@ -24,6 +24,47 @@ test "WebMCP enforces capability envelope outside the LLM" {
     assert(ParseToolCall(&p, b"{\"name\":\"type_text\",\"arguments\":{\"ref\":\"e2\",\"text\":\"hello\"}}", &mut act, &mut errMsg) == MCP_OK && text.Equal(act.arg_buf[0..act.arg_len], b"hello"))
 }
 
+test "trial plans allow bounded visible input without granting a live capability" {
+    let p = protocol.DefaultPolicy()
+    var a: ToolAction
+    var msg: []u8 = b""
+    let call = b"{\"name\":\"try_actions\",\"arguments\":{\"if_tab\":4,\"steps\":[{\"name\":\"select_option\",\"ref\":\"e4\",\"label\":\"Tiếng Việt\"},{\"name\":\"click\",\"ref\":\"e8\"},{\"name\":\"type_text\",\"ref\":\"e9\",\"text\":\"Mèo\"},{\"name\":\"press_key\",\"key\":\"Enter\"}]}}"
+    assert(ParseToolCall(&p, call, &mut a, &mut msg) == MCP_OK && a.kind == ACT_TRY && a.if_tab.is_some() && a.if_tab.val == 4)
+    var t: Trial
+    assert(ParseSteps(a.arg_buf[..a.arg_len], &mut t) && t.count == 4)
+    var wire: [128]u8
+    let n = StepPayload(&t.steps[0], wire[..])
+    assert(protocol.GetU32Le(wire[..], 0) == 4 && wire[4] == 0 && wire[5..n].as_str() == "Tiếng Việt")
+    assert(StepPayload(&t.steps[1], wire[..]) == 4 && protocol.GetU32Le(wire[..], 0) == 8)
+    let typed = StepPayload(&t.steps[2], wire[..])
+    assert(wire[4..typed].as_str() == "Mèo")
+    assert(StepPayload(&t.steps[3], wire[..]) == 1 && wire[0] == 13)
+    assert(ParseToolCall(&p, b"{\"name\":\"approve_trial\"}", &mut a, &mut msg) == MCP_ERR_UNKNOWN_TOOL)
+    assert(ParseToolCall(&p, b"{\"name\":\"propose_trial\",\"id\":0}", &mut a, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"try_actions\",\"steps\":{}}", &mut a, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(!ParseSteps(b"[]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"eval_script\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"navigate\",\"url\":\"https://example.com/\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"click\",\"ref\":\"e0\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"click\",\"ref\":\"e3\",\"if_tab\":1}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"select_option\",\"ref\":\"e4\",\"label\":\"A\",\"value\":\"B\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"press_key\",\"key\":\"Enter\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"type_text\",\"ref\":\"e1\",\"text\":\"first\\nsecond\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"type_text\",\"ref\":\"e1\",\"text\":\"bad\\u202evalue\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"type_text\",\"ref\":\"e1\",\"text\":\"1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"click\",\"ref\":\"e1\"},{\"name\":\"click\",\"ref\":\"e1\"},{\"name\":\"click\",\"ref\":\"e1\"},{\"name\":\"click\",\"ref\":\"e1\"},{\"name\":\"click\",\"ref\":\"e1\"}]", &mut t))
+}
+
+test "native review aligns repeated values after an insertion and keeps their labels" {
+    var t: Trial
+    SampleChanges(&mut t, b"- Left\n0\n\n- Right\n0\n\n- End\n0\n", b"Mèo\n- Left\n23\n\n- Right\n9\n\n- End\n0\n")
+    assert(t.shown == 3 && !t.more && t.samples[0].beforeLen == 0)
+    let left = &t.samples[1]
+    let right = &t.samples[2]
+    assert(left.before[..left.beforeLen].as_str() == "Left    0" && left.after[..left.afterLen].as_str() == "Left    23")
+    assert(right.after[..right.afterLen].as_str() == "Right    9")
+}
+
 test "9P2000.L control tree resolves /tabs/0 files" {
     let qTabs = LookupQid(Q_ROOT, b"tabs")
     assert(qTabs == Q_TABS && IsDirQid(qTabs))

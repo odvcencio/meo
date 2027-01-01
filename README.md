@@ -2,7 +2,7 @@
 
 Mèo is a browser for agents on macOS, Windows and Linux. [Start an MCP session](#share-a-tab-with-an-agent) to search [docs.rs](https://docs.rs/) for `serde`, follow a result and read the documentation. The agent can use the page’s links, controls and text without writing JavaScript. Page scripts run inside isolated [Kuda](https://github.com/odvcencio/kuda) cells.
 
-You can also share a visible tab. Open **Page lens** to see the controls and text available to the agent. Use [Replay offline](#try-an-edit-offline) to try a different input in a disposable tab and compare the results.
+You can also share a visible tab. Open **Page lens** to see the controls and text available to the agent. Use [review mode](#compare-choices-before-applying-one) to let an agent compare alternatives offline and bring a recommendation back to you. You can also [replay a page yourself](#try-an-edit-offline) in a disposable tab.
 
 ![Mèo displaying the Serde documentation on macOS with Page lens closed](assets/browsing.png)
 
@@ -132,6 +132,43 @@ Find a field, enter a query and follow a result. For a quick terminal session, s
 
 `find_elements` returns up to 24 matches. It matches roles exactly and searches accessible names by substring, ignoring ASCII case. Pass `"offset":24` for the next page. With no filters, it lists focusable controls. The results omit form values. Use `press_key` for Tab, Enter or Backspace, and `type_text` to replace a text field, textarea or editable region.
 
+### Compare choices before applying one
+
+Let an agent try three text colors on [WebAIM’s contrast checker](https://webaim.org/resources/contrastchecker/) while you keep the original page open. [Build from source](#build-from-source) and start a window with a loopback listener. Only use the listener on a trusted computer. It has no authentication.
+
+```sh
+./dist/meo --window --review --mcp 127.0.0.1:9222 --web-resources \
+  https://webaim.org/resources/contrastchecker/
+```
+
+Send each object as a separate POST to `http://127.0.0.1:9222/mcp`. Replace `e97` and `e120` with the first and last matching textbox references. Use the active tab ID from `list_tabs`. The requests below assume a new session.
+
+```jsonl
+{"name":"find_elements","arguments":{"role":"textbox","name":"Hex Value"}}
+{"name":"try_actions","arguments":{"if_tab":0,"steps":[{"name":"type_text","ref":"e97","text":"888888"},{"name":"type_text","ref":"e120","text":"FFFFFF"}]}}
+{"name":"try_actions","arguments":{"if_tab":0,"steps":[{"name":"type_text","ref":"e97","text":"336699"},{"name":"type_text","ref":"e120","text":"FFFFFF"}]}}
+{"name":"try_actions","arguments":{"if_tab":0,"steps":[{"name":"type_text","ref":"e97","text":"002244"},{"name":"type_text","ref":"e120","text":"FFFFFF"}]}}
+{"name":"review_status"}
+```
+
+Each trial starts in a fresh renderer cell from the same recorded load. WebAIM’s own scripts calculate the ratios. In this example the results are 3.54:1, 5.99:1 and 16:1. To recommend the highest contrast, use its returned trial ID.
+
+```json
+{"name":"propose_trial","arguments":{"if_tab":0,"id":3}}
+```
+
+![Mèo on macOS comparing three WebAIM results with the 16:1 trial selected](assets/review.png)
+
+The window shows the recommendation, every action and excerpts from the page. Click a changed row to compare that source range across trials. Select any trial, choose **Continue**, then **Apply changes** to adopt that exact cell and its storage changes. The handlers run once. **Discard all** or **Esc** keeps the live page. The agent can read `review_status` to see the decision and `decision_id`. It cannot approve, replace or withdraw a pending proposal.
+
+**What can be tried**
+
+- Start on a fresh [replayable page](#try-an-edit-offline) with enough room for a complete first page of readable text (up to 120 KiB). Trials share the four available slots with tabs. You can keep up to three alternatives. Editing the source page, navigating or switching tabs invalidates the alternatives.
+- Each trial accepts up to four steps. Use `type_text`, `select_option` or `click` with a control reference from the first 1,024 accessibility entries. You can use `press_key` with `Enter` immediately after typing. Input must fit on one line in the review panel and within 96 UTF-8 bytes. Private fields, POSTs and new background requests are excluded.
+- A final link click or Enter can produce an unsent, same-origin HTTPS GET. Review the full destination and choose **Open URL** to send it. The trial edits are discarded. The destination can redirect or load more resources under the normal browsing policy.
+- Page text is untrusted. The comparison shows excerpts and can miss changes in appearance, hidden state or storage. Use `discard_trials` to start over before proposing a result.
+- `--review` disables agent navigation, live input, tab changes, direct script evaluation and 9P writes even with `--agent`, `--allow-mutate` or `--allow-script`. You can use `--agent --review` over standard input for previews. When `review_status` reports `native_window: false`, there is no way to confirm. A proposal stays pending until the session ends.
+
 ### Try an edit offline
 
 Start a fresh session with `./dist/meo --agent https://www.charactercountonline.com/`. Enter one phrase on the live page, then try another in a new offline tab. Send one call at a time. Use the IDs returned by `list_tabs` and `replay_tab`, and replace each `e101` with the reference from that tab’s `find_elements` reply.
@@ -205,7 +242,8 @@ Use the `ref` fields in `result.structuredContent.a11y` for `type_text` and `cli
 | `--mcp-stdio` | Send one JSON object per line. Notifications have no response. With `--shot` or `--window-shot`, Mèo captures the final state when input closes. |
 | Inspection | `find_elements`, `list_options`, `list_tabs`, `get_policy`, `get_a11y_tree`, `get_page_text`, `extract_tables`, `get_viewport`, `get_screenshot`. The screenshot is an MCP image block containing the page only. |
 | Tabs | `new_tab` selects a new start page. `switch_tab` and `close_tab` take an integer `id` from `list_tabs`. IDs survive closing earlier tabs. The agent cannot close the last tab. |
-| Offline trials | `replay_tab` opens the initial load in a fresh cell. `compare_tabs` takes another tab’s `id` as its baseline. Both tools require `--agent` or `--allow-mutate`. |
+| Review mode | With `--review`, use `try_actions`, `review_status`, `discard_trials` and `propose_trial`. Only a person at the window can apply a trial. |
+| Offline tabs | `replay_tab` opens the initial load in a fresh cell. `compare_tabs` takes another tab’s `id` as its baseline. Both tools require `--agent` or `--allow-mutate` with review mode off. |
 | Navigation and input | `navigate`, `go_back`, `go_forward`, `reload`, `scroll_to`, `type_text`, `select_option`, `press_key`, `click`, `eval_script`, `eval_module`. Pass an element `ref` or an absolute document coordinate in pixels as `y` to `scroll_to`. |
 | 9P2000.L | Walk to `/tabs/0/` over TCP. This path always points to the active tab. Read `url`, `markdown`, `a11y`, `policy`, `console` or `shot.png`. Start each PNG at offset zero. Write a single direct `click` or `type_text` object to `act` at offset zero. |
 
@@ -489,7 +527,7 @@ On the Linux build host, create three self-contained test archives.
 
 The runner checks terminal output, permission defaults, script evaluation and three window captures from the shipping browser. It compares Vulkan and Metal PNGs byte for byte with the software renderer. OpenGL can round blended edges differently. Its test permits a difference of at most 2 out of 255 in at most 3% of RGB channels. Inspect `native.png` and `reference.png` for the last comparison.
 
-A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
+A separate test executable runs the browser event loop with input from a Kuda cell. It rejects a proposal, chooses a different trial from the recommendation and confirms it. It also types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `review.png`, `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
 The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates 11 HTTPS requests during startup and two more when the user joins a trip. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independent component counters, the new party size, filtered availability and a Shimu receipt. It submits a multipart POST and checks the sanitized reply. Separate sessions verify that an agent can submit an ordinary URL-encoded POST only with explicit permission for that origin. A second session loads the departures board over mutual TLS and submits three managed forms. The runner checks the computed totals, retained note and three painted rows in `departures.png`. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
 
@@ -556,7 +594,9 @@ The `--tasks` check finds controls by role and accessible name with direct agent
 - [URL Encoder](https://www.urlencoder.org/) encodes three strings in live mode. The agent checks the mixed-language input and percent-encoded UTF-8 output in the page text and accessibility tree.
 - [Character Count Online](https://www.charactercountonline.com/) recalculates characters, words and spaces. The agent compares a second phrase in an offline replay, closes it and verifies that a queued edit and screenshot for the closed tab fail.
 
-A successful run prints `MEO_TASKS_OK` and saves `task-temperature.png`, `task-timeouts.png`, `task-itertools.png`, `task-epoch.png`, `task-contrast.png`, `task-encoder.png` and `task-count.png`.
+The runner also compares three foreground colors on WebAIM, previews a docs.rs search without sending it and compares three multilingual edits on Character Count Online. It checks that a pending proposal leaves the live tab unchanged. The previews are `trial-colors.png`, `trial-search.png` and `trial-counter.png`.
+
+A successful run prints `MEO_TASKS_OK` and saves the previews alongside `task-temperature.png`, `task-timeouts.png`, `task-itertools.png`, `task-epoch.png`, `task-contrast.png`, `task-encoder.png` and `task-count.png`.
 
 The `--agents` check searches docs.rs, HN Search and Wikipedia through MCP with direct evaluation off. It selects Tiếng Việt, searches for Mèo, reads through the article footer and scrolls to a heading.
 
@@ -570,7 +610,7 @@ The `--browse` check searches [docs.rs](https://docs.rs/) for `serde`, follows t
 
 The offline suite checks storage across browser restarts. It also checks that closing the source tab keeps its replay offline and that a Factotum page refuses replay. On Linux and macOS a loopback server waits for two requests before sending either reply. Windows AppContainer blocks that loopback test.
 
-With `--web`, the shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one. It collapses and reopens a [comment thread](https://news.ycombinator.com/item?id=1) with the site's own script. It opens [SQLite](https://www.sqlite.org/index.html), clicks Search, types `json` after the page timer moves focus, closes and reopens the search box, then submits the form and checks the results.
+With `--web`, the shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), confirms the reviewed **Root Zone Management** URL, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one. It confirms an offline collapse of a [comment thread](https://news.ycombinator.com/item?id=1), reloads and toggles the thread with the site's own script. It opens [SQLite](https://www.sqlite.org/index.html), clicks Search, types `json` after the page timer moves focus, closes and reopens the search box, then submits the form and checks the results.
 
 The input cell also clicks **Replay offline** on the Hacker News thread, collapses the comment in the replay and verifies the original stays expanded after closing the replay. A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png`, `news.png`, `thread.png`, `collapsed.png`, `search.png` and `results.png`. It checks URLs, page content, visible headline links and the header and text pixels in the Go and Hacker News captures. Site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
 

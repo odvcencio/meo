@@ -143,13 +143,28 @@ func pullStorage(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:exe
     if pos != reply.val.len {
         return false
     }
+    // Check capacity for both maps before changing either. A failed
+    // adoption must leave the live tab's storage untouched.
+    let tabs = [0u32, desk.tabs[desk.active].id + 1u32]
+    var needed: usize
     for j in 0..2 {
-        let tab = if j == 0 {
-            0u32
-        } else {
-            desk.tabs[desk.active].id + 1u32
+        if updates[j].used != 0 && storeSlot(key[..n], tabs[j], false) == sites.len {
+            needed += 1
         }
-        let i = storeSlot(key[..n], tab, updates[j].used != 0)
+    }
+    for i in 0..sites.len {
+        if needed == 0 {
+            break
+        }
+        if sites[i].length == 0 {
+            needed -= 1
+        }
+    }
+    if needed != 0 {
+        return false
+    }
+    for j in 0..2 {
+        let i = storeSlot(key[..n], tabs[j], updates[j].used != 0)
         if i == sites.len {
             if updates[j].used != 0 {
                 return false

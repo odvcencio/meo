@@ -19,6 +19,7 @@ var surface: compositor.Framebuffer
 var lensData: [131072]u8
 
 func closeParked() uses /proc:exec {
+    endReview("closed", 0)
     for i in 0..parked.len {
         release(&mut parked[i])
     }
@@ -40,23 +41,16 @@ func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlL
     * urlLen = text.Put(url[..], 0, compositor.Current(&desk))
     if !desk.tabs[idx].offline {
         var ack: [32]u8
-        let _sync = ipcCall(origin, protocol.OP_STORAGE, 1, stored(url[..* urlLen], 0), ack[..])
+        let shared = stored(url[..* urlLen], 0)
+        if shared.len != 0 {
+            desk.tabs[idx].edited = true
+        }
+        let _sync = ipcCall(origin, protocol.OP_STORAGE, 1, shared, ack[..])
     }
     resetPanel()
 }
 
-func openTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, replay: bool) -> bool uses /fs:ro, /proc:exec {
-    if replay && !desk.tabs[desk.active].replayable {
-        desk.note = "This page has no offline replay."
-        return false
-    }
-    if desk.nextId > 999999999u32 {
-        return false
-    }
-    if desk.count >= desk.tabs.len {
-        desk.note = "Four tabs open. Close one to make room."
-        return false
-    }
+func freshRenderer(replay: bool, dest: &mut cell.CellHandle) -> bool uses /fs:ro, /proc:exec {
     var path: [512]u8
     let n = resolveSibling("meo-origin", path[..])
     if n == 0 || n > path.len {
@@ -91,10 +85,29 @@ func openTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usiz
         release(&mut h.val)
         return false
     }
+    * dest = h.val
+    return true
+}
+
+func openTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, replay: bool) -> bool uses /fs:ro, /proc:exec {
+    if replay && !desk.tabs[desk.active].replayable {
+        desk.note = "This page has no offline replay."
+        return false
+    }
+    if desk.nextId > 999999999u32 {
+        return false
+    }
+    if desk.count >= desk.tabs.len {
+        desk.note = "Four tabs open. Close one to make room."
+        return false
+    }
     let slot = desk.count
+    if !freshRenderer(replay, &mut parked[slot]) {
+        return false
+    }
     desk.count += 1
-    parked[slot] = h.val
     desk.tabs[slot].id = desk.nextId
+    desk.tabs[slot].edited = false
     desk.tabs[slot].offline = replay
     desk.tabs[slot].replayable = !replay
     desk.tabs[slot].sourceId = desk.tabs[desk.active].id
@@ -103,7 +116,11 @@ func openTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usiz
     desk.tabs[slot].index = 0
     desk.tabs[slot].count = 0
     desk.tabs[slot].titleLen = 0
-    compositor.WriteAddress(&mut desk.tabs[slot].entries[0], page)
+    compositor.WriteAddress(&mut desk.tabs[slot].entries[0], if replay {
+        compositor.Current(&desk)
+    } else {
+        b"about:meo"
+    })
     desk.tabs[slot].count = 1
     activate(slot, origin, url, urlLen)
     return true
@@ -174,6 +191,12 @@ func readLens(origin: &mut cell.CellHandle) -> bool uses /proc:exec {
 }
 
 func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    if action == compositor.APPROVE || action == compositor.REJECT {
+        return decideTrial(action, policy, origin, broker, url, urlLen)
+    }
+    if desk.review.count > 0 && action != compositor.SCROLL {
+        endReview("invalidated", 0)
+    }
     var payload: [8]u8
     if action == compositor.ADD || action == compositor.REPLAY {
         return openTab(origin, url, urlLen, action == compositor.REPLAY)

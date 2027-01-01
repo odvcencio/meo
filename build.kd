@@ -544,7 +544,7 @@ func buildSuite(target: str, dir: str, platform: str, desktop: str, suffix: str)
     let network = format(b[..], "network={}/meo-net{}", dir, suffix) ?? ""
     let actor = format(c[..], "actor={}/actor{}", dir, suffix) ?? ""
     let journey = format(d[..], "{}/journey{}", dir, suffix) ?? ""
-    let args = ["build", platform, "--embed", renderer, "--embed", network, "--embed", actor, "-o", journey, "cmd/meo/main.kd", "cmd/meo/desktop.kd", "cmd/meo/draw.kd", "cmd/meo/identity.kd", "cmd/meo/local_login.kd", "cmd/meo/navigation.kd", "cmd/meo/cors.kd", "cmd/meo/preview.kd", "cmd/meo/process.kd", "cmd/meo/profile.kd", "cmd/meo/replay.kd", "cmd/meo/rpc.kd", "cmd/meo/serve.kd", "cmd/meo/tabs.kd", desktop, "tests/journey", "--direct-display"]
+    let args = ["build", platform, "--embed", renderer, "--embed", network, "--embed", actor, "-o", journey, "cmd/meo/main.kd", "cmd/meo/desktop.kd", "cmd/meo/draw.kd", "cmd/meo/identity.kd", "cmd/meo/local_login.kd", "cmd/meo/navigation.kd", "cmd/meo/cors.kd", "cmd/meo/preview.kd", "cmd/meo/process.kd", "cmd/meo/profile.kd", "cmd/meo/replay.kd", "cmd/meo/rpc.kd", "cmd/meo/serve.kd", "cmd/meo/tabs.kd", "cmd/meo/trials.kd", desktop, "tests/journey", "--direct-display"]
     let n = if linux {
         args.len
     } else {

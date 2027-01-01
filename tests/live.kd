@@ -84,11 +84,15 @@ func checkTool(addr: str, request: str, expected: str) -> !void uses /net:rw, /i
 
 // Write through 9P with a reference obtained over MCP, then click from
 // MCP and observe the new document through a second 9P file.
-func sharedPage(addr: str, fd: i32) -> !void uses /net:rw, /io/stdout:wo {
+func sharedPage(addr: str, fd: i32, review: bool) -> !void uses /net:rw, /io/stdout:wo {
     checkTool(addr, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", "protocolVersion")?
     checkTool(addr, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", "get_screenshot")?
     checkTool(addr, "{\"name\":\"get_policy\"}", "\"allow_script\":false")?
-    checkTool(addr, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"1\"}}", "script eval denied")?
+    checkTool(addr, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"1\"}}", if review {
+        "review mode"
+    } else {
+        "script eval denied"
+    })?
     let tree = post(addr, b"/mcp", b"{\"name\":\"get_a11y_tree\"}")
     var field: str
     var send: str
@@ -125,6 +129,23 @@ func sharedPage(addr: str, fd: i32) -> !void uses /net:rw, /io/stdout:wo {
         fail 14
     }
     let n = plan9.EncodeTwrite(tx[..], 7u16, 3u32, 0u64, body[..b.count])?
+    if review {
+        var buf: [384]u8
+        let call = format(buf[..], "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"try_actions\",\"arguments\":{{\"steps\":[{{\"name\":\"type_text\",\"ref\":\"{}\",\"text\":\"Orbit\"}},{{\"name\":\"click\",\"ref\":\"{}\"}}]}}}}}}", field, send) ?? ""
+        checkTool(addr, call, "Signal received from Orbit")?
+        checkTool(addr, "{\"name\":\"propose_trial\",\"arguments\":{\"id\":1}}", "\"status\":\"pending\"")?
+        checkTool(addr, body[..b.count].as_str(), "review mode")?
+        let blocked = exchangeKind(fd, tx[..n], plan9.P9_RLERROR)?
+        let code = plan9.DecodeRlerror(rx[..blocked])?
+        let read = plan9.EncodeTread(tx[..], 8u16, 4u32, 0u64, 8181u32)?
+        let length = exchange(fd, tx[..read])?
+        let source = plan9.DecodeRread(rx[..length])?
+        guard code == plan9.P9_EACCES && str.contains(source.as_str(), "Listening for a signal") && !str.contains(source.as_str(), "Orbit") else {
+            fail 18
+        }
+        println("PASS pending MCP proposal left the shared page unchanged and denied live writes over MCP and 9P")
+        return
+    }
     let wrote = exchange(fd, tx[..n])?
     let size = plan9.DecodeRwrite(rx[..wrote])?
     guard size as usize == b.count else {
@@ -169,7 +190,7 @@ func tabLimits(addr: str) -> !void uses /net:rw, /io/stdout:wo {
     println("PASS four isolated tabs, capacity, stable IDs, last-tab protection and state restoration")
 }
 
-func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
+func runLive(addr: str, p9: str, review: bool) -> !void uses /net:rw, /io/stdout:wo {
     let fd = net.dial_timeout(p9, 2000)?
     defer net.close(fd)
     var tx: [512]u8
@@ -180,7 +201,10 @@ func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
     let path = ["tabs", "0", "shot.png"]
     let w = plan9.EncodeTwalk(tx[..], 3u16, 1u32, 2u32, path[..])?
     let _walk = exchange(fd, tx[..w])?
-    sharedPage(addr, fd)?
+    sharedPage(addr, fd, review)?
+    if review {
+        return
+    }
     let request = """
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_screenshot"}}
 """.bytes()
@@ -235,9 +259,12 @@ func runLive(addr: str, p9: str) -> !void uses /net:rw, /io/stdout:wo {
 }
 
 func main() -> i32 uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
-    let args = ["--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", "--window", "--headless"]
+    let args = ["--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", "--window", "--headless", "--review"]
     let desktop = os.argc() > 1 && os.argv(1) == "--window"
-    let count = if desktop {
+    let review = desktop && os.argc() > 2 && os.argv(2) == "--review"
+    let count = if review {
+        8usize
+    } else if desktop {
         7usize
     } else {
         5usize
@@ -288,7 +315,7 @@ func main() -> i32 uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/std
         eprintln("Mèo did not start its loopback listeners")
         return 1
     }
-    let result = runLive(addr, p9)
+    let result = runLive(addr, p9, review)
     if result.err != 0 {
         eprintln("live transport check failed ({})", result.err)
         return 1

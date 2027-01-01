@@ -1,11 +1,59 @@
 pkg meo.compositor
 
 import (
+    meo.agent
     meo.protocol
     std.flate
     std.text
     std.window
 )
+
+test "comparison cards follow the same source line across different insertions" {
+    var b: Browser
+    b.review.pending = true
+    b.review.count = 2
+    b.review.trials[0].count = 1
+    b.review.trials[1].count = 1
+    let base = b"Totals\n- units\n0\n\n- cost\n0\n"
+    agent.SampleChanges(&mut b.review.trials[0], base, b"Totals\n- units\n5\n\n- cost\n25\n")
+    agent.SampleChanges(&mut b.review.trials[1], base, b"More information\nTotals\n- units\n2\n\n- cost\n10\n")
+    StartComparison(&mut b.review)
+    assert(comparison(&b.review, &b.review.trials[0]) == 0)
+    assert(comparison(&b.review, &b.review.trials[1]) == 1)
+    b.mx = 600
+    b.my = rowTop(&b.review.trials[0]) + 26
+    assert(reviewClick(&mut b) == REDRAW)
+    assert(comparison(&b.review, &b.review.trials[0]) == 1)
+    assert(comparison(&b.review, &b.review.trials[1]) == 2)
+    assert(!b.review.confirming && b.review.selected == 0)
+}
+
+test "native review requires two distinct clicks and changing a trial disarms approval" {
+    var b: Browser
+    b.review.count = 2
+    b.review.pending = true
+    b.review.selected = 1
+    var ev = window.WindowEvent.{ focused: true, pointer_x: 884, pointer_y: 674, buttons: 1 }
+    assert(WindowAction(&mut b, &ev) == REDRAW && !b.review.confirming)
+    ev.buttons = 0
+    let _up = WindowAction(&mut b, &ev)
+    ev.pointer_x = 1080
+    ev.buttons = 1
+    assert(WindowAction(&mut b, &ev) == REDRAW && b.review.confirming)
+    ev.pointer_x = 884
+    assert(WindowAction(&mut b, &ev) != APPROVE)
+    ev.buttons = 0
+    let _drop = WindowAction(&mut b, &ev)
+    ev.pointer_x = 130
+    ev.pointer_y = 265
+    ev.buttons = 1
+    assert(WindowAction(&mut b, &ev) == REDRAW && b.review.selected == 0 && !b.review.confirming)
+    ev.buttons = 0
+    ev.key_char = 13
+    assert(WindowAction(&mut b, &ev) != APPROVE)
+    ev.keys[9] = true
+    assert(WindowAction(&mut b, &ev) == REJECT)
+}
 
 test "bidirectional order preserves embedded digits and combining marks" {
     assert(visualOrder(b"ASCII shortcut") == 0)

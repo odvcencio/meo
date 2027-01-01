@@ -69,6 +69,76 @@ func replayCounter(b: &Browser) uses /proc:exec, /io/stdout:wo {
     println("PASS offline replay ran the counter's own JavaScript, compared both results and preserved the original")
 }
 
+// Run these through the shipping MCP parser with conflicting flags enabled.
+// Send only ordinary input. All effects come from the site's own code.
+func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
+    expectDenied(b, "{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://example.com/\"}}\n", "native approval")
+    expectDenied(b, "{\"name\":\"new_tab\"}\n", "review mode")
+    expectDenied(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"\"}}\n", "review mode")
+    expectDenied(b, "{\"name\":\"try_actions\",\"arguments\":{\"if_tab\":1,\"steps\":[]}}\n", "active tab changed")
+    var buf: [360]u8
+    var recommend = 2
+    if i == 7 {
+        let fields = ask(b, "{\"name\":\"find_elements\",\"arguments\":{\"role\":\"textbox\",\"name\":\"Hex Value\"}}\n")
+        let pattern = "\",\"role\":\"textbox\",\"name\":\"Hex Value"
+        let front = reference(fields, pattern, false)
+        let back = reference(fields, pattern, true)
+        assert(front != back)
+        let colors = ["888888", "336699", "002244"]
+        let expected = ["Ratio3.54:1", "Ratio5.99:1", "Ratio16:1"]
+        for j, color in colors {
+            let call = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"if_tab\":0,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"FFFFFF\"}}]}}}}\n", front, color, back) ?? ""
+            let result = ask(b, call)
+            assert(str.contains(result, expected[j]))
+            if str.contains(result, "Ratio16:1") {
+                recommend = 3
+            }
+        }
+        assert(recommend == 3)
+        println("PASS WebAIM compared three colors offline and identified the 16:1 result")
+    } else if i == 8 {
+        let id = taskRef(b, "textbox", "Find crate")
+        let call = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"serde\"}},{{\"name\":\"press_key\",\"key\":\"Enter\"}}]}}}}\n", id) ?? ""
+        let unsent = "\"sent\":false,\"url\":\"https://docs.rs/releases/search?query=serde\""
+        assert(str.contains(ask(b, call), unsent))
+        assert(str.contains(ask(b, "{\"name\":\"discard_trials\"}\n"), "\"trials\":[]"))
+        expectDenied(b, "{\"name\":\"propose_trial\",\"arguments\":{\"id\":1}}\n", "unknown trial")
+        assert(str.contains(ask(b, call), unsent))
+        assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "\"url\":\"https://docs.rs/\""))
+        println("PASS docs.rs unsent search preview and stale trial rejection")
+    } else {
+        let input = taskRef(b, "textbox", "Start typing or paste")
+        let texts = ["Bringing ideas to life, one page at a time.", "Explore Mèo", "Mèo 東京 hello."]
+        let counts = ["\"after\":\"43\\n\"", "\"after\":\"11\\n\"", "\"after\":\"13\\n\""]
+        for j, value in texts {
+            let call = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}}]}}}}\n", input, value) ?? ""
+            let reply = ask(b, call)
+            assert(str.contains(reply, counts[j]) && str.contains(reply, value))
+            if j == 2 {
+                expectDenied(b, call, "no trial slots")
+            }
+        }
+        println("PASS Character Count Online kept three independent Unicode results")
+    }
+    let call = format(buf[..], "{{\"name\":\"propose_trial\",\"arguments\":{{\"id\":{}}}}}\n", recommend) ?? ""
+    assert(str.contains(ask(b, call), "\"status\":\"pending\""))
+    expectDenied(b, "{\"name\":\"discard_trials\"}\n", "waiting for native review")
+    expectDenied(b, call, "waiting for native review")
+    expectDenied(b, "{\"name\":\"approve_trial\"}\n", "unknown tool")
+    expectDenied(b, "{\"name\":\"type_text\",\"arguments\":{\"ref\":\"e1\",\"text\":\"change\"}}\n", "review mode")
+    let status = ask(b, "{\"name\":\"review_status\"}\n")
+    assert(str.contains(status, "\"native_window\":false"))
+    assert(str.contains(status, format(buf[..], "\"recommended_id\":{}", recommend) ?? ""))
+    let page = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":1024}}\n")
+    if i == 7 {
+        assert(str.contains(page, "Ratio8.59:1") && !str.contains(page, "Ratio16:1"))
+    } else if i == 8 {
+        assert(!str.contains(page, "value=\\\"serde\\\""))
+    } else {
+        assert(str.contains(page, "Characters\\n0\\n") && !str.contains(page, "Explore Mèo"))
+    }
+}
+
 func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
     if i == 6 {
         let input = taskRef(b, "textbox", "Start typing or paste")

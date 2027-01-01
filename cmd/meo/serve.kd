@@ -172,7 +172,10 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
         var chromeDirty = false
         if windowMode {
             let previousWidth = compositor.PageWidth(&desk)
-            let action = nextAction(&mut ev)
+            let action = nextAction(&mut ev, origin)
+            if desk.review.count > 0 && previousWidth != compositor.PageWidth(&desk) {
+                endReview("invalidated", 0)
+            }
             dirty = dirty || previousWidth != compositor.PageWidth(&desk)
             if action == compositor.QUIT || (action == compositor.CLOSE && desk.count == 1) {
                 break

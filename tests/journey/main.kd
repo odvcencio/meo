@@ -3,7 +3,9 @@
 pkg main
 
 import (
+    meo.agent
     meo.compositor
+    meo.protocol
     std.cell
     std.window
 )
@@ -46,15 +48,67 @@ func click(ev: &mut window.WindowEvent, x: i32, y: i32) {
     ev.buttons = 1
 }
 
-func control(ev: &mut window.WindowEvent, role: str, label: str) {
+func target(role: str, label: str) -> usize {
     for i in 0..desk.lens.count {
         let item = &desk.lens.items[i]
         if item.role.as_str() == role && item.label.as_str() == label {
-            click(ev, item.x + item.w / 2, item.y + item.h / 2 + compositor.TOP - desk.lens.scroll)
-            return
+            return i
         }
     }
     assert(false)
+    return 0
+}
+
+func control(ev: &mut window.WindowEvent, role: str, label: str) {
+    let item = &desk.lens.items[target(role, label)]
+    click(ev, item.x + item.w / 2, item.y + item.h / 2 + compositor.TOP - desk.lens.scroll)
+}
+
+var answer: [196608]u8
+
+// Only the test entry point can interleave trial requests with simulated
+// native input. The actor gets neither a renderer handle nor page content.
+func requestTrial(origin: &mut cell.CellHandle, call: str) -> str uses /fs:ro, /proc:exec {
+    var a: agent.ToolAction
+    var error: []u8 = b""
+    let policy = protocol.DefaultPolicy()
+    assert(agent.ParseToolCall(&policy, call.bytes(), &mut a, &mut error) == agent.MCP_OK)
+    var dirty = false
+    let n = trialTool(&a, origin, answer[..], &mut dirty)
+    let reply = answer[..n].as_str()
+    assert(reply.starts_with("{\"ok\":true,"), "trial failed {}", reply)
+    return reply
+}
+
+func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec {
+    var buf: [320]u8
+    if name == "try-signals" {
+        let field = desk.lens.items[target("textbox", "Call sign")].id
+        let send = desk.lens.items[target("button", "Send signal")].id
+        let values = ["Orbit", "Mèo"]
+        for value in values {
+            let call = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", field, value, send) ?? ""
+            let result = requestTrial(origin, call)
+            assert(str.contains(result, "Signal received from Orbit"))
+        }
+        assert(str.contains(requestTrial(origin, "{\"name\":\"review_status\"}"), "Signal received from Mèo"))
+    } else {
+        let label = if name == "try-link" {
+            "Root Zone Management"
+        } else {
+            "[–]"
+        }
+        let id = desk.lens.items[target("link", label)].id
+        let call = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", id) ?? ""
+        let result = requestTrial(origin, call)
+        if name == "try-link" {
+            assert(str.contains(result, "\"sent\":false,\"url\":\"https://www.iana.org/domains/root\"") && compositor.Current(&desk).as_str() == "https://www.iana.org/")
+        } else {
+            assert(str.contains(result, "[3 more]") && !str.contains(desk.reader[..desk.readerLen].as_str(), "[3 more]"))
+        }
+    }
+    let call = format(buf[..], "{{\"name\":\"propose_trial\",\"id\":{}}}", desk.review.nextId) ?? ""
+    assert(str.contains(requestTrial(origin, call), "\"status\":\"pending\""))
 }
 
 func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
@@ -62,6 +116,17 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     let page = desk.reader[..desk.readerLen].as_str()
     if name == "home" {
         assert(desk.count == 1 && url == "about:meo" && str.contains(page, "Listening for a signal"))
+    } else if name == "review" {
+        assert(desk.review.pending && desk.review.selected == 1 && desk.review.count == 2 && str.contains(page, "Listening for a signal"))
+        frame()
+    } else if name == "rejected" {
+        assert(desk.review.status == "rejected" && desk.review.count == 0 && str.contains(page, "Listening for a signal"))
+    } else if name == "adopted" {
+        assert(desk.review.status == "applied" && desk.review.decision == 3 && desk.review.count == 0 && str.contains(page, "Signal received from Orbit"))
+    } else if name == "approved-link" {
+        assert(desk.review.status == "applied" && url == "https://www.iana.org/domains/root")
+    } else if name == "approved-collapse" {
+        assert(desk.review.status == "applied" && str.contains(page, "[3 more]") && !str.contains(page, "the rising star"))
     } else if name == "lens-on" || name == "lens-off" {
         assert(desk.lensOpen == (name == "lens-on"))
         assert(fb.w == compositor.PageWidth(&desk) as usize)
@@ -165,7 +230,7 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
         assert(desk.active == 0 && str.contains(page, "Signal received from Kuda"))
     } else if name == "finished" {
         assert(desk.count == 1 && desk.active == 0 && desk.panel == 3 && desk.savedCount == 1)
-        assert(str.contains(page, "Signal received from Kuda") && captured == 3)
+        assert(str.contains(page, "Signal received from Kuda") && captured == 4)
         complete = true
     } else {
         return false
@@ -174,7 +239,7 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     return true
 }
 
-func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
+func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8 uses /fs:ro, /proc:exec, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
     *ev = window.WindowEvent.{ focused: true, draw_cursor: true, pointer_x: desk.mx, pointer_y: desk.my }
     if releaseInput {
         releaseInput = false
@@ -192,6 +257,10 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
     assert(read.err == 0 && read.val > 0)
     step += 1
     let name = buf[..read.val].as_str()
+    if name == "try-signals" || name == "try-link" || name == "try-collapse" {
+        propose(origin, name)
+        return compositor.REDRAW
+    }
     if checkpoint(name) {
         if complete {
             return compositor.QUIT
@@ -219,8 +288,14 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
         control(ev, "link", "Search")
     } else if name == "submit-search" {
         control(ev, "button", "Go")
-    } else if name == "root-link" {
-        control(ev, "link", "Root Zone Management")
+    } else if name == "discard" {
+        click(ev, 130, 675)
+    } else if name == "choose-first" {
+        click(ev, 125, 265)
+    } else if name == "continue" {
+        click(ev, 1100, 675)
+    } else if name == "confirm" {
+        click(ev, 885, 675)
     } else if name == "toggle-lens" {
         click(ev, 1050, 22)
     } else if name == "replay-click" {
@@ -260,8 +335,8 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
 
 func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     online = os.argc() > 3 && os.argv(3) == "--desktop-web"
-    guard (os.argc() == 3 || online) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
-        eprintln("usage: journey --window --headless")
+    guard (os.argc() == 4 && os.argv(3) == "--review" || online) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
+        eprintln("usage: journey --window --headless --review")
         return 2
     }
     var path: [1024]u8
@@ -278,7 +353,7 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     defer cell.Close(&mut actor)
     let rc = browser()
     assert(rc == 0 && complete)
-    let local = ["signal.png", "guide.png", "mars.png"]
+    let local = ["review.png", "signal.png", "guide.png", "mars.png"]
     let sites = ["iana.png", "root.png", "news.png", "thread.png", "collapsed.png", "search.png", "results.png"]
     let names = if online {
         sites[..]

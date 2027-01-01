@@ -3,6 +3,7 @@
 pkg meo.compositor
 
 import (
+    meo.agent
     meo.protocol
     std.text
     std.window
@@ -28,6 +29,8 @@ const (
     SCROLL: u8 = 11u8
     QUIT: u8 = 12u8
     REPLAY: u8 = 13u8
+    APPROVE: u8 = 14u8
+    REJECT: u8 = 15u8
 )
 
 struct Address {
@@ -41,6 +44,7 @@ struct Tab {
     sourceId: u32,
     blocked: u32,
     replayable: bool,
+    edited: bool,
     entries: [24]Address,
     index: usize,
     count: usize,
@@ -55,7 +59,25 @@ struct Activity {
     ok: bool,
 }
 
+struct Review {
+    enabled: bool,
+    nativeWindow: bool,
+    pending: bool,
+    confirming: bool,
+    source: u32,
+    nextId: u32,
+    selected: usize,
+    recommended: usize,
+    compareStart: usize,
+    compareEnd: usize,
+    count: usize,
+    trials: [3]agent.Trial,
+    status: str,
+    decision: u32,
+}
+
 struct Browser {
+    review: Review,
     tabs: [4]Tab,
     nextId: u32,
     count: usize,
@@ -498,6 +520,21 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
     b.mx = ev.pointer_x
     b.my = ev.pointer_y
     let click = PointerDown(&mut b.input, ev)
+    if b.review.pending {
+        let escape = edge(b, ev, 9)
+        let _key = KeyPress(&mut b.input, ev)
+        if escape {
+            return REJECT
+        }
+        if click {
+            return reviewClick(b)
+        }
+        return if moved || released {
+            REDRAW
+        } else {
+            STAY
+        }
+    }
     if !b.input.pressed {
         b.dragging = false
     }

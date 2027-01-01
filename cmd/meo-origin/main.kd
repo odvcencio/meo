@@ -416,7 +416,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             } else if (hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE || hdr.op == protocol.OP_ACT_SELECT) && pay.len >= 4 {
                 target = engine.FindDomByRef(&ax, protocol.GetU32Le(pay, 0))
             }
-            if target < 0i32 || target as usize >= visible.node_count || visible.nodes[target as usize].disabled {
+            if target < 0i32 || target as usize >= visible.node_count || visible.nodes[target as usize].disabled || (hdr.flags == 1 && (editor.active || visible.nodes[target as usize].privateInput)) {
                 sendResp(protocol.OP_RESP_ERR, b"unavailable control")
                 continue
             }

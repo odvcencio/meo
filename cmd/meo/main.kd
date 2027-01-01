@@ -69,6 +69,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --a11y | --dump | --text  Print controls, Markdown or both")
             println("  --mcp ADDR | --plan9 ADDR Serve the tab over HTTP or 9P, or both")
             println("  --agent                   Start MCP on stdio with browser input and public web resources")
+            println("  --review                  Restrict agents to inspection and offline trials. Apply only in the native window")
             println("  --web-resources           Enable anonymous HTTPS resources and API reads with CORS")
             println("  --mcp-stdio               Read one JSON-RPC request per line")
             println("  --allow-origin HOST       Limit navigation to named hosts (repeatable)")
@@ -190,6 +191,9 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             if !protocol.ClientOrigin(postOrigin.bytes(), postOrigin.bytes()) {
                 return 2
             }
+        } else if a == "--review" {
+            desk.review.enabled = true
+            desk.review.status = "idle"
         } else if a == "--allow-mutate" {
             policy.allow_mutate = true
         } else if a == "--allow-script" {
@@ -211,6 +215,12 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             url = a
         }
         i += 1
+    }
+    if desk.review.enabled {
+        // Flag order never grants the agent an alternative live input path.
+        desk.review.nativeWindow = windowMode && !hidden
+        policy.allow_mutate = false
+        policy.allow_script = false
     }
     if !openProfile() {
         eprintln("Mèo: invalid storage profile")
@@ -303,7 +313,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     desk.count = 1
     desk.nextId = 1u32
     desk.mutable = policy.allow_mutate
-    recordLoads = windowMode || policy.allow_mutate
+    recordLoads = windowMode || policy.allow_mutate || desk.review.enabled
     desk.mcp = mcpAddr.len > 0 || stdio
     desk.plan9 = plan9Addr.len > 0
     defer closeParked()

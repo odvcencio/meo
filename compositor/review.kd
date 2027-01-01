@@ -1,0 +1,272 @@
+pkg meo.compositor
+
+import (
+    meo.agent
+    meo.protocol
+    std.text
+)
+
+// Match by the source byte range, never by line number in an edited page.
+// An insertion can move every following result down by several rows.
+func comparison(r: &Review, t: &agent.Trial) -> usize {
+    if r.compareEnd > r.compareStart {
+        for i in 0..t.shown {
+            let row = &t.samples[i]
+            if row.start == r.compareStart && row.end == r.compareEnd {
+                return i
+            }
+        }
+    }
+    return t.shown
+}
+
+func rowTop(t: &agent.Trial) -> i32 {
+    return 327 + t.count as i32 * 54
+}
+
+func visibleRows(t: &agent.Trial) -> usize {
+    let capacity = ((602 - rowTop(t)) / 26 + 1) as usize
+    return if t.shown < capacity {
+        t.shown
+    } else {
+        capacity
+    }
+}
+
+func StartComparison(r: &mut Review) {
+    r.compareStart = 0
+    r.compareEnd = 0
+    if r.count < 2 {
+        return
+    }
+    let t = &r.trials[r.selected]
+    for i in 0..visibleRows(t) {
+        let row = &t.samples[i]
+        if row.beforeLen == 0 || row.afterLen == 0 || text.Find(row.before[..row.beforeLen], b"[input").is_some() {
+            continue
+        }
+        r.compareStart = row.start
+        r.compareEnd = row.end
+        for j in 0..r.count {
+            let other = &r.trials[j]
+            if j != r.selected && comparison(r, other) < other.shown {
+                return
+            }
+        }
+    }
+    r.compareEnd = 0
+}
+
+// Opening the chooser never arms approval. A second click at a different
+// position is required. Changing the selection disarms it again.
+func reviewClick(b: &mut Browser) -> u8 {
+    let r = &mut b.review
+    if !r.pending || r.count == 0 {
+        return STAY
+    }
+    for i in 0..r.count {
+        if over(b, 48, 226 + 118 * i as i32, 338, 104) {
+            r.selected = i
+            r.confirming = false
+            return REDRAW
+        }
+    }
+    let t = &r.trials[r.selected]
+    if r.count > 1 && !r.confirming {
+        for i in 0..visibleRows(t) {
+            let row = &t.samples[i]
+            if row.end > row.start && over(b, 432, rowTop(t) + i as i32 * 26 - 4, 766, 25) {
+                r.compareStart = row.start
+                r.compareEnd = row.end
+                return REDRAW
+            }
+        }
+    }
+    if over(b, 48, 653, 172, 46) {
+        return REJECT
+    }
+    if !r.confirming && over(b, 1020, 653, 196, 46) {
+        r.confirming = true
+        return REDRAW
+    }
+    if r.confirming && over(b, 802, 653, 202, 46) {
+        return APPROVE
+    }
+    if r.confirming && over(b, 1020, 653, 196, 46) {
+        r.confirming = false
+    }
+    return REDRAW
+}
+
+func reviewButton(f: &mut Framebuffer, b: &Browser, x: i32, w: i32, title: []u8, primary: bool) {
+    let hover = over(b, x, 653, w, 46)
+    let bg = if primary {
+        if hover {
+            INK
+        } else {
+            MINT
+        }
+    } else if hover {
+        LINE
+    } else {
+        HOVER
+    }
+    rounded(f, x, 653, w, 46, 10, bg)
+    let offset = (w - protocol.Measure(title, 5u8, true)) / 2
+    Label(f, x + offset, 668, w - offset, 5, true, if primary {
+        BASE
+    } else {
+        INK
+    }, title)
+}
+
+func choice(f: &mut Framebuffer, b: &Browser, i: usize) {
+    let r = &b.review
+    let t = &r.trials[i]
+    let y = 226 + 118 * i as i32
+    let selected = r.selected == i
+    let fill = if selected {
+        0x292640u32
+    } else if over(b, 48, y, 338, 104) {
+        HOVER
+    } else {
+        PANEL
+    }
+    rounded(f, 48, y, 338, 104, 12, if selected {
+        LILAC
+    } else {
+        LINE
+    })
+    rounded(f, 49, y + 1, 336, 102, 11, fill)
+    var buf: [64]u8
+    let id = format(buf[..], "Trial {}", t.id) ?? ""
+    Label(f, 68, y + 14, 120, 1, true, INK, id.bytes())
+    if r.recommended == i {
+        rounded(f, 220, y + 11, 148, 24, 8, 0x173633u32)
+        Label(f, 234, y + 15, 132, 6, true, MINT, b"Agent recommends")
+    }
+    let first = &t.steps[0]
+    caption(f, 68, y + 45, 296, INK, if first.size != 0 {
+        first.value[..first.size]
+    } else {
+        first.target[..first.length]
+    })
+    let matchRow = comparison(r, t)
+    if matchRow < t.shown {
+        let row = &t.samples[matchRow]
+        caption(f, 68, y + 73, 295, MINT, if row.afterLen > 0 {
+            row.after[..row.afterLen]
+        } else {
+            b"Removed"
+        })
+        return
+    }
+    Label(f, 68, y + 73, 300, 5, false, if selected {
+        LILAC
+    } else {
+        MUTED
+    }, if t.urlLen > 0 {
+        b"Open a link"
+    } else if r.compareEnd > 0 {
+        b"No matching excerpt"
+    } else {
+        b"Local changes"
+    })
+}
+
+func drawReview(f: &mut Framebuffer, b: &Browser) {
+    let r = &b.review
+    let t = &r.trials[r.selected]
+    fillRect(f, 0, TOP, 1264, PAGE_H, BASE)
+    Label(f, 48, 126, 1150, 3, true, INK, if r.confirming {
+        b"Confirm your choice"
+    } else {
+        b"Compare offline trials"
+    })
+    Label(f, 49, 170, 1160, 1, false, MUTED, if r.confirming {
+        b"Check the actions below. You can still go back or discard all trials."
+    } else if r.count > 1 && t.shown > 0 {
+        b"Your live tab is unchanged. Select a trial or click a changed row to compare it across trials."
+    } else {
+        b"Your live tab is unchanged. Inspect the actions and outcome before continuing."
+    })
+    for i in 0..r.count {
+        choice(f, b, i)
+    }
+    rounded(f, 414, 226, 802, 399, 12, PANEL)
+    var buf: [96]u8
+    let id = format(buf[..], "Trial {}     /     Source tab {}", t.id, r.source) ?? ""
+    Label(f, 440, 247, 620, 1, true, LILAC, id.bytes())
+    Label(f, 1060, 248, 138, 5, true, MUTED, b"OFFLINE")
+    for i in 0..t.count {
+        let step = &t.steps[i]
+        let y = 285 + i as i32 * 54
+        let action = format(buf[..], "{}. {}   e{}", i + 1, agent.StepName(step), step.ref) ?? ""
+        Label(f, 440, y, 210, 5, true, INK, action.bytes())
+        Label(f, 652, y, 540, 5, false, MUTED, step.target[..step.length])
+        if step.op == protocol.OP_ACT_TYPE || step.op == protocol.OP_ACT_SELECT {
+            Label(f, 460, y + 22, 700, 5, false, MINT, if step.size == 0 {
+                b"(clear field)"
+            } else {
+                step.value[..step.size]
+            })
+        }
+    }
+    let divider = rowTop(t) - 44
+    fillRect(f, 440, divider, 750, 1, LINE)
+    if t.urlLen != 0 {
+        Label(f, 440, divider + 17, 740, 5, true, AMBER, b"Unsent GET    /    Opening this URL will contact the site")
+        Label(f, 440, divider + 48, 760, 5, false, INK, t.url[..t.urlLen])
+        Label(f, 440, divider + 82, 740, 5, false, MUTED, b"Only this destination will be opened. The trial steps are discarded.")
+    } else if t.shown == 0 {
+        Label(f, 440, divider + 17, 740, 5, false, MUTED, b"No visible text change in the preview.")
+    } else {
+        let rows = visibleRows(t)
+        Label(f, 440, divider + 14, 360, 5, true, MUTED, b"Before")
+        Label(f, 825, divider + 14, 160, 5, true, MINT, b"After")
+        Label(f, 990, divider + 14, 200, 5, true, AMBER, if t.more || t.shown > rows {
+            b"Site text  /  partial view"
+        } else {
+            b"Site text  /  excerpts"
+        })
+        let matchRow = comparison(r, t)
+        for i in 0..rows {
+            let row = &t.samples[i]
+            let y = rowTop(t) + i as i32 * 26
+            if i == matchRow {
+                rounded(f, 432, y - 4, 766, 25, 5, 0x173633u32)
+                fillRect(f, 432, y - 3, 3, 23, MINT)
+            } else if r.count > 1 && !r.confirming && row.end > row.start && over(b, 432, y - 4, 766, 25) {
+                rounded(f, 432, y - 4, 766, 25, 5, HOVER)
+            } else if i % 2 == 0 {
+                rounded(f, 432, y - 4, 766, 25, 5, 0x202133u32)
+            }
+            caption(f, 440, y, 355, MUTED, if row.beforeLen == 0 {
+                b"—"
+            } else {
+                row.before[..row.beforeLen]
+            })
+            caption(f, 825, y, 360, INK, if row.afterLen == 0 {
+                b"—"
+            } else {
+                row.after[..row.afterLen]
+            })
+        }
+    }
+    reviewButton(f, b, 48, 172, b"Discard all", false)
+    if r.confirming {
+        Label(f, 247, 668, 550, 5, false, AMBER, if t.urlLen != 0 {
+            b"The site may redirect and load other resources."
+        } else {
+            b"This replaces the live page and applies its storage changes."
+        })
+        reviewButton(f, b, 802, 202, if t.urlLen != 0 {
+            b"Open URL"
+        } else {
+            b"Apply changes"
+        }, true)
+        reviewButton(f, b, 1020, 196, b"Back", false)
+    } else {
+        reviewButton(f, b, 1020, 196, b"Continue", true)
+    }
+}

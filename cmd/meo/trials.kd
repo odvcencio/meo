@@ -1,0 +1,317 @@
+pkg main
+
+import (
+    meo.agent
+    meo.compositor
+    meo.protocol
+    std.cell
+    std.text
+)
+
+// No trial has a tab ID. Its handle is inaccessible to MCP, 9P and ordinary
+// tab switching. The only operations on it after staging are adopt or close.
+struct Snapshot {
+    bytes: [protocol.READ_PAGE_BYTES + 4]u8,
+    size: usize,
+}
+
+var trialCells: [3]cell.CellHandle
+
+var outcomes: [3]Snapshot
+
+var initial: Snapshot
+
+var observed: Snapshot
+
+var originalAddress: compositor.Address
+
+var trialLens: protocol.Lens
+
+var trialInfo: [131072]u8
+
+func snapshotText(h: &mut cell.CellHandle, page: &mut Snapshot) -> bool uses /proc:exec {
+    var range: [8]u8
+    protocol.PutU32Le(range[..], 4, protocol.READ_PAGE_BYTES as u32)
+    let r = ipcCall(h, protocol.OP_QUERY_MARKDOWN, 4, range[..], page.bytes[..])
+    if r.is_none() || r.val.len < 4 || protocol.GetU32Le(r.val, 0) != 0 || !text.ValidUTF8(r.val[4..]) {
+        return false
+    }
+    page.size = r.val.len
+    return true
+}
+
+func matchesInitial(h: &mut cell.CellHandle) -> bool uses /proc:exec {
+    return snapshotText(h, &mut observed) && text.Equal(observed.bytes[..observed.size], initial.bytes[..initial.size])
+}
+
+func sourceReady() -> bool {
+    let tab = &desk.tabs[desk.active]
+    return !tab.edited && tab.replayable && !tab.offline && publicSize == 0 && tab.id == desk.review.source && text.Equal(compositor.Current(&desk), originalAddress.bytes[..originalAddress.len])
+}
+
+func endReview(status: str, id: u32) uses /proc:exec {
+    let review = &mut desk.review
+    for i in 0..review.count {
+        release(&mut trialCells[i])
+        review.trials[i] = agent.Trial.{  }
+        outcomes[i].size = 0
+    }
+    initial.size = 0
+    review.pending = false
+    review.confirming = false
+    review.count = 0
+    review.status = status
+    review.decision = id
+}
+
+// Bind the visible label to the actual target before each step. Reject
+// private fields in the renderer as well, including a focused Enter target.
+func nameTarget(h: &mut cell.CellHandle, step: &mut agent.Step) -> bool uses /proc:exec {
+    let data = ipcCall(h, protocol.OP_PAGE_INFO, 0, b"", trialInfo[..])
+    if data.is_none() || !protocol.DecodeLens(data.val, &mut trialLens) {
+        return false
+    }
+    for i in 0..trialLens.count {
+        let item = &trialLens.items[i]
+        if item.id != step.ref || (step.op == protocol.OP_KEY && !item.focused) {
+            continue
+        }
+        let label = text.TrimAscii(item.label)
+        if label.len > step.target.len || !agent.ReviewText(label, 540) {
+            return false
+        }
+        step.length = text.Put(step.target[..], 0, label)
+        return true
+    }
+    return false
+}
+
+// A final navigation is a preview of the exact unsent URL. Do not send a
+// form body or interpret a resource frame as a link.
+func previewGet(t: &mut agent.Trial, ref: []u8) -> bool {
+    let base = compositor.Current(&desk)
+    if ref.len == 0 || ref[0] <= 32 || !base.as_str().starts_with("https://") {
+        return false
+    }
+    let n = protocol.ResourceUrl(base, ref, t.url[..])
+    for c in t.url[..n] {
+        if c <= 32 || c > 126 || c == 92 {
+            return false
+        }
+    }
+    let policy = protocol.DefaultPolicy()
+    if n == 0 || protocol.CheckNavigation(&policy, t.url[..n]).err != 0 || !agent.ReviewText(t.url[..n], 760) {
+        return false
+    }
+    t.urlLen = n
+    return true
+}
+
+// This path has no broker, clock, profile or Factotum handle. Only the
+// recorded startup and local timers can deliver data to the candidate.
+func runTrial(h: &mut cell.CellHandle, t: &mut agent.Trial) -> bool uses /proc:exec {
+    var input: [128]u8
+    var output: [protocol.FORM_REQUEST]u8
+    var ticks: usize
+    for i in 0..t.count {
+        let s = &mut t.steps[i]
+        if s.op == protocol.OP_KEY {
+            s.ref = t.steps[i - 1].ref
+        }
+        if !nameTarget(h, s) {
+            return false
+        }
+        let n = agent.StepPayload(s, input[..])
+        var reply = ipcCall(h, s.op, 1u8, input[..n], output[..])
+        while reply.is_some() && reply.val.len == 2 && reply.val[0] == protocol.TIMER && reply.val[1] <= 100 && ticks < protocol.TIMER_LIMIT {
+            ticks += 1
+            reply = ipcCall(h, protocol.OP_RESOURCE, 0, b"", output[..])
+        }
+        if reply.is_none() {
+            return false
+        }
+        if reply.val.len > 0 {
+            return i + 1 == t.count && (s.op == protocol.OP_ACT_CLICK || s.op == protocol.OP_KEY) && previewGet(t, reply.val)
+        }
+    }
+    return true
+}
+
+func stageTrial(origin: &mut cell.CellHandle, steps: []u8) -> str uses /fs:ro, /proc:exec {
+    let r = &mut desk.review
+    if r.count == r.trials.len || desk.count + r.count >= desk.tabs.len || r.nextId >= 999999999u32 {
+        return "no trial slots available"
+    }
+    let idx = r.count
+    var t: agent.Trial
+    if !agent.ParseSteps(steps, &mut t) {
+        return "invalid steps or input too long to review"
+    }
+    if idx == 0 {
+        r.source = desk.tabs[desk.active].id
+        compositor.WriteAddress(&mut originalAddress, compositor.Current(&desk))
+        if !sourceReady() || !snapshotText(origin, &mut initial) {
+            return "requires a fresh replayable page with complete readable text"
+        }
+    } else if !sourceReady() || !matchesInitial(origin) {
+        endReview("invalidated", 0)
+        return "source page changed"
+    }
+    let h = &mut trialCells[idx]
+    if !freshRenderer(true, h) {
+        return "could not reproduce initial page"
+    }
+    if !matchesInitial(h) || !runTrial(h, &mut t) {
+        release(h)
+        return "trial diverged, requested a network effect or used an unavailable control"
+    }
+    if t.urlLen > 0 {
+        release(h)
+    } else {
+        let result = &mut outcomes[idx]
+        if !snapshotText(h, result) {
+            release(h)
+            return "trial result cannot be compared"
+        }
+        agent.SampleChanges(&mut t, initial.bytes[4..initial.size], result.bytes[4..result.size])
+    }
+    r.nextId += 1u32
+    t.id = r.nextId
+    r.trials[idx] = t
+    r.count += 1
+    r.status = "exploring"
+    r.decision = 0
+    return ""
+}
+
+func trialStatus(mut out: []mut u8) -> usize {
+    let r = &desk.review
+    var p = text.Put(out, 0, b"{\"ok\":true,\"taint\":\"untrusted_web\",\"status\":\"")
+    p = text.Put(out, p, r.status.bytes())
+    p = text.Put(out, p, if r.nativeWindow {
+        b"\",\"native_window\":true,\"source_id\":"
+    } else {
+        b"\",\"native_window\":false,\"source_id\":"
+    })
+    p = protocol.appendU32Ascii(out, p, r.source)
+    if r.pending {
+        p = text.Put(out, p, b",\"recommended_id\":")
+        p = protocol.appendU32Ascii(out, p, r.trials[r.recommended].id)
+    }
+    if r.decision != 0 {
+        p = text.Put(out, p, b",\"decision_id\":")
+        p = protocol.appendU32Ascii(out, p, r.decision)
+    }
+    p = text.Put(out, p, b",\"trials\":[")
+    for i in 0..r.count {
+        let t = &r.trials[i]
+        if i != 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"id\":")
+        p = protocol.appendU32Ascii(out, p, t.id)
+        if t.urlLen != 0 {
+            p = text.Put(out, p, b",\"method\":\"GET\",\"sent\":false,\"url\":\"")
+            p = protocol.AppendJsonEscaped(out, p, t.url[..t.urlLen])
+            p = text.Put(out, p, b"\"}")
+        } else {
+            let page = &outcomes[i]
+            p = agent.AppendChanges(initial.bytes[4..initial.size], page.bytes[4..page.size], false, false, out[..p + 49152], p)
+        }
+    }
+    return text.Put(out, p, b"]}")
+}
+
+func trialTool(a: &agent.ToolAction, origin: &mut cell.CellHandle, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
+    let r = &mut desk.review
+    if !r.enabled {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"start Mèo with --review\"}")
+    }
+    if a.kind == agent.ACT_REVIEW {
+        return trialStatus(out)
+    }
+    if r.pending {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"waiting for native review\"}")
+    }
+    if a.kind == agent.ACT_TRY {
+        let err = stageTrial(origin, a.arg_buf[..a.arg_len])
+        if err.len > 0 {
+            let p = text.Put(out, 0, b"{\"ok\":false,\"error\":\"")
+            let n = text.Put(out, p, err.bytes())
+            return text.Put(out, n, b"\"}")
+        }
+    } else if a.kind == agent.ACT_DISCARD {
+        endReview("discarded", 0)
+    } else {
+        var index = r.count
+        for i in 0..r.count {
+            if r.trials[i].id == a.number {
+                index = i
+            }
+        }
+        if index == r.count {
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"unknown trial\"}")
+        }
+        if !sourceReady() || !matchesInitial(origin) {
+            endReview("invalidated", 0)
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"source page changed\"}")
+        }
+        r.recommended = index
+        r.selected = index
+        compositor.StartComparison(r)
+        r.pending = true
+        r.confirming = false
+        r.status = "pending"
+        desk.dragging = false
+        resetPanel()
+    }
+    * dirty = true
+    return trialStatus(out)
+}
+
+// Only WindowAction can emit these two decisions. Adopt the selected
+// renderer intact so no page handler runs a second time on approval.
+func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    let r = &desk.review
+    if !r.enabled || !r.pending || r.selected >= r.count {
+        return false
+    }
+    let t = &r.trials[r.selected]
+    let id = t.id
+    if action == compositor.REJECT {
+        endReview("rejected", id)
+        desk.note = "Trials discarded. The original page is unchanged."
+        return true
+    }
+    if action != compositor.APPROVE || !r.confirming || !sourceReady() || !matchesInitial(origin) {
+        endReview("invalidated", id)
+        desk.note = "Review expired. Nothing was applied."
+        return true
+    }
+    var ok = false
+    if t.urlLen != 0 {
+        ok = navigate(t.url[..t.urlLen], policy, origin, broker, url, urlLen)
+    } else {
+        let chosen = &mut trialCells[r.selected]
+        let expected = &outcomes[r.selected]
+        if chosen.owned && snapshotText(chosen, &mut observed) && text.Equal(observed.bytes[..observed.size], expected.bytes[..expected.size]) && pullStorage(chosen, url[..* urlLen]) {
+            release(origin)
+            * origin = *chosen
+            chosen.owned = false
+            desk.tabs[desk.active].edited = true
+            resetPanel()
+            ok = true
+        }
+    }
+    endReview(if ok {
+        "applied"
+    } else {
+        "failed"
+    }, id)
+    desk.note = if ok {
+        "Approved trial applied. Other trials discarded."
+    } else {
+        "Could not apply this trial. Check the current page."
+    }
+    return true
+}

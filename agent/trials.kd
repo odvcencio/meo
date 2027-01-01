@@ -1,0 +1,163 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+// Trial plans contain normalized renderer input only. The browser never
+// interprets a nested tool request, script or URL supplied by the caller.
+struct Step {
+    op: u8,
+    ref: u32,
+    value: [96]u8,
+    size: usize,
+    byValue: bool,
+    target: [128]u8,
+    length: usize,
+}
+
+struct Trial {
+    id: u32,
+    count: usize,
+    steps: [4]Step,
+    url: [2048]u8,
+    urlLen: usize,
+    samples: [8]Change,
+    shown: usize,
+    more: bool,
+}
+
+struct Change {
+    start: usize,
+    end: usize,
+    before: [192]u8,
+    beforeLen: usize,
+    after: [192]u8,
+    afterLen: usize,
+}
+
+// A confirmation must fit on one line. Refuse invisible formatting
+// controls that could change how the trusted text is read.
+func ReviewText(s: []u8, width: i32) -> bool {
+    var pos: usize
+    while pos < s.len {
+        let cp = text.NextCodepoint(s, pos)
+        if cp.err != 0 {
+            return false
+        }
+        let v = cp.val.value
+        if v < 32 || (v >= 127 && v <= 159) || v == 173 || v == 1564 || (v >= 8203 && v <= 8207) || (v >= 8232 && v <= 8238) || (v >= 8288 && v <= 8303) || v == 65279 {
+            return false
+        }
+        pos = cp.val.next
+    }
+    return protocol.Measure(s, 5u8, false) <= width
+}
+
+func parseStep(raw: []u8, previous: u8, s: &mut Step) -> bool {
+    if !validObject(raw) || json.FindFieldValue(raw, b"arguments").is_some() || json.FindFieldValue(raw, b"if_tab").is_some() {
+        return false
+    }
+    var buf: [32]u8
+    let n = jsonFindStrField(raw, b"name", buf[..])
+    let name = buf[..n ?? 0usize].as_str()
+    s.op = match name {
+        "type_text" => protocol.OP_ACT_TYPE,
+        "select_option" => protocol.OP_ACT_SELECT,
+        "click" => protocol.OP_ACT_CLICK,
+        "press_key" => protocol.OP_KEY,
+        _ => 0u8,
+    }
+    if s.op == 0 {
+        return false
+    }
+    if s.op == protocol.OP_KEY {
+        let key = jsonFindStrField(raw, b"key", buf[..])
+        return previous == protocol.OP_ACT_TYPE && buf[..key ?? 0usize].as_str() == "Enter" && json.FindFieldValue(raw, b"ref").is_none()
+    }
+    let ref = jsonFindStrField(raw, b"ref", buf[..])
+    s.ref = parseRefId(buf[..ref ?? 0usize])
+    if s.ref == 0 {
+        return false
+    }
+    if s.op == protocol.OP_ACT_CLICK {
+        return true
+    }
+    var field: []u8 = b"text"
+    if s.op == protocol.OP_ACT_SELECT {
+        s.byValue = json.FindFieldValue(raw, b"value").is_some()
+        if s.byValue == json.FindFieldValue(raw, b"label").is_some() {
+            return false
+        }
+        field = if s.byValue {
+            b"value"
+        } else {
+            b"label"
+        }
+    }
+    let size = jsonFindStrField(raw, field, s.value[..])
+    if size.is_none() {
+        return false
+    }
+    s.size = size.val
+    return ReviewText(s.value[..s.size], 620)
+}
+
+func ParseSteps(raw: []u8, t: &mut Trial) -> bool {
+    var entries = json.NewArrIter(raw)
+    if entries.err != 0 {
+        return false
+    }
+    * t = Trial.{  }
+    var prev: u8
+    while true {
+        let entry = entries.val.Next()
+        if entry.err != 0 {
+            return false
+        }
+        if entry.val.len == 0 {
+            return t.count > 0
+        }
+        if t.count == t.steps.len || !parseStep(entry.val, prev, &mut t.steps[t.count]) {
+            return false
+        }
+        prev = t.steps[t.count].op
+        t.count += 1
+    }
+    return false
+}
+
+func StepName(s: &Step) -> str {
+    if s.op == protocol.OP_ACT_SELECT {
+        return if s.byValue {
+            "Select value"
+        } else {
+            "Select label"
+        }
+    }
+    return match s.op {
+        protocol.OP_ACT_TYPE => "Replace text",
+        protocol.OP_ACT_CLICK => "Click",
+        _ => "Press Enter",
+    }
+}
+
+func StepPayload(s: &Step, mut buf: []mut u8) -> usize {
+    if s.op == protocol.OP_KEY {
+        buf[0] = 13
+        return 1
+    }
+    protocol.PutU32Le(buf, 0, s.ref)
+    var pos = 4usize
+    if s.op == protocol.OP_ACT_SELECT {
+        buf[4] = if s.byValue {
+            1u8
+        } else {
+            0u8
+        }
+        pos += 1
+    }
+    return text.Put(buf, pos, s.value[..s.size])
+}

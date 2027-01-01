@@ -61,6 +61,79 @@ func nextMatch(s: []u8, start: usize, target: []u8) -> usize {
     return 0
 }
 
+// Prefer a replacement when the next lines already align. Otherwise a
+// repeated value farther down a list can swallow several unrelated edits.
+func align(before: []u8, after: []u8, i: usize, j: usize, a: &mut usize, b: &mut usize) {
+    if *a < before.len && *b < after.len && text.Equal(before[*a..lineEnd(before, *a)], after[*b..lineEnd(after, *b)]) {
+        return
+    }
+    let insert = nextMatch(after, *b, before[i..* a])
+    let remove = nextMatch(before, *a, after[j..* b])
+    if insert > 0 && (remove == 0 || insert - j <= remove - i) {
+        *a = i
+        * b = insert
+    } else if remove > 0 {
+        *a = remove
+        * b = j
+    }
+}
+
+// Keep short list labels alongside their values in the native comparison.
+func sample(label: []u8, data: []u8, mut dst: []mut u8) -> usize {
+    let value = text.TrimAscii(data)
+    if value.len == 0 {
+        return 0
+    }
+    var pos: usize
+    if label.len > 2 && label.len < 36 && label.as_str().starts_with("- ") && value.len <= 32 {
+        pos = text.Put(dst, 0, label[2..])
+        pos = text.Put(dst, pos, b"    ")
+    }
+    var end: usize
+    while end < value.len && pos + end < dst.len {
+        let next = protocol.ClusterEnd(value, end)
+        if next <= end || pos + next > dst.len {
+            break
+        }
+        end = next
+    }
+    let n = text.Put(dst, pos, value[..end])
+    for k in 0..n {
+        if dst[k] < 32 {
+            dst[k] = 32
+        }
+    }
+    return n
+}
+
+func SampleChanges(t: &mut Trial, before: []u8, after: []u8) {
+    var i: usize
+    var j: usize
+    var label: []u8 = b""
+    while i < before.len || j < after.len {
+        var a = lineEnd(before, i)
+        var b = lineEnd(after, j)
+        if text.Equal(before[i..a], after[j..b]) {
+            label = text.TrimAscii(before[i..a])
+        } else {
+            if t.shown == t.samples.len {
+                t.more = true
+                break
+            }
+            align(before, after, i, j, &mut a, &mut b)
+            let row = &mut t.samples[t.shown]
+            row.start = i
+            row.end = a
+            row.beforeLen = sample(label, before[i..a], row.before[..])
+            row.afterLen = sample(label, after[j..b], row.after[..])
+            label = b""
+            t.shown += 1
+        }
+        i = a
+        j = b
+    }
+}
+
 // Linear scan with bounded lookahead to resync after an insertion.
 // Output and work stay bounded even when both pages are entirely different.
 func TabDiff(before: []u8, after: []u8, base: u32, active: u32, moreBefore: bool, moreAfter: bool, mut out: []mut u8) -> usize {
@@ -71,7 +144,11 @@ func TabDiff(before: []u8, after: []u8, base: u32, active: u32, moreBefore: bool
     p = protocol.appendU32Ascii(out, p, base)
     p = text.Put(out, p, b",\"active_id\":")
     p = protocol.appendU32Ascii(out, p, active)
-    p = text.Put(out, p, b",\"changes\":[")
+    return AppendChanges(before, after, moreBefore, moreAfter, out, p)
+}
+
+func AppendChanges(before: []u8, after: []u8, moreBefore: bool, moreAfter: bool, mut out: []mut u8, at: usize) -> usize {
+    var p = text.Put(out, at, b",\"changes\":[")
     var i: usize
     var j: usize
     var count: usize
@@ -95,15 +172,8 @@ func TabDiff(before: []u8, after: []u8, base: u32, active: u32, moreBefore: bool
             clipped = true
             break
         }
-        let insert = nextMatch(after, b, before[i..a])
-        let remove = nextMatch(before, a, after[j..b])
-        if insert > 0 && (remove == 0 || insert - j <= remove - i) {
-            a = i
-            b = insert
-            common = 0
-        } else if remove > 0 {
-            a = remove
-            b = j
+        align(before, after, i, j, &mut a, &mut b)
+        if a == i || b == j {
             common = 0
         }
         var left = i

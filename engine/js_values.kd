@@ -78,7 +78,7 @@ func decodeValue(vm: &mut Runtime, raw: []u8, depth: usize, mutable: bool) -> Va
     if data[0] == 110 {
         return Value.{ kind: JNull }
     }
-    return jsInt(data)
+    return decimalNumber(vm, data, false)
 }
 
 func sequenceLength(vm: &Runtime, obj: Value) -> usize {
@@ -165,7 +165,11 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         }
     }
     if objectLike(obj) {
-        let slot = inheritedSlot(vm, obj.n as usize, key)
+        var slot = inheritedSlot(vm, obj.n as usize, key)
+        if slot == 0 && obj.kind == JObject && key.kind == JNumber {
+            let propertyKey = jsString(vm, jsText(vm, key))
+            slot = inheritedSlot(vm, obj.n as usize, propertyKey)
+        }
         if slot != 0 {
             let getter = vm.props[slot].getter
             if getter.kind == JFunction || getter.kind == JBound {
@@ -173,11 +177,11 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
                 return invokeJs(st, doc, getter, empty[..], obj)
             }
             let alias = vm.props[slot].imported
-            return if alias == 0 {
-                vm.props[slot].value
+            return readSlot(vm, if alias == 0 {
+                slot
             } else {
-                vm.props[alias].value
-            }
+                alias
+            })
         }
         if obj.kind == JFunction && key.kind == JString && rawValue(vm, key).as_str() == "length" {
             let fn = vm.objects[obj.n as usize].code
@@ -218,13 +222,13 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
                 return makeNative(vm, method.bytes())
             }
         }
-        if obj.kind != JArray {
+        if obj.kind != JArray && obj.kind != JParams && obj.kind != JUrl {
             return Value.{  }
         }
     }
     if obj.kind == JString && key.kind == JString {
         let name = rawValue(vm, key).as_str()
-        if name == "trim" || name == "slice" || name == "split" || name == "charAt" || name == "charCodeAt" || name == "indexOf" || name == "replace" {
+        if name == "trim" || name == "slice" || name == "split" || name == "charAt" || name == "charCodeAt" || name == "indexOf" || name == "replace" || name == "replaceAll" {
             return makeNative(vm, name.bytes())
         }
     }
@@ -276,7 +280,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return num(0)
         }
         if name == "bubbles" || name == "cancelable" {
-            return boolean(obj.n != 5)
+            return boolean(obj.n != 5 && obj.n < 8)
         }
         if obj.n == 4 && name == "detail" {
             return Value.{ kind: JObject, n: obj.size as i32 }
@@ -297,7 +301,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return boolean(vm.prevented)
         }
         if name == "type" {
-            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal", "blur", "keyup", "change"]
+            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal", "blur", "keyup", "change", "focus", "readystatechange", "load"]
             return jsString(vm, names[obj.n as usize].bytes())
         }
     }
@@ -334,11 +338,19 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return Value.{ kind: JNull }
         }
     }
-    if obj.kind == JNative && rawValue(vm, obj).as_str() == "location" {
-        let base = rawValue(vm, vm.origin)
+    if obj.kind == JParams && name == "size" {
+        return num((sequenceLength(vm, vm.objects[obj.n as usize].bound) / 2) as i32)
+    }
+    if obj.kind == JUrl || (obj.kind == JNative && rawValue(vm, obj).as_str() == "location") {
+        let href = if obj.kind == JUrl {
+            vm.objects[obj.n as usize].bound
+        } else {
+            vm.origin
+        }
+        let base = rawValue(vm, href)
         var url: protocol.UrlParts
         if name == "href" {
-            return vm.origin
+            return href
         }
         let valid = protocol.ParseUrl(base, &mut url)
         if valid && name == "protocol" {
@@ -346,6 +358,14 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         }
         if valid && name == "hostname" {
             return jsString(vm, base[url.host_off..url.host_off + url.host_len])
+        }
+        if valid && name == "port" {
+            let end = url.host_off + url.host_len
+            return jsString(vm, if end < url.path_off {
+                base[end + 1..url.path_off]
+            } else {
+                b""
+            })
         }
         if valid && name == "host" {
             return jsString(vm, base[url.host_off..url.path_off])
@@ -392,6 +412,17 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
     }
     if obj.kind == JNative && key.kind == JString {
         let typeName = rawValue(vm, obj).as_str()
+        if typeName == "Node" {
+            if name == "ELEMENT_NODE" {
+                return num(1)
+            }
+            if name == "TEXT_NODE" {
+                return num(3)
+            }
+            if name == "DOCUMENT_NODE" {
+                return num(9)
+            }
+        }
         if typeName == "Math" && (name == "min" || name == "max" || name == "abs") {
             return Value.{ kind: JNative, n: key.n, size: key.size }
         }
@@ -1009,26 +1040,4 @@ func decodeUri(vm: &mut Runtime, value: Value, reserved: bool) -> Value {
         i += 1
     }
     return Value.{ kind: JString, n: start as i32, size: vm.used - start }
-}
-
-func jsUrl(vm: &mut Runtime, arg: Value) -> Value {
-    let raw = jsText(vm, arg)
-    var buf: [2048]u8
-    let base = rawValue(vm, vm.origin)
-    let n = protocol.ResolveRedirect(base, raw, buf[..])
-    var url: protocol.UrlParts
-    var path = raw
-    if n > 0 && protocol.ParseUrl(buf[..n], &mut url) && url.path_off <= n {
-        path = buf[url.path_off..n]
-    }
-    let obj = allocObject(vm, JObject, 0)
-    let end = text.FindByte(path, 35) ?? path.len
-    let query = text.FindByte(path[..end], 63) ?? end
-    let key = jsString(vm, b"pathname")
-    let value = jsString(vm, path[..query])
-    putMember(vm, obj.n as usize, key, value)
-    let hash = jsString(vm, b"hash")
-    let fragment = jsString(vm, path[end..])
-    putMember(vm, obj.n as usize, hash, fragment)
-    return obj
 }

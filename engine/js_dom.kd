@@ -51,6 +51,18 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     let idx = obj.n
     let node = &doc.nodes[idx as usize]
     if obj.kind == JElement {
+        if idx == 0 && key == "readyState" {
+            return jsString(vm, if vm.ready {
+                b"complete"
+            } else if vm.interactive {
+                b"interactive"
+            } else {
+                b"loading"
+            })
+        }
+        if idx == 0 && key == "location" {
+            return makeNative(vm, b"location")
+        }
         if idx == 0 && key == "title" {
             return jsString(vm, doc.pool[doc.title_off as usize..(doc.title_off + doc.title_len) as usize])
         }
@@ -148,11 +160,11 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
         }
         return element(c)
     }
-    if key == "children" {
+    if key == "children" || key == "childNodes" {
         let list = allocObject(vm, JArray, 0)
         var c = node.first_child
         while c >= 0 && !vm.failed {
-            if doc.nodes[c as usize].kind == NODE_ELEM {
+            if key == "childNodes" || doc.nodes[c as usize].kind == NODE_ELEM {
                 jsPush(vm, list, element(c))
             }
             c = doc.nodes[c as usize].next_sibling
@@ -165,7 +177,13 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     if key == "textContent" || key == "innerText" || key == "innerHTML" {
         return textOf(vm, doc, idx)
     }
-    if idx == 0 && (key == "createElement" || key == "createTextNode" || key == "getElementById" || key == "querySelector" || key == "querySelectorAll" || key == "addEventListener") {
+    if idx == 0 && (key == "createElement" || key == "createTextNode" || key == "getElementById") {
+        return makeNative(vm, key.bytes())
+    }
+    if idx != 0 && node.kind == NODE_ELEM && (key == "closest" || key == "matches" || key == "getAttribute" || key == "setAttribute" || key == "hasAttribute") {
+        return makeNative(vm, key.bytes())
+    }
+    if key == "querySelector" || key == "querySelectorAll" || key == "addEventListener" {
         return makeNative(vm, key.bytes())
     }
     if key == "head" || key == "body" || key == "documentElement" || key == "activeElement" {
@@ -492,8 +510,11 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         if ok {
             childChange(vm, doc, obj.n, -1, false)
         }
-    } else if name == "innerHTML" && doc.nodes[obj.n as usize].inertResource {
+    } else if name == "innerHTML" && !doc.nodes[obj.n as usize].privateInput && (doc.nodes[obj.n as usize].inertResource || patchTarget(NodeTag(doc, obj.n))) {
         ok = patchMarkup(doc, obj.n, val)
+        if ok {
+            childChange(vm, doc, obj.n, -1, false)
+        }
     } else if name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
         ok = SetNodeText(doc, obj.n, val)
     } else if name == "value" && selectControl(doc, obj.n) {
@@ -606,16 +627,16 @@ func setClassToken(doc: &mut Document, idx: i32, token: []u8, want: bool) -> boo
 
 func selectorCall(st: &mut ScriptState, doc: &Document, idx: i32, method: str, key: []u8) -> Value {
     let vm = &mut st.vm
-    var sel: Selector
+    var sel: SelectorList
     let byClass = method == "getElementsByClassName"
     let byTag = method == "getElementsByTagName"
-    if key.len == 0 || key.len > 256 || (!byClass && !byTag && !compileSelector(key, &mut sel)) {
+    if key.len == 0 || key.len > 256 || (!byClass && !byTag && !compileSelectorList(key, &mut sel)) {
         return jsFail(vm)
     }
     if method == "closest" || method == "matches" {
         var parent = idx
         while parent > 0 {
-            let yes = matchSelector(doc, parent, key, &sel)
+            let yes = matchesAny(doc, parent, key, &sel)
             if method == "matches" {
                 return boolean(yes)
             }
@@ -644,7 +665,7 @@ func selectorCall(st: &mut ScriptState, doc: &Document, idx: i32, method: str, k
             } else if byTag {
                 protocol.eqAsciiCI(NodeTag(doc, c), key)
             } else {
-                matchSelector(doc, c, key, &sel)
+                matchesAny(doc, c, key, &sel)
             }
             if hit {
                 if one {

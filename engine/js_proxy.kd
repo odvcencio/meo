@@ -8,7 +8,7 @@ func proxyTarget(vm: &Runtime, input: Value) -> Value {
         if obj.kind != JProxy {
             return obj
         }
-        obj = readMember(vm, obj.n as usize, num(0))
+        obj = vm.props[findMember(vm, obj.n as usize, num(0))].value
     }
     return Value.{  }
 }

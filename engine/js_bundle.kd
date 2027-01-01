@@ -135,7 +135,7 @@ func compileBody(vm: &mut Runtime, index: usize) -> bool {
 }
 
 func objectLike(v: Value) -> bool {
-    return v.kind == JXhr || v.kind == JPromise || v.kind == JIterator || v.kind == JBound || v.kind == JProxy || v.kind == JObject || v.kind == JFunction || v.kind == JArray
+    return v.kind == JParams || v.kind == JUrl || v.kind == JXhr || v.kind == JPromise || v.kind == JIterator || v.kind == JBound || v.kind == JProxy || v.kind == JObject || v.kind == JFunction || v.kind == JArray
 }
 
 func property(vm: &mut Runtime, obj: Value, name: []u8) -> Value {
@@ -151,23 +151,22 @@ func ownKeys(vm: &mut Runtime, v: Value, all: bool, symbols: bool) -> Value {
     let keys = allocObject(vm, JArray, 0)
     if objectLike(v) {
         var cursor = vm.objects[v.n as usize].head
-        var stack: [2048]Value
-        var n: usize
-        while cursor != 0 {
-            if n == stack.len {
-                return jsFail(vm)
+        // First write the reverse insertion order into a dense array. No
+        // temporary stack or per-object key limit is needed.
+        while cursor != 0 && !vm.failed {
+            let field = &vm.props[cursor]
+            if (all || !field.hidden) && field.key.kind != JBad && (field.key.kind == JSymbol) == symbols {
+                jsPush(vm, keys, field.key)
             }
-            if (!all && vm.props[cursor].hidden) || vm.props[cursor].key.kind == JBad || (vm.props[cursor].key.kind == JSymbol) != symbols {
-                cursor = vm.props[cursor].prev
-                continue
-            }
-            stack[n] = vm.props[cursor].key
-            n += 1
-            cursor = vm.props[cursor].prev
+            cursor = field.prev
         }
-        while n > 0 && !vm.failed {
-            n -= 1
-            jsPush(vm, keys, stack[n])
+        let length = sequenceLength(vm, keys)
+        let last = vm.objects[keys.n as usize].head
+        for i in 0..length / 2 {
+            let left = last + 1 - length + i
+            let tmp = vm.props[left].value
+            vm.props[left].value = vm.props[last - i].value
+            vm.props[last - i].value = tmp
         }
     }
     return keys
@@ -381,7 +380,7 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
             var cur = vm.objects[args[1].n as usize].head
             while cur > 0 && !vm.failed {
                 let pair = vm.props[cur]
-                let desc = [obj, pair.key, pair.value]
+                let desc = [obj, pair.key, readSlot(vm, cur)]
                 let _added = builtinObject(vm, "defineProperty", desc[..])
                 cur = pair.prev
             }
@@ -392,8 +391,9 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
         return ownKeys(vm, target, true, method == "getOwnPropertySymbols")
     }
     if (method == "entries" || method == "values") && objectLike(target) {
+        // Replace the dense key list in place. Appending each pair to a
+        // separate array would interleave their slots and make reads linear.
         let names = objectKeys(vm, target)
-        let out = allocObject(vm, JArray, 0)
         for i in 0..sequenceLength(vm, names) {
             if vm.failed {
                 break
@@ -401,15 +401,15 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
             let key = readMember(vm, names.n as usize, num(i as i32))
             let item = readMember(vm, target.n as usize, key)
             if method == "values" {
-                jsPush(vm, out, item)
+                putMember(vm, names.n as usize, num(i as i32), item)
             } else {
                 let pair = allocObject(vm, JArray, 0)
                 jsPush(vm, pair, key)
                 jsPush(vm, pair, item)
-                jsPush(vm, out, pair)
+                putMember(vm, names.n as usize, num(i as i32), pair)
             }
         }
-        return out
+        return names
     }
     if method == "keys" {
         return objectKeys(vm, target)
@@ -426,7 +426,8 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
             while cur > 0 && !vm.failed {
                 let pair = vm.props[cur]
                 if !pair.hidden && pair.key.kind != JBad {
-                    putMember(vm, target.n as usize, pair.key, pair.value)
+                    let value = readSlot(vm, cur)
+                    putMember(vm, target.n as usize, pair.key, value)
                 }
                 cur = pair.prev
             }
@@ -441,7 +442,7 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
         let pair = vm.props[slot]
         let desc = allocObject(vm, JObject, 0)
         let names = ["get", "set", "value", "configurable", "enumerable"]
-        let values = [pair.getter, pair.setter, pair.value, boolean(!vm.objects[target.n as usize].sealed), boolean(!pair.hidden)]
+        let values = [pair.getter, pair.setter, readSlot(vm, slot), boolean(!vm.objects[target.n as usize].sealed), boolean(!pair.hidden)]
         for i in 0..names.len {
             let key = jsString(vm, names[i].bytes())
             putMember(vm, desc.n as usize, key, values[i])

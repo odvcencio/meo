@@ -13,6 +13,15 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     } else {
         Value.{  }
     }
+    if global && method == "URLSearchParams" {
+        return newParams(vm, first, Value.{  })
+    }
+    if receiver.kind == JParams {
+        return paramsCall(st, doc, receiver, method, args)
+    }
+    if receiver.kind == JUrl && (method == "toString" || method == "toJSON") {
+        return vm.objects[receiver.n as usize].bound
+    }
     if first.kind == JProxy && (method == "entries" || method == "keys" || method == "values") && (global || (receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Object")) {
         return proxyEntries(st, doc, first, method)
     }
@@ -93,7 +102,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return result
     }
     if method == "toFixed" && isNumeric(receiver) {
-        return fixedText(vm, receiver, first.n as usize, false)
+        return numberString(vm, receiver, first.n as usize, true)
     }
     if method == "toLocaleString" && receiver.kind == JNumber {
         var digits: [24]u8
@@ -111,7 +120,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return jsString(vm, buf[..used])
     }
     if (receiver.kind == JNumber || receiver.kind == JFraction) && method == "toString" {
-        if receiver.kind == JNumber && (args.len == 0 || first.n == 10) {
+        if args.len == 0 || first.n == 10 {
             return jsString(vm, jsText(vm, receiver))
         }
         if receiver.kind == JNumber && first.n >= 2 && first.n <= 36 {
@@ -140,20 +149,20 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         } else {
             10u64
         }
-        if radix < 2 || radix > 36 || receiver.n < 0 || receiver.size > 2147483647 {
+        if radix < 2 || radix > 36 || realValue(receiver) < 0.0 || realValue(receiver) > 2147483647.0 {
             return jsFail(vm)
         }
         var buf: [48]u8
         let digits = b"0123456789abcdefghijklmnopqrstuvwxyz"
         var start = 37usize
         buf[start] = 46
-        var whole = receiver.size as u64
+        var whole = realValue(receiver) as u64
         while start == 37 || whole > 0 {
             start -= 1
             buf[start] = digits[(whole % radix) as usize]
             whole /= radix
         }
-        var val = receiver.n as u64
+        var val = ((realValue(receiver) - realValue(receiver) as u64 as f64) * 2147483648.0) as u64
         for i in 38..buf.len {
             val *= radix
             buf[i] = digits[(val >> 31u64) as usize]
@@ -212,15 +221,20 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     }
     if (global || receiver.kind == JNative) && (method == "floor" || method == "round" || method == "ceil" || method == "trunc") {
         if first.kind == JFraction {
-            let up = (method == "ceil" && first.n > 0) || (method == "round" && first.n >= 1073741824)
-            return num(first.size as i32 + (if up {
-                1i32
+            let x = realValue(first)
+            let rounded = if method == "ceil" || (method == "trunc" && x < 0.0) {
+                math.CeilF64(x)
+            } else if method == "round" {
+                math.FloorF64(x + 0.5)
             } else {
-                0i32
+                math.FloorF64(x)
             }
-            ))
+            return realNumber(vm, rounded)
         }
         if first.kind == JNumber {
+            return first
+        }
+        if first.kind == JNaN || first.kind == JInfinity {
             return first
         }
         return jsFail(vm)
@@ -355,6 +369,14 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
                 putMember(vm, result.n as usize, name, value)
             }
         }
+        if (first.kind == JSet || first.kind == JMap) && first.kind == result.kind && !vm.failed {
+            let items = ownKeys(vm, Value.{ kind: JObject, n: first.n }, false, false)
+            for i in 0..sequenceLength(vm, items) {
+                let key = readMember(vm, items.n as usize, num(i as i32))
+                let value = readMember(vm, first.n as usize, key)
+                putMember(vm, result.n as usize, key, value)
+            }
+        }
         if first.kind == JArray && result.kind == JSet {
             for i in 0..sequenceLength(vm, first) {
                 let item = readMember(vm, first.n as usize, num(i as i32))
@@ -474,7 +496,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return num(st.steps as i32)
     }
     if receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Number" && method == "isInteger" {
-        return boolean(first.kind == JNumber)
+        return boolean(first.kind == JNumber || (first.kind == JFraction && math.TruncF64(realValue(first)) == realValue(first)))
     }
     if method == "clz32" && (global || receiver.kind == JNative) {
         var n = first.n as u32
@@ -581,7 +603,17 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         if method == "call" && api == "call" && args.len > 1 {
             return invokeJs(st, doc, first, args[2..], args[1])
         }
-        if api == "Math" && method == "log" && isNumeric(first) {
+        if api == "Number" && (method == "isFinite" || method == "isNaN") {
+            return boolean(if method == "isNaN" {
+                first.kind == JNaN
+            } else {
+                isNumeric(first)
+            })
+        }
+        if api == "Number" && method == "parseFloat" {
+            return decimalNumber(vm, jsText(vm, first), true)
+        }
+        if api == "Math" && (method == "log" || method == "log10" || method == "log2") && isNumeric(first) {
             let x = realValue(first)
             if x == 0.0 {
                 return Value.{ kind: JInfinity, n: -1 }
@@ -589,20 +621,40 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             if x < 0.0 {
                 return Value.{ kind: JNaN }
             }
+            if method == "log10" {
+                return realNumber(vm, math.Log10F64(x))
+            }
+            if method == "log2" {
+                return realNumber(vm, math.Log2F64(x))
+            }
             return realNumber(vm, math.LogF64(x))
         }
-        if api == "Math" && method == "abs" && first.kind == JNumber {
-            return if first.n < 0 {
-                num((-(first.n as i64)) as i32)
+        if api == "Math" && method == "abs" && isNumeric(first) {
+            return if realValue(first) < 0.0 {
+                realNumber(vm, -realValue(first))
             } else {
                 first
             }
         }
-        if api == "Math" && (method == "min" || method == "max") && args.len > 0 {
-            var result = first
-            for i in 1..args.len {
-                if (method == "min" && realValue(args[i]) < realValue(result)) || (method == "max" && realValue(args[i]) > realValue(result)) {
-                    result = args[i]
+        if api == "Math" && (method == "min" || method == "max") {
+            var result = Value.{ kind: JInfinity, n: if method == "min" {
+                1i32
+            } else {
+                -1i32
+            }
+            }
+            let op = if method == "min" {
+                "<"
+            } else {
+                ">"
+            }
+            for value in args {
+                let number = asNumber(vm, value)
+                if number.kind == JNaN {
+                    return number
+                }
+                if truth(jsBinary(vm, op, number, result)) {
+                    result = number
                 }
             }
             return result
@@ -613,7 +665,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             seed ^= seed >> 17u32
             seed ^= seed << 5u32
             vm.seed = seed
-            return Value.{ kind: JFraction, n: (seed >> 1u32) as i32 }
+            return realNumber(vm, seed as f64 / 4294967296.0)
         }
         if api == "String" && method == "fromCharCode" {
             var buf: [48]u8
@@ -747,8 +799,15 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return classCall(vm, doc, receiver.n, method, args)
     }
     if receiver.kind == JString {
-        if method == "replace" && args.len >= 2 {
-            return replaceString(st, doc, receiver, args[0], args[1])
+        if (method == "replace" || method == "replaceAll") && args.len >= 2 {
+            var pattern = args[0]
+            if method == "replaceAll" {
+                if pattern.kind == JRegex && !pattern.globalMatch {
+                    return jsFail(vm)
+                }
+                pattern.globalMatch = true
+            }
+            return replaceString(st, doc, receiver, pattern, args[1])
         }
         return stringCall(vm, receiver, method, args)
     }
@@ -822,16 +881,40 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return jsFail(vm)
     }
     if method == "URL" {
-        return jsUrl(vm, first)
+        return jsUrl(vm, first, if args.len > 1 {
+            args[1]
+        } else {
+            vm.origin
+        })
     }
     if method == "String" {
         return jsString(vm, jsText(vm, first))
     }
-    if method == "parseInt" || method == "parseFloat" || method == "Number" {
-        return jsInt(jsText(vm, first))
+    if method == "parseInt" {
+        let n = jsInt(jsText(vm, first))
+        return if n.kind == JNumber {
+            n
+        } else {
+            Value.{ kind: JNaN }
+        }
     }
-    if method == "isNaN" {
-        return boolean(first.kind != JNumber)
+    if method == "parseFloat" {
+        return decimalNumber(vm, jsText(vm, first), true)
+    }
+    if method == "Number" {
+        return if args.len == 0 {
+            num(0)
+        } else {
+            asNumber(vm, first)
+        }
+    }
+    if method == "isNaN" || method == "isFinite" {
+        let n = asNumber(vm, first)
+        return boolean(if method == "isNaN" {
+            n.kind == JNaN
+        } else {
+            isNumeric(n)
+        })
     }
     if method == "fetch" {
         return fetchCall(vm, args)
@@ -976,6 +1059,12 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                     6i32
                 } else if name == "change" {
                     7i32
+                } else if name == "focus" {
+                    8i32
+                } else if name == "readystatechange" {
+                    9i32
+                } else if name == "load" {
+                    10i32
                 } else {
                     0i32
                 }
@@ -989,7 +1078,18 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                 }
             }
         }
-        if name == "blur" {
+        if node == 0 && name == "load" && !vm.immediate {
+            let handler = property(vm, Value.{ kind: JObject, n: 1 }, b"onload")
+            if handler.kind == JFunction || handler.kind == JBound {
+                vm.failed = false
+                let args = [Value.{ kind: JEvent, n: 10, size: eventProps.n as usize }]
+                let _loaded = invokeJs(st, doc, handler, args[..], Value.{ kind: JObject, n: 1 })
+                if vm.failed {
+                    ok = false
+                }
+            }
+        }
+        if name == "blur" || name == "focus" {
             break
         }
         node = doc.nodes[node as usize].parent

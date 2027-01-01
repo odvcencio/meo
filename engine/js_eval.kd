@@ -30,77 +30,6 @@ func jsInt(data: []u8) -> Value {
     }
 }
 
-func isNumeric(value: Value) -> bool {
-    return value.kind == JNumber || value.kind == JFraction
-}
-
-func realValue(value: Value) -> f64 {
-    if value.kind == JNumber {
-        return value.n as f64
-    }
-    return value.size as i64 as f64 + value.n as f64 / 2147483648.0
-}
-
-func realNumber(vm: &mut Runtime, v: f64) -> Value {
-    if v < -9007199254740992.0 || v > 9007199254740992.0 {
-        return jsFail(vm)
-    }
-    var whole = v as i64
-    if whole as f64 > v {
-        whole -= 1
-    }
-    let frac = ((v - whole as f64) * 2147483648.0) as i32
-    if frac == 0 && whole >= -2147483648i64 && whole <= 2147483647i64 {
-        return num(whole as i32)
-    }
-    return Value.{ kind: JFraction, n: frac, size: whole as usize }
-}
-
-func fixedText(vm: &mut Runtime, v: Value, places: usize, trim: bool) -> Value {
-    if places > 9 {
-        return jsFail(vm)
-    }
-    let x = realValue(v)
-    var buf: [32]u8
-    var scale = 1i64
-    for i in 0..places {
-        scale *= 10
-    }
-    let abs = if x < 0.0 {
-        -x
-    } else {
-        x
-    }
-    if abs * scale as f64 > 9.22e18 {
-        return jsFail(vm)
-    }
-    let total = (abs * scale as f64 + 0.5) as i64
-    var n: usize
-    if x < 0.0 {
-        buf[n] = 45
-        n += 1
-    }
-    n += formatI64(buf[n..], total / scale)
-    if places > 0 {
-        buf[n] = 46
-        n += 1
-        for i in 0..places {
-            scale /= 10
-            buf[n] = 48 + ((total / scale) % 10) as u8
-            n += 1
-        }
-        if trim {
-            while n > 0 && buf[n - 1] == 48 {
-                n -= 1
-            }
-            if n > 0 && buf[n - 1] == 46 {
-                n -= 1
-            }
-        }
-    }
-    return jsString(vm, buf[..n])
-}
-
 func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
     if op == "instanceof" && isDate(vm, a) && b.kind == JNative {
         return boolean(rawValue(vm, b).as_str() == "Date")
@@ -162,6 +91,10 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
         return boolean(objectLike(b) && inheritedSlot(vm, b.n as usize, a) != 0)
     }
     if op == "instanceof" {
+        if (a.kind == JUrl || a.kind == JParams) && b.kind == JNative {
+            let name = rawValue(vm, b).as_str()
+            return boolean((a.kind == JUrl && name == "URL") || (a.kind == JParams && name == "URLSearchParams"))
+        }
         if a.kind == JElement && b.kind == JNative {
             let name = rawValue(vm, b).as_str()
             return boolean(name == "Node" || (a.n > 0 && (name == "Element" || name == "HTMLElement")))
@@ -187,6 +120,14 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
     }
     if (op == "+" || op == "+=") && (a.kind == JString || b.kind == JString) {
         return joinStrings(vm, a, b)
+    }
+    if arithmetic && a.kind == JString {
+        let x = asNumber(vm, a)
+        return jsBinary(vm, op, x, b)
+    }
+    if arithmetic && b.kind == JString {
+        let y = asNumber(vm, b)
+        return jsBinary(vm, op, a, y)
     }
     if a.kind == JNaN || b.kind == JNaN {
         return if op == "<" || op == ">" || op == "<=" || op == ">=" {
@@ -236,10 +177,10 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
         }
     }
     if op == "/" && b.kind == JNumber && b.n == 0 && isNumeric(a) {
-        if a.n == 0 {
+        if realValue(a) == 0.0 {
             return Value.{ kind: JNaN }
         }
-        return Value.{ kind: JInfinity, n: if a.n < 0 {
+        return Value.{ kind: JInfinity, n: if realValue(a) < 0.0 {
             -1i32
         } else {
             1i32
@@ -335,10 +276,10 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
         return boolean(x >= y)
     }
     if op == "+" || op == "+=" {
-        return num((x + y) as i32)
+        return realNumber(vm, (x + y) as f64)
     }
     if op == "-" || op == "-=" {
-        return num((x - y) as i32)
+        return realNumber(vm, (x - y) as f64)
     }
     if op == "**" && y >= 0 && y <= 53 {
         var power = 1.0
@@ -351,7 +292,7 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
         return realNumber(vm, (x * y) as f64)
     }
     if op == "/" && y != 0 {
-        return num((x / y) as i32)
+        return realNumber(vm, x as f64 / y as f64)
     }
     if op == "%" && y != 0 {
         return num((x % y) as i32)
@@ -428,7 +369,7 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
         if receiver.kind == JString && method == "toString" {
             return receiver
         }
-        if receiver.kind == JRegex {
+        if receiver.kind == JRegex || receiver.kind == JElement || receiver.kind == JParams || receiver.kind == JUrl {
             return nativeCall(st, doc, receiver, method, args)
         }
         if method == "isPrototypeOf" || method == "getTime" || method == "hasOwnProperty" || method == "propertyIsEnumerable" {
@@ -657,6 +598,23 @@ func callJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax
         }
         if vm.code[arg].op == Spread {
             let list = evaluate(st, doc, scope, vm.code[arg].a)
+            // A built-in push with one spread argument can copy from the
+            // source array directly without filling the call stack.
+            if list.kind == JArray && receiver.kind == JArray && fn.kind == JNative && rawValue(vm, fn).as_str() == "push" && key.kind == JString && rawValue(vm, key).as_str() == "push" && arg == node.b && vm.code[arg].next == 0 {
+                let count = sequenceLength(vm, list)
+                let size = sequenceLength(vm, receiver)
+                if vm.objects[receiver.n as usize].frozen || size + count > MaxArrayItems {
+                    return jsFail(vm)
+                }
+                for i in 0..count {
+                    let value = readMember(vm, list.n as usize, num(i as i32))
+                    jsPush(vm, receiver, value)
+                    if vm.failed {
+                        break
+                    }
+                }
+                return num((size + count) as i32)
+            }
             if list.kind != JArray || sequenceLength(vm, list) > args.len - n {
                 return jsFail(vm)
             }
@@ -820,6 +778,9 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
     }
     if node.op == ClassExpr {
         return buildClass(st, doc, scope, node)
+    }
+    if node.op == DataLiteral {
+        return dataValue(vm, node.token)
     }
     if node.op == Literal {
         return node.token
@@ -1019,14 +980,19 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
                 left.n
             })
         }
-        if op == "+" && left.kind == JString {
-            return jsInt(rawValue(vm, left))
+        if (op == "+" || op == "-") && left.kind == JString {
+            let n = asNumber(vm, left)
+            return if op == "-" && isNumeric(n) {
+                realNumber(vm, -realValue(n))
+            } else {
+                n
+            }
         }
         if left.kind != JNumber {
             return jsFail(vm)
         }
         return if op == "-" {
-            num((0i64 - left.n as i64) as i32)
+            realNumber(vm, -realValue(left))
         } else {
             left
         }

@@ -1,0 +1,66 @@
+// Drive live pages through the default agent policy. The site's own scripts
+// handle input, build search results and delegate clicks.
+pkg main
+
+func taskRef(b: &Browser, role: str, name: str) -> usize uses /proc:exec {
+    var buf: [256]u8
+    let reply = ask(b, format(buf[..], "{{\"name\":\"find_elements\",\"arguments\":{{\"role\":\"{}\",\"name\":\"{}\"}}}}\n", role, name) ?? "")
+    return reference(reply, format(buf[..], "\",\"role\":\"{}\",\"name\":\"{}", role, name) ?? "", false)
+}
+
+func taskType(b: &Browser, id: usize, value: str) uses /proc:exec {
+    var buf: [196]u8
+    let reply = ask(b, format(buf[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"e{}\",\"text\":\"{}\"}}}}\n", id, value) ?? "")
+    assert(str.contains(reply, "\"typed\":true"))
+}
+
+func checkTemperature(b: &Browser, celsius: str, fahrenheit: str) uses /proc:exec {
+    let page = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":1100}}\n")
+    var buf: [128]u8
+    assert(str.contains(page, format(buf[..], "placeholder=\\\"0\\\" value=\\\"{}\\\"", celsius) ?? ""))
+    assert(str.contains(page, format(buf[..], "placeholder=\\\"32\\\" value=\\\"{}\\\"", fahrenheit) ?? ""))
+}
+
+func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
+    if i == 0 {
+        taskType(b, taskRef(b, "textbox", "Celsius"), "37.5")
+        checkTemperature(b, "37.5", "99.5")
+        taskType(b, taskRef(b, "textbox", "Fahrenheit"), "32")
+        checkTemperature(b, "0", "32")
+        taskType(b, taskRef(b, "textbox", "Celsius"), "25")
+        clickRef(b, taskRef(b, "button", "Change sign of Celsius"))
+        checkTemperature(b, "-25", "-13")
+        println("PASS RapidTables decimal and reverse conversion and delegated sign button")
+        return
+    }
+    let query = if i == 1 {
+        "timeout"
+    } else {
+        "itertools.batched"
+    }
+    let title = if i == 1 {
+        "Quickstart > Timeouts"
+    } else {
+        "itertools.batched"
+    }
+    let path = if i == 1 {
+        "/user/quickstart/#timeouts"
+    } else {
+        "/library/itertools.html#itertools.batched"
+    }
+    taskType(b, taskRef(b, "textbox", "Search"), query)
+    let _enter = ask(b, "{\"name\":\"press_key\",\"arguments\":{\"key\":\"Enter\"}}\n")
+    var buf: [128]u8
+    assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), format(buf[..], "?q={}", query) ?? ""))
+    let results = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(results, "Search finished") && str.contains(results, title))
+    clickRef(b, taskRef(b, "link", title))
+    assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), path))
+    let target = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":32768}}\n")
+    if i == 1 {
+        assert(str.contains(target, "stop waiting for a response") && str.contains(target, "not time out."))
+    } else {
+        assert(str.contains(target, "Batch data from the iterable") && str.contains(target, "batch may be shorter"))
+    }
+    println("PASS {} search, generated link and destination {}", query, path)
+}

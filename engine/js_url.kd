@@ -1,0 +1,330 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+const (
+    QueryPairs: usize = 512
+    QueryBytes: usize = 32768
+)
+
+// application/x-www-form-urlencoded uses '+' for spaces, unlike encodeURI.
+// Decode each field separately so escaped delimiters stay in that field.
+func queryDecode(vm: &mut Runtime, s: []u8) -> Value {
+    guard s.len <= vm.arena.len - vm.used else {
+        return jsFail(vm)
+    }
+    let start = vm.used
+    var pos: usize
+    while pos < s.len {
+        var c = s[pos]
+        pos += 1
+        if c == 43 {
+            c = 32
+        } else if c == 37 && pos + 1 < s.len {
+            let hi = hexNibble(s[pos])
+            let lo = hexNibble(s[pos + 1])
+            if hi >= 0 && lo >= 0 {
+                c = (hi * 16 + lo) as u8
+                pos += 2
+            }
+        }
+        vm.arena[vm.used] = c
+        vm.used += 1
+    }
+    let bytes = vm.arena[start..vm.used].as_str().bytes()
+    if text.ValidUTF8(bytes) {
+        return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+    }
+    // Invalid percent-encoded bytes must not escape into the DOM or JSON.
+    let cleaned = vm.used
+    var i: usize
+    while i < bytes.len {
+        let cp = text.NextCodepoint(bytes, i)
+        let end = if cp.err == 0 {
+            cp.val.next
+        } else {
+            i + 1
+        }
+        let chunk: []u8 = if cp.err == 0 {
+            bytes[i..end]
+        } else {
+            "�".bytes()
+        }
+        if chunk.len > vm.arena.len - vm.used {
+            return jsFail(vm)
+        }
+        vm.used = text.Put(vm.arena[..], vm.used, chunk)
+        i = end
+    }
+    return Value.{ kind: JString, n: cleaned as i32, size: vm.used - cleaned }
+}
+
+func queryRead(vm: &mut Runtime, list: Value, search: []u8) {
+    if search.len > QueryBytes {
+        vm.failed = true
+        return
+    }
+    var p: usize
+    if search.len > 0 && search[0] == 63 {
+        p = 1
+    }
+    while p < search.len && !vm.failed {
+        let end = p + (text.FindByte(search[p..], 38) ?? search.len - p)
+        if p < end {
+            if sequenceLength(vm, list) >= 1 + 2 * QueryPairs {
+                vm.failed = true
+                return
+            }
+            let eq = p + (text.FindByte(search[p..end], 61) ?? end - p)
+            let key = queryDecode(vm, search[p..eq])
+            let value = queryDecode(vm, if eq < end {
+                search[eq + 1..end]
+            } else {
+                b""
+            })
+            jsPush(vm, list, key)
+            jsPush(vm, list, value)
+        }
+        p = end + 1
+    }
+}
+
+// The first slot keeps a live reference to the owning URL, if any.
+// Remaining slots preserve duplicate keys and their insertion order.
+func newParams(vm: &mut Runtime, source: Value, owner: Value) -> Value {
+    let params = allocObject(vm, JParams, 0)
+    let list = allocObject(vm, JArray, 0)
+    if vm.failed {
+        return Value.{  }
+    }
+    vm.objects[params.n as usize].bound = list
+    jsPush(vm, list, owner)
+    if source.kind == JArray || source.kind == JObject {
+        let keys = if source.kind == JArray {
+            source
+        } else {
+            objectKeys(vm, source)
+        }
+        let count = sequenceLength(vm, keys)
+        if count > QueryPairs {
+            return jsFail(vm)
+        }
+        for i in 0..count {
+            let item = readMember(vm, keys.n as usize, num(i as i32))
+            if source.kind == JArray && (item.kind != JArray || sequenceLength(vm, item) != 2) {
+                return jsFail(vm)
+            }
+            let k = if source.kind == JArray {
+                readMember(vm, item.n as usize, num(0))
+            } else {
+                item
+            }
+            let v = if source.kind == JArray {
+                readMember(vm, item.n as usize, num(1))
+            } else {
+                readMember(vm, source.n as usize, item)
+            }
+            let key = jsString(vm, jsText(vm, k))
+            let value = jsString(vm, jsText(vm, v))
+            jsPush(vm, list, key)
+            jsPush(vm, list, value)
+        }
+    } else if source.kind != JUndefined && source.kind != JNull {
+        let s = jsText(vm, source)
+        queryRead(vm, list, s)
+    }
+    return params
+}
+
+func queryEncode(vm: &mut Runtime, params: Value) -> Value {
+    let list = vm.objects[params.n as usize].bound
+    let count = sequenceLength(vm, list)
+    let hex = b"0123456789ABCDEF"
+    let start = vm.used
+    for i in 1..count {
+        let field = readMember(vm, list.n as usize, num(i as i32))
+        let bytes = rawValue(vm, field)
+        if vm.used - start > QueryBytes || bytes.len > QueryBytes || bytes.len * 3 + 1 > vm.arena.len - vm.used {
+            return jsFail(vm)
+        }
+        if i > 1 {
+            vm.arena[vm.used] = if i % 2 == 0 {
+                61u8
+            } else {
+                38u8
+            }
+            vm.used += 1
+        }
+        for j in 0..bytes.len {
+            let c = bytes[j]
+            if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || text.FindByte(b"*-._", c).is_some() {
+                vm.arena[vm.used] = c
+            } else if c == 32 {
+                vm.arena[vm.used] = 43
+            } else {
+                vm.arena[vm.used] = 37
+                vm.arena[vm.used + 1] = hex[c as usize / 16]
+                vm.arena[vm.used + 2] = hex[c as usize % 16]
+                vm.used += 2
+            }
+            vm.used += 1
+        }
+    }
+    if vm.used - start > QueryBytes {
+        return jsFail(vm)
+    }
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+func updateQuery(vm: &mut Runtime, params: Value, list: Value) {
+    vm.keep = true
+    vm.objects[params.n as usize].bound = list
+    let owner = readMember(vm, list.n as usize, num(0))
+    if owner.kind != JUrl {
+        return
+    }
+    let href = rawValue(vm, vm.objects[owner.n as usize].bound)
+    let end = text.FindByte(href, 35) ?? href.len
+    let start = text.FindByte(href[..end], 63) ?? end
+    let query = queryEncode(vm, params)
+    if vm.failed || start + 1 + query.size + href.len - end > vm.arena.len - vm.used {
+        vm.failed = true
+        return
+    }
+    let pos = vm.used
+    vm.used = text.Put(vm.arena[..], pos, href[..start])
+    if query.size > 0 {
+        vm.used = text.Put(vm.arena[..], vm.used, b"?")
+        vm.used = text.Put(vm.arena[..], vm.used, rawValue(vm, query))
+    }
+    vm.used = text.Put(vm.arena[..], vm.used, href[end..])
+    vm.objects[owner.n as usize].bound = Value.{ kind: JString, n: pos as i32, size: vm.used - pos }
+}
+
+func paramsCall(st: &mut ScriptState, doc: &mut Document, params: Value, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    let list = vm.objects[params.n as usize].bound
+    let size = sequenceLength(vm, list) / 2
+    if method == "toString" {
+        return queryEncode(vm, params)
+    }
+    let iterate = method == "entries" || method == "keys" || method == "values"
+    let change = method == "set" || method == "append" || method == "delete"
+    if (!iterate && args.len == 0) || ((method == "set" || method == "append") && args.len < 2) {
+        return jsFail(vm)
+    }
+    let name = if iterate || method == "forEach" {
+        Value.{  }
+    } else {
+        jsString(vm, jsText(vm, args[0]))
+    }
+    let value = if args.len >= 2 && method != "forEach" {
+        jsString(vm, jsText(vm, args[1]))
+    } else {
+        Value.{  }
+    }
+    var result: Value
+    if change || iterate || method == "getAll" {
+        result = allocObject(vm, JArray, 0)
+    }
+    if change {
+        jsPush(vm, result, readMember(vm, list.n as usize, num(0)))
+    }
+    var found = false
+    for i in 0..size {
+        if vm.failed {
+            return Value.{  }
+        }
+        let key = readMember(vm, list.n as usize, num(2 * i as i32 + 1))
+        let item = readMember(vm, list.n as usize, num(2 * i as i32 + 2))
+        if method == "forEach" {
+            let callArgs = [item, key, params]
+            let _ret = invokeJs(st, doc, args[0], callArgs[..], if args.len > 1 {
+                args[1]
+            } else {
+                Value.{  }
+            })
+        } else if iterate {
+            if method == "entries" {
+                let pair = allocObject(vm, JArray, 0)
+                jsPush(vm, pair, key)
+                jsPush(vm, pair, item)
+                jsPush(vm, result, pair)
+            } else {
+                jsPush(vm, result, if method == "keys" {
+                    key
+                } else {
+                    item
+                })
+            }
+        } else if same(vm, key, name) && method != "append" && ((method != "has" && method != "delete") || value.kind == JUndefined || same(vm, item, value)) {
+            if method == "get" {
+                return item
+            }
+            if method == "has" {
+                return boolean(true)
+            }
+            if method == "getAll" {
+                jsPush(vm, result, item)
+            } else if method == "set" && !found {
+                jsPush(vm, result, name)
+                jsPush(vm, result, value)
+            }
+            found = true
+        } else if change {
+            jsPush(vm, result, key)
+            jsPush(vm, result, item)
+        }
+    }
+    if change {
+        if !found && method != "delete" {
+            if size >= QueryPairs {
+                return jsFail(vm)
+            }
+            jsPush(vm, result, name)
+            jsPush(vm, result, value)
+        }
+        if !vm.failed {
+            updateQuery(vm, params, result)
+        }
+        return Value.{  }
+    }
+    if method == "has" {
+        return boolean(false)
+    }
+    if method == "get" {
+        return Value.{ kind: JNull }
+    }
+    if method == "getAll" || method == "forEach" || iterate {
+        return result
+    }
+    return jsFail(vm)
+}
+
+func jsUrl(vm: &mut Runtime, arg: Value, base: Value) -> Value {
+    let raw = jsText(vm, arg)
+    let origin = jsText(vm, base)
+    var buf: [4096]u8
+    let n = protocol.ResolveRedirect(origin, raw, buf[..])
+    let data = if n == 0 {
+        jsString(vm, raw)
+    } else {
+        jsString(vm, buf[..n])
+    }
+    let href = rawValue(vm, data)
+    let hash = text.FindByte(href, 35) ?? href.len
+    let query = text.FindByte(href[..hash], 63) ?? hash
+    let url = allocObject(vm, JUrl, 0)
+    let search = jsString(vm, href[query..hash])
+    let params = newParams(vm, search, url)
+    if vm.failed {
+        return Value.{  }
+    }
+    vm.objects[url.n as usize].bound = data
+    let key = jsString(vm, b"searchParams")
+    putMember(vm, url.n as usize, key, params)
+    return url
+}

@@ -82,17 +82,29 @@ func wikipedia(b: &Browser) uses /proc:exec, /io/stdout:wo {
     println("PASS Wikipedia search for Mèo in Tiếng Việt, full article through footer, paged accessibility and scroll to heading")
 }
 
-func agents() -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
+func agents(tasks: bool) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
     let extra = os.argc() - 2
     if extra > 4 || extra % 2 != 0 {
         return 2
     }
-    let urls = ["https://example.com/", "https://docs.rs/", "https://hn.algolia.com/", "https://www.wikipedia.org/"]
-    let shots = ["modules.png", "agent-docs.png", "agent-search.png", "agent-wiki.png"]
+    let agentUrls = ["https://example.com/", "https://docs.rs/", "https://hn.algolia.com/", "https://www.wikipedia.org/"]
+    let agentShots = ["modules.png", "agent-docs.png", "agent-search.png", "agent-wiki.png"]
+    let taskUrls = ["https://www.rapidtables.com/convert/temperature/celsius-to-fahrenheit.html", "https://requests.readthedocs.io/en/latest/search/", "https://docs.python.org/3/search.html"]
+    let taskShots = ["task-temperature.png", "task-timeouts.png", "task-itertools.png"]
+    let urls = if tasks {
+        taskUrls[..]
+    } else {
+        agentUrls[..]
+    }
+    let shots = if tasks {
+        taskShots[..]
+    } else {
+        agentShots[..]
+    }
     for i in 0..urls.len {
         var args = ["--agent", "--renderer", "gpu", "--window-shot", shots[i], urls[i], "", "", "", "", ""]
         var count = 6usize
-        if i == 0 {
+        if !tasks && i == 0 {
             args[count] = "--allow-script"
             count += 1
         }
@@ -113,12 +125,14 @@ func agents() -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
         println("Opening {}", urls[i])
         let child = proc.start_pipes(bin, args[..count + extra], env[..], "", &mut b.writer, &mut b.reader)
         assert(child.err == 0)
-        if i == 0 {
+        if !tasks && i == 0 {
             publicModules(&b)
         } else {
             let policy = ask(&b, "{\"name\":\"get_policy\"}\n")
             assert(str.contains(policy, "\"web_resources\":true") && str.contains(policy, "\"allow_script\":false"))
-            if i == 1 {
+            if tasks {
+                productionTask(&b, i)
+            } else if i == 1 {
                 agentSearch(&b)
             } else if i == 2 {
                 searchHosted(&b)
@@ -128,6 +142,10 @@ func agents() -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
         }
         finishBrowser(&b, child.val)
     }
-    println("MEO_AGENTS_OK")
+    if tasks {
+        println("MEO_TASKS_OK")
+    } else {
+        println("MEO_AGENTS_OK")
+    }
     return 0
 }

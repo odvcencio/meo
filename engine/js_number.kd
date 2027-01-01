@@ -1,0 +1,165 @@
+pkg meo.engine
+
+import (
+    std.math
+    std.text
+)
+
+func isNumeric(value: Value) -> bool {
+    return value.kind == JNumber || value.kind == JFraction
+}
+
+func realValue(value: Value) -> f64 {
+    if value.kind == JNumber {
+        return value.n as f64
+    }
+    return math.f64_from_bits(value.size as u64)
+}
+
+// Inline small integers in the value, and retain all binary64 bits for
+// other numbers. Both supported desktop architectures use 64-bit usize.
+func realNumber(_vm: &mut Runtime, x: f64) -> Value {
+    if !math.IsFiniteF64(x) {
+        if math.IsNaNF64(x) {
+            return Value.{ kind: JNaN }
+        }
+        return Value.{ kind: JInfinity, n: if x < 0.0 {
+            -1i32
+        } else {
+            1i32
+        }
+        }
+    }
+    if x >= -2147483648.0 && x <= 2147483647.0 && x as i32 as f64 == x {
+        return num(x as i32)
+    }
+    return Value.{ kind: JFraction, size: math.f64_bits(x) as usize }
+}
+
+func decimalEnd(s: []u8) -> usize {
+    var p: usize
+    if p < s.len && (s[p] == 43 || s[p] == 45) {
+        p += 1
+    }
+    let start = p
+    while p < s.len && s[p] >= 48 && s[p] <= 57 {
+        p += 1
+    }
+    var digits = p - start
+    if p < s.len && s[p] == 46 {
+        p += 1
+        let point = p
+        while p < s.len && s[p] >= 48 && s[p] <= 57 {
+            p += 1
+        }
+        digits += p - point
+    }
+    if digits == 0 {
+        return 0
+    }
+    if p < s.len && (s[p] == 69 || s[p] == 101) {
+        let mark = p
+        p += 1
+        if p < s.len && (s[p] == 43 || s[p] == 45) {
+            p += 1
+        }
+        let exponent = p
+        while p < s.len && s[p] >= 48 && s[p] <= 57 {
+            p += 1
+        }
+        if p == exponent {
+            return mark
+        }
+    }
+    return p
+}
+
+func decimalNumber(vm: &mut Runtime, data: []u8, prefix: bool) -> Value {
+    let s = text.TrimAscii(data)
+    if s.len == 0 && !prefix {
+        return num(0)
+    }
+    let end = decimalEnd(s)
+    if end == 0 || (!prefix && end != s.len) {
+        return Value.{ kind: JNaN }
+    }
+    if end <= 9 {
+        var integer: i32
+        var i: usize
+        while i < end && s[i] >= 48 && s[i] <= 57 {
+            integer = integer * 10 + (s[i] - 48) as i32
+            i += 1
+        }
+        if i == end {
+            return num(integer)
+        }
+    }
+    let parsed = text.ParseFloat(s[..end])
+    if parsed.err != 0 {
+        return Value.{ kind: JNaN }
+    }
+    return realNumber(vm, parsed.val)
+}
+
+func asNumber(vm: &mut Runtime, value: Value) -> Value {
+    if isNumeric(value) || value.kind == JInfinity {
+        return value
+    }
+    if value.kind == JNull || value.kind == JBool {
+        return num(value.n)
+    }
+    if value.kind == JString {
+        return decimalNumber(vm, rawValue(vm, value), false)
+    }
+    return Value.{ kind: JNaN }
+}
+
+func numberString(vm: &mut Runtime, value: Value, places: usize, fixed: bool) -> Value {
+    var buf: [420]u8
+    let x = realValue(value)
+    let mag = if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+    let scientific = !fixed && (mag >= 1.0e21 || (mag != 0.0 && mag < 1.0e-6))
+    if fixed && places > 100 {
+        return jsFail(vm)
+    }
+    // Choose the shortest decimal precision that reads back exactly.
+    var lo = if fixed {
+        places
+    } else {
+        0usize
+    }
+    var hi = if fixed {
+        places
+    } else if scientific {
+        16usize
+    } else {
+        22usize
+    }
+    if !fixed && mag < 9007199254740992.0 && x as i64 as f64 == x {
+        let n = formatI64(buf[..], x as i64)
+        return jsString(vm, buf[..n])
+    }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let bytes = text.FormatF64(x, mid, scientific, 0, 32, buf[..]) ?? b""
+        let parsed = text.ParseFloat(bytes)
+        if parsed.err == 0 && parsed.val == x {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let out = text.FormatF64(x, lo, scientific, 0, 32, buf[..]) ?? b""
+    if out.len == 0 {
+        return jsFail(vm)
+    }
+    if scientific && out.len > 4 && out[out.len - 2] == 48 && out[out.len - 4] == 101 {
+        buf[out.len - 2] = buf[out.len - 1]
+        return jsString(vm, buf[..out.len - 1])
+    }
+    return jsString(vm, out)
+}

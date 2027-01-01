@@ -109,12 +109,19 @@ func fetchOptions(vm: &Runtime, options: Value, cross: bool, job: &mut JsJob) ->
 
 func fetchCall(vm: &mut Runtime, args: []Value) -> Value {
     let promise = newPromise(vm)
-    if args.len > 0 && args.len <= 2 && args[0].kind == JString && args[0].size > 0 && args[0].size <= 2048 {
+    let source = if args.len == 0 {
+        Value.{  }
+    } else if args[0].kind == JUrl {
+        vm.objects[args[0].n as usize].bound
+    } else {
+        args[0]
+    }
+    if args.len <= 2 && source.kind == JString && source.size > 0 && source.size <= 2048 {
         let base = rawValue(vm, vm.origin)
-        let path = text.TrimAscii(rawValue(vm, args[0]))
+        let path = text.TrimAscii(rawValue(vm, source))
         var url: [2048]u8
         let cross = base.len != 0 && protocol.ResourceUrl(base, path, url[..]) == 0
-        var job = JsJob.{ kind: FetchJob, promise: promise, arg: args[0] }
+        var job = JsJob.{ kind: FetchJob, promise: promise, arg: source }
         if cross {
             let n = protocol.ResolveRedirect(base, path, url[..])
             if n == 0 || !url[..n].as_str().starts_with("https://") {

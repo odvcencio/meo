@@ -199,7 +199,7 @@ On the line-based transport, send this object on one line. The optional `imports
 
 ## Load styles, images and scripts
 
-Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. By default each request must match the page’s scheme, host and port and pass the navigation policy. Use `--web-resources` or `--agent` for public HTTPS pages that need third-party scripts, stylesheets, images and API responses. The broker sends an anonymous request with the page origin and requires a matching `Access-Control-Allow-Origin` header or `*` even for images and classic scripts. It enforces the host allowlist and blocks private addresses. You can also grant a page access to [one JSON API](#search-across-origins) separately. Mèo accepts identity and gzip responses and limits decoded documents to 4 MiB. The renderer holds up to 16,384 DOM nodes, 32,768 attributes and 8,192 accessibility entries. Page lens shows the first 1,024 entries. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 8 MiB of response bodies. Mèo stops starting requests after 15 seconds.
+Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. By default each request must match the page’s scheme, host and port and pass the navigation policy. Use `--web-resources` or `--agent` for public HTTPS pages that need third-party scripts, stylesheets, images and API responses. The broker sends an anonymous request with the page origin and requires a matching `Access-Control-Allow-Origin` header or `*` even for images and classic scripts. It enforces the host allowlist and blocks private addresses. You can also grant a page access to [one JSON API](#search-across-origins) separately. Mèo accepts identity and gzip responses and limits decoded documents to 4 MiB. The renderer holds up to 16,384 DOM nodes, 32,768 attributes and 8,192 accessibility entries. Page lens shows the first 1,024 entries. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action can start 16 network requests, or 32 with `--web-resources` or `--agent`. The response budget is 8 MiB. Mèo stops starting requests after 15 seconds. Timers have a separate limit of 128 callbacks.
 
 - Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries. CSS grids support up to eight columns with fixed or fractional widths, simple `minmax()` and `repeat()` tracks, column gaps and up to twelve rows of named areas.
 - Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations, axis-aligned scaling and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
@@ -237,11 +237,15 @@ document.addEventListener("click", async event => {
 })
 ```
 
-Use `DOMContentLoaded`, `click` and `input` listeners, bubbling, `preventDefault()`, `classList`, `dataset` and `style.display`. Create passive elements with `createElement`, insert them with `appendChild` or `replaceChildren`, and detach them with `remove`. Mèo reuses parsed stylesheets across updates at the same viewport width.
+Use `readystatechange`, `DOMContentLoaded`, `load`, `click` and `input` listeners, bubbling, `preventDefault()`, `classList`, `dataset` and `style.display`. Create passive elements with `createElement`, insert them with `appendChild` or `replaceChildren`, and detach them with `remove`. Mèo reuses parsed stylesheets across updates at the same viewport width.
+
+Page scripts can read and update `URL.searchParams`, preserve repeated fields with `URLSearchParams` and pass a URL to `fetch`. The same network policy applies. The query parser accepts up to 512 pairs and 32 KiB. For large JSON literals in scripts, Mèo indexes object fields and decodes nested records on demand. This lets a search page use its own index inside the renderer cell.
+
+Delegated event handlers can use `closest` and `matches` with comma-separated selectors. Mèo exposes `childNodes` and rebuilds supported `innerHTML` updates with the [passive markup filter](engine/fragment.kd). The filter keeps formatting, list and table elements and drops scripts and event attributes.
 
 Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search, textarea and single-select controls, checked checkboxes and radio buttons, and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
 
-The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Use `new Promise` for callbacks. Promise chains support `then`, `catch`, `finally`, `Promise.all`, `Promise.allSettled` and `Promise.race`. Microtasks run before the next request. Mèo can send two independent script GETs through separate network cells. Each counts against the request budget. Mèo delivers their replies to JavaScript in request order, so a slow first response can delay the second. Factotum sessions use one broker. Mèo clamps timer delays to 0–100 ms. The browser waits for this work before completing the action.
+The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Use `new Promise` for callbacks. Promise chains support `then`, `catch`, `finally`, `Promise.all`, `Promise.allSettled` and `Promise.race`. Microtasks run before the next request. Mèo can send two independent script GETs through separate network cells. Each counts against the request budget. Mèo delivers their replies to JavaScript in request order, so a slow first response can delay the second. Factotum sessions use one broker. Mèo clamps each timer delay to 0–100 ms. After one second of total timer sleep per action, it runs remaining callbacks without sleeping. The browser waits for this work before completing the action.
 
 ### Keep site preferences
 
@@ -482,6 +486,7 @@ Follow the instructions in the bottom bar within 90 seconds. Move the pointer, c
 Run these optional checks in the extracted test directory. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
 
 ```sh
+./e2e --tasks
 ./e2e --agents
 ./e2e --hosted
 ./e2e --browse
@@ -489,11 +494,14 @@ Run these optional checks in the extracted test directory. Use a trusted DNS res
 ```
 
 ```powershell
+.\e2e.exe --tasks --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --agents --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --hosted --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --browse --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
+
+The `--tasks` check uses the default agent policy with direct evaluation off. It finds controls by role and accessible name, types into the [RapidTables temperature converter](https://www.rapidtables.com/convert/temperature/celsius-to-fahrenheit.html) in both directions and clicks the sign button. It searches [Requests](https://requests.readthedocs.io/en/latest/search/) for `timeout` and [Python](https://docs.python.org/3/search.html) for `itertools.batched`. Each search starts with an empty form, follows a result generated by the site’s JavaScript and checks the destination URL and article text. A successful run prints `MEO_TASKS_OK` and saves `task-temperature.png`, `task-timeouts.png` and `task-itertools.png`.
 
 The `--agents` check searches docs.rs, HN Search and Wikipedia through MCP with direct evaluation off. It selects Tiếng Việt, searches for Mèo, reads through the article footer and scrolls to a heading. A separate session on example.com uses `eval_module` to fetch a public Hacker News item from Firebase, run a read-only Countries GraphQL query with a JSON preflight, dynamically import clsx, edit Unicode text with Monaco’s piece-tree buffer, transpile TypeScript with Sucrase and render a component to escaped HTML with Preact’s server renderer. It exercises the text buffer and transpiler only. The full Monaco widget, the TypeScript language service and an external SSR server are outside this check. A successful run prints `MEO_AGENTS_OK` and saves three captures (`agent-docs.png`, `agent-search.png`, `agent-wiki.png`).
 

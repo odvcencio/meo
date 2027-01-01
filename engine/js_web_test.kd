@@ -1,0 +1,84 @@
+pkg meo.engine
+
+import std.text
+
+test "query parameters preserve duplicates, UTF-8 and the owning URL" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const u=new URL('../search?q=M%C3%A8o+cat&tag=x&tag=y&empty#top','https://example.com/docs/file');const p=u.searchParams;console.log(u.host,u.pathname,u.hash,p.get('q'),p.getAll('tag').join(','),p.size,p.has('empty'),p.get('missing')===null);"))
+    assert(runClassic(&mut st, &mut doc, b"const copy=new URLSearchParams(p);p.set('tag','a&b');p.append('tag','+');p.delete('empty');console.log(u.href,copy.size,copy.get('tag'));"))
+    assert(runClassic(&mut st, &mut doc, b"const pairs=new URLSearchParams([['a','1'],['a','2']]);pairs.delete('a','1');const other=new URLSearchParams({q:'x y'});other.forEach((v,k)=>console.log(k,v,pairs.toString()));"))
+    assert(runClassic(&mut st, &mut doc, b"console.log(new URLSearchParams('bad=%FF').get('bad'),JSON.stringify([1.25,0.125]));"))
+    assert(st.console_buf[..st.console_len].as_str() == "example.com /search #top Mèo cat x,y 4 true true\nhttps://example.com/search?q=M%C3%A8o+cat&tag=a%26b&tag=%2B#top 4 x\nq x y a=2\n� [1.25,0.125]\n")
+}
+
+test "number literals and decimal form values keep fractions through formatting and replacement" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const temp=parseFloat(' 37.5 C');const result=(temp*9/5+32).toFixed(4);console.log(result,result.replace(/0+$/,'').replace(/\\.$/,''),Number.isNaN(Number('12kg')),1.5e-2*100,Math.floor(-.5),Math.round(-1.5),Math.abs(-1/8));"))
+    assert(runClassic(&mut st, &mut doc, b"console.log('12 cm'.replace(/^(\\d+) (\\w+)$/,'$2=$1'),'a4 b5'.replace(/(\\d)/g,(s,n)=>Number(n)+1),'a.b.'.replaceAll('.','!'));"))
+    assert(runClassic(&mut st, &mut doc, b"console.log(2147483647+1,-2147483648-1,Math.min('3.5',5),Math.max(-1,-0.5));"))
+    assert(st.console_buf[..st.console_len].as_str() == "99.5000 99.5 true 1.5 -1 -1 0.125\ncm=12 a5 b6 a!b!\n2147483648 -2147483649 3.5 -0.5\n")
+}
+
+test "delegated handlers can feature-test element methods and rebuild passive markup" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body><button class='control'><span id='child'>Go</span></button><div id='result'>old</div></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"document.addEventListener('click',e=>{if(e.target.closest && e.target.closest('.control')){const out=document.getElementById('result');out.innerHTML='<strong onclick=\"bad()\">new</strong><script>bad()</script>';console.log(out.textContent)}})"))
+    assert(Dispatch(&mut st, &mut doc, FindById(&doc, b"child"), true))
+    assert(st.console_buf[..st.console_len].as_str() == "new\n")
+    let result = FindById(&doc, b"result")
+    let child = doc.nodes[result as usize].first_child
+    assert(child > 0 && NodeTag(&doc, child).as_str() == "strong" && GetAttr(&doc, child, b"onclick").is_none())
+}
+
+test "large literals keep key order and nested identity across copies and collection" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var source: [49152]u8
+    var buf: [48]u8
+    var n = text.Put(source[..], 0, b"function data(){return {\"payload\": { \"items\" : [1,2] }, \"keys\": {")
+    for i in 0..2100 {
+        let piece = format(buf[..], "\"key{}\":{},", i, i) ?? ""
+        n = text.Put(source[..], n, piece.bytes())
+    }
+    n = text.Put(source[..], n, b"\"last\":9}}}const first=data();const alias={...first};alias.payload.items[1]=8;const entries=Object.entries(first.keys);console.log(first.payload===alias.payload,first.payload.items[1],data().payload.items[1],entries.length,entries[0][0],entries[2100][0]);")
+    assert(n > DataThreshold && runClassic(&mut st, &mut doc, source[..n]))
+    st.vm.ready = true
+    for i in 0..1600 {
+        let _obj = allocObject(&mut st.vm, JObject, 0)
+    }
+    let count = st.vm.allocated
+    collectFrames(&mut st.vm)
+    assert(st.vm.allocated < count)
+    assert(runClassic(&mut st, &mut doc, b"console.log(first.keys.key2077,JSON.stringify(alias.payload),first.keys===alias.keys);"))
+    assert(st.console_buf[..st.console_len].as_str() == "true 8 2 2101 key0 last\n2077 {\"items\":[1,8]} true\n")
+}
+
+test "selector groups preserve document order and text children" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body><p class='x'>A &rsaquo; &plusmn;25&deg;C</p><p data-x='a,b'>B</p><em>C</em></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const nodes=document.querySelectorAll('em, .x, p, [data-x=\"a,b\"]');const t=nodes[0].childNodes[0];console.log(nodes.length,t.nodeType===Node.TEXT_NODE,t.nodeValue,nodes[1].matches('button, [data-x=\"a,b\"]'),nodes[2].closest('p, body')===document.body);"))
+    assert(st.console_buf[..st.console_len].as_str() == "3 true A › ±25°C true true\n")
+}
+
+test "document lifecycle runs once with microtasks before load" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<body></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"console.log(document.readyState);document.addEventListener('readystatechange',e=>console.log(e.type,document.readyState));document.addEventListener('DOMContentLoaded',()=>queueMicrotask(()=>console.log('ready',document.readyState)));window.addEventListener('load',e=>console.log(e.type,document.readyState));window.onload=()=>console.log('loaded');"))
+    readyDocument(&mut st, &mut doc)
+    readyDocument(&mut st, &mut doc)
+    assert(st.console_buf[..st.console_len].as_str() == "loading\nreadystatechange interactive\nready interactive\nreadystatechange complete\nload complete\nloaded\n")
+}

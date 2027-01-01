@@ -249,57 +249,79 @@ func encodeScalar(point: i32, mut out: []mut u8) -> usize {
     return size
 }
 
+func namedEntity(name: str) -> i32 {
+    return match name {
+        "lt" => 60,
+        "gt" => 62,
+        "amp" => 38,
+        "quot" => 34,
+        "apos" => 39,
+        "nbsp" => 32,
+        "deg" => 176,
+        "plusmn" => 177,
+        "times" => 215,
+        "divide" => 247,
+        "minus" => 8722,
+        "le" => 8804,
+        "ge" => 8805,
+        "ne" => 8800,
+        "micro" => 181,
+        "middot" => 183,
+        "bull" => 8226,
+        "copy" => 169,
+        "reg" => 174,
+        "trade" => 8482,
+        "euro" => 8364,
+        "pound" => 163,
+        "cent" => 162,
+        "yen" => 165,
+        "laquo" => 171,
+        "raquo" => 187,
+        "lsaquo" => 8249,
+        "rsaquo" => 8250,
+        "ndash" => 8211,
+        "mdash" => 8212,
+        "lsquo" => 8216,
+        "rsquo" => 8217,
+        "ldquo" => 8220,
+        "rdquo" => 8221,
+        "hellip" => 8230,
+        "larr" => 8592,
+        "rarr" => 8594,
+        "uarr" => 8593,
+        "darr" => 8595,
+        _ => 0,
+    }
+}
+
 func decodeEntities(src: []u8, mut dst: []mut u8) -> usize {
     var i: usize
     var o: usize
     while i < src.len && o < dst.len {
-        if src[i] == 38u8 {
-            if i + 4 <= src.len && text.Equal(src[i..i + 4], b"&lt;") {
-                dst[o] = 60u8
-                o += 1
-                i += 4
-                continue
-            }
-            if i + 4 <= src.len && text.Equal(src[i..i + 4], b"&gt;") {
-                dst[o] = 62u8
-                o += 1
-                i += 4
-                continue
-            }
-            if i + 5 <= src.len && text.Equal(src[i..i + 5], b"&amp;") {
-                dst[o] = 38u8
-                o += 1
-                i += 5
-                continue
-            }
-            if i + 6 <= src.len && text.Equal(src[i..i + 6], b"&quot;") {
-                dst[o] = 34u8
-                o += 1
-                i += 6
-                continue
-            }
-            if i + 2 < src.len && src[i + 1] == 35 {
-                var used: usize
-                let bytes = numericEntity(src[i..], dst[o..], &mut used)
-                if used > 0 {
-                    if bytes == 0 {
-                        break
+        if src[i] == 38 && i + 2 < src.len {
+            var used: usize
+            var bytes: usize
+            if src[i + 1] == 35 {
+                bytes = numericEntity(src[i..], dst[o..], &mut used)
+            } else {
+                var end = i + 1
+                while end < src.len && end <= i + 6 && src[end] >= 97 && src[end] <= 122 {
+                    end += 1
+                }
+                if end < src.len && src[end] == 59 {
+                    let cp = namedEntity(src[i + 1..end].as_str())
+                    if cp != 0 {
+                        used = end - i + 1
+                        bytes = encodeScalar(cp, dst[o..])
                     }
-                    o += bytes
-                    i += used
-                    continue
                 }
             }
-            if i + 6 <= src.len && text.Equal(src[i..i + 6], b"&apos;") {
-                dst[o] = 39u8
-                o += 1
-                i += 6
-                continue
-            }
-            if i + 6 <= src.len && text.Equal(src[i..i + 6], b"&nbsp;") {
-                dst[o] = 32u8
-                o += 1
-                i += 6
+            if used != 0 {
+                if bytes == 0 {
+                    break
+                }
+                o += bytes
+                i += used
                 continue
             }
         }

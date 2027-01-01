@@ -111,32 +111,6 @@ func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
     return hit != neg
 }
 
-func matchPrefix(s: []u8, pattern: []u8, capture: &mut Value, base: i32) -> usize {
-    var i: usize
-    var n: usize
-    var start: usize
-    while i < pattern.len {
-        if pattern[i] == 40 {
-            start = n
-            i += 1
-            continue
-        }
-        if pattern[i] == 41 {
-            if n < start {
-                return 0
-            }
-            * capture = Value.{ kind: JString, n: base + start as i32, size: n - start }
-            i += 1
-            continue
-        }
-        if n >= s.len || !atomMatches(pattern, &mut i, s[n]) {
-            return 0
-        }
-        n += 1
-    }
-    return n
-}
-
 func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, pattern: Value, replace: Value) -> Value {
     let vm = &mut st.vm
     let s = rawValue(vm, value)
@@ -169,63 +143,109 @@ func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, patte
             return Value.{ kind: JString, n: start as i32, size: vm.used - start }
         }
     }
-    if pat.len == 0 || pat.len > 256 || s.len > 8192 {
+    if pat.len > 512 || s.len > 8192 {
         return jsFail(vm)
+    }
+    var program = RxProgram.{ pattern: pat }
+    if pattern.kind == JRegex {
+        let _entry = rxBranch(&mut program, 0)
+        if program.bad || program.pos != pat.len {
+            return value
+        }
     }
     var out: [8192]u8
-    var pos: usize
-    var start: usize
     var used: usize
-    while pos < s.len {
-        var capture: Value
-        let n = if pattern.kind == JRegex {
-            matchPrefix(s[pos..], pat, &mut capture, value.n + pos as i32)
-        } else if s[pos..].as_str().starts_with(pat.as_str()) {
-            pat.len
+    var pos: usize
+    var previous: usize
+    while pos <= s.len && !vm.failed && !st.aborted {
+        var state: RxState
+        if pattern.kind == JRegex {
+            if !rxFind(st, &program, s, pos, &mut state) {
+                break
+            }
         } else {
-            0usize
+            let next = text.Find(s[pos..], pat)
+            if next.is_none() {
+                break
+            }
+            state.marks[0] = (pos + next.val + 1) as u32
+            state.pos = pos + next.val + pat.len
+            state.marks[1] = (state.pos + 1) as u32
         }
-        if n == 0 {
-            pos += 1
-            continue
-        }
-        var replacement = replace
-        if replace.kind == JFunction {
-            let args = [Value.{ kind: JString, n: value.n + pos as i32, size: n }, capture, num(pos as i32), value]
-            replacement = invokeJs(st, doc, replace, args[..], Value.{  })
-        }
-        let bytes = jsText(vm, replacement)
-        if vm.failed || bytes.len + pos - start > out.len - used {
+        let start = state.marks[0] as usize - 1
+        if start < previous || start - previous > out.len - used {
             return jsFail(vm)
         }
-        used = text.Put(out[..], used, s[start..pos])
-        let group = if capture.kind == JString && replace.kind == JString {
-            text.Find(bytes, b"$1")
-        } else {
-            none
+        used = text.Put(out[..], used, s[previous..start])
+        var groups: [12]Value
+        for i in 0..program.groups + 1 {
+            let a = state.marks[2 * i]
+            let b = state.marks[2 * i + 1]
+            if a > 0 && b >= a {
+                groups[i] = Value.{ kind: JString, n: value.n + a as i32 - 1, size: (b - a) as usize }
+            }
         }
-        if group.is_some() {
-            if bytes.len - 2 + capture.size > out.len - used {
+        if replace.kind == JFunction || replace.kind == JBound {
+            groups[program.groups + 1] = num(start as i32)
+            groups[program.groups + 2] = value
+            let result = invokeJs(st, doc, replace, groups[..program.groups + 3], Value.{  })
+            let bytes = jsText(vm, result)
+            if vm.failed || bytes.len > out.len - used {
                 return jsFail(vm)
             }
-            used = text.Put(out[..], used, bytes[..group.val])
-            used = text.Put(out[..], used, rawValue(vm, capture))
-            used = text.Put(out[..], used, bytes[group.val + 2..])
-        } else {
             used = text.Put(out[..], used, bytes)
+        } else {
+            let bytes = jsText(vm, replace)
+            var i: usize
+            while i < bytes.len {
+                if bytes[i] == 36 && i + 1 < bytes.len {
+                    let marker = bytes[i + 1]
+                    if marker == 38 || (marker >= 49 && marker <= 48 + program.groups as u8) {
+                        let group = groups[if marker == 38 {
+                            0usize
+                        } else {
+                            marker as usize - 48
+                        }
+                        ]
+                        if group.size > out.len - used {
+                            return jsFail(vm)
+                        }
+                        if group.kind == JString {
+                            used = text.Put(out[..], used, rawValue(vm, group))
+                        }
+                        i += 2
+                        continue
+                    }
+                    if marker == 36 {
+                        i += 1
+                    }
+                }
+                if used == out.len {
+                    return jsFail(vm)
+                }
+                out[used] = bytes[i]
+                used += 1
+                i += 1
+            }
         }
-        pos += n
-        start = pos
-        if pattern.kind != JRegex || !pattern.globalMatch {
+        previous = state.pos
+        if !pattern.globalMatch {
             break
         }
+        pos = previous
+        if previous == start {
+            pos += 1
+            while pos < s.len && (s[pos] & 192u8) == 128u8 {
+                pos += 1
+            }
+        }
     }
-    if start == 0 {
+    if used == 0 && previous == 0 {
         return value
     }
-    if s.len - start > out.len - used {
+    if s.len - previous > out.len - used {
         return jsFail(vm)
     }
-    used = text.Put(out[..], used, s[start..])
+    used = text.Put(out[..], used, s[previous..])
     return jsString(vm, out[..used])
 }

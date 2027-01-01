@@ -101,7 +101,7 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         var url: [2048]u8
         let n = protocol.resourceRef(load.base[..load.baseLen], ref, load.web, url[..])
         let vm = &mut st.vm
-        if n > 0 && vm.classics < protocol.RESOURCE_LIMIT {
+        if n > 0 && vm.classics < protocol.WEB_REQUESTS {
             vm.classics += 1
             vm.sourceId = (AgentModule + vm.classics) as u8
             vm.referrers[vm.sourceId as usize] = jsString(vm, url[..n])
@@ -112,12 +112,17 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
 }
 
 func readyDocument(st: &mut ScriptState, doc: &mut Document) {
-    if st.vm.ready {
+    if st.vm.ready || st.vm.interactive {
         return
     }
-    st.vm.ready = true
+    st.vm.interactive = true
     mountBindings(st, doc)
+    let _interactive = fireEvent(st, doc, 0, "readystatechange")
     let _ready = fireEvent(st, doc, 0, "DOMContentLoaded")
+    st.vm.ready = true
+    st.vm.interactive = false
+    let _complete = fireEvent(st, doc, 0, "readystatechange")
+    let _loaded = fireEvent(st, doc, 0, "load")
 }
 
 func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8, finish: bool, mut out: []mut u8) -> usize {

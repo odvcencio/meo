@@ -34,6 +34,9 @@ const (
     SCRIPT_FRAME: usize = SCRIPT_WIRE + 4096
     PAGE_RESOURCES: usize = 8388608
     RESOURCE_LIMIT: usize = 16
+    WEB_REQUESTS: usize = 32
+    TIMER_LIMIT: usize = 128
+    TIMER_SLEEP_MS: i32 = 1000
     IMAGE_PIXELS: usize = 32768
     IMAGE_AREA: usize = 1572864
 )

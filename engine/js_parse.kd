@@ -356,6 +356,12 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
         return 0
     }
     let ch = tok[0]
+    if ch == 123 || ch == 91 {
+        let literal = parseDataLiteral(vm, p)
+        if literal != 0 {
+            return literal
+        }
+    }
     if ch == 96 {
         return parseTemplate(vm, p)
     }
@@ -384,7 +390,6 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
         return syntax(vm, p, Literal, val, 0, 0, 0)
     }
     if (ch >= 48 && ch <= 57) || (ch == 46 && p.pos < p.src.len && p.src[p.pos] >= 48 && p.src[p.pos] <= 57) {
-        var n: u64
         if tok.len > 2 && tok[0] == 48 && (tok[1] == 120 || tok[1] == 88) {
             var value = 0u64
             for i in 2..tok.len {
@@ -408,57 +413,15 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
             let number = realNumber(vm, value as f64)
             return syntax(vm, p, Literal, number, 0, 0, 0)
         }
-        if ch != 46 {
-            for i in 0..tok.len {
-                if (tok[i] == 69 || tok[i] == 101) && i > 0 {
-                    let exp = jsInt(tok[i + 1..])
-                    if exp.kind != JNumber || exp.n < 0 || exp.n > 15 {
-                        p.bad = true
-                        return 0
-                    }
-                    for k in 0..exp.n as usize {
-                        if n > 900719925474099u64 {
-                            p.bad = true
-                            return 0
-                        }
-                        n *= 10
-                    }
-                    break
-                }
-                if tok[i] < 48 || tok[i] > 57 || n > 900719925474099u64 {
-                    p.bad = true
-                    return 0
-                }
-                n = n * 10u64 + (tok[i] - 48) as u64
-                if n > 9007199254740991u64 {
-                    p.bad = true
-                    return 0
-                }
-            }
-            lex(p)
+        let rest = p.src[p.start..]
+        let end = decimalEnd(rest)
+        if end == 0 || (end < rest.len && nameByte(rest[end])) {
+            p.bad = true
+            return 0
         }
-        if p.token.as_str() == "." && p.pos < p.src.len && p.src[p.pos] >= 48 && p.src[p.pos] <= 57 {
-            lex(p)
-            var frac = 0u64
-            var scale = 1u64
-            for i in 0..p.token.len {
-                let c = p.token[i]
-                if c < 48 || c > 57 {
-                    p.bad = true
-                    return 0
-                }
-                if scale < 1000000000u64 {
-                    scale *= 10u64
-                    frac = frac * 10u64 + (c - 48) as u64
-                }
-            }
-            lex(p)
-            if frac > 0 {
-                let v = Value.{ kind: JFraction, n: ((frac << 31u64) / scale) as i32, size: n as usize }
-                return syntax(vm, p, Literal, v, 0, 0, 0)
-            }
-        }
-        let literal = realNumber(vm, n as f64)
+        let literal = decimalNumber(vm, rest[..end], false)
+        p.pos = p.start + end
+        lex(p)
         return syntax(vm, p, Literal, literal, 0, 0, 0)
     }
     if acceptToken(p, "[") {

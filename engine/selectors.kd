@@ -255,3 +255,34 @@ func elementMask(doc: &Document, idx: i32) -> u64 {
     }
     return bits
 }
+
+// Compile each selector once. Visiting the document once for the whole
+// list preserves document order and returns overlapping matches once.
+struct SelectorList {
+    selectors: [16]Selector,
+    starts: [16]usize,
+    count: usize,
+}
+
+func compileSelectorList(s: []u8, list: &mut SelectorList) -> bool {
+    var start: usize
+    while start <= s.len {
+        let end = delimiter(s, start, 44, 44)
+        if list.count == list.selectors.len || !compileSelector(s[start..end], &mut list.selectors[list.count]) {
+            return false
+        }
+        list.starts[list.count] = start
+        list.count += 1
+        start = end + 1
+    }
+    return true
+}
+
+func matchesAny(doc: &Document, idx: i32, s: []u8, list: &SelectorList) -> bool {
+    for i in 0..list.count {
+        if matchSelector(doc, idx, s[list.starts[i]..], &list.selectors[i]) {
+            return true
+        }
+    }
+    return false
+}

@@ -287,7 +287,7 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             // Once top-level await settles, resume document loading. A
             // module's background timers must not starve later stylesheets.
             drainJs(st, doc)
-            let status = readMember(&st.vm, m.completion.n as usize, num(0))
+            let status = readMember(&mut st.vm, m.completion.n as usize, num(0))
             if status.n == 0 {
                 if startImport(load, &mut st.vm) {
                     continue

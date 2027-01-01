@@ -1,0 +1,100 @@
+// A large JSON literal is data. Retain its checked source span and build
+// the JS values on evaluation so repeated calls never share mutable state.
+pkg meo.engine
+
+import std.json
+
+const (
+    DataLiteral: u8 = 32
+    DeferredData: u8 = 39
+    DataThreshold: usize = 16384
+    DataBuckets: usize = 16384
+)
+
+func parseDataLiteral(vm: &mut Runtime, p: &mut JsParser) -> usize {
+    let start = p.start
+    if p.base == 0 || p.src.len - start < DataThreshold {
+        return 0
+    }
+    let span = json.ReadValue(p.src, start)
+    if span.err != 0 || span.val.end - start < DataThreshold {
+        return 0
+    }
+    let bytes = Value.{ kind: JString, n: (p.base - 1 + start) as i32, size: span.val.end - start }
+    p.pos = span.val.end
+    lex(p)
+    return syntax(vm, p, DataLiteral, bytes, 0, 0, 0)
+}
+
+// Decode compound property values once, on first read. The source arena
+// stays fixed for the life of the page, including across frame collection.
+func dataValue(vm: &mut Runtime, source: Value) -> Value {
+    let data = rawValue(vm, source)
+    if data.len == 0 || data[0] != 123 {
+        return decodeValue(vm, data, 0, true)
+    }
+    var fields = json.NewObjIter(data)
+    if fields.err != 0 {
+        return jsFail(vm)
+    }
+    let record = allocObject(vm, JObject, 0)
+    if vm.failed {
+        return Value.{  }
+    }
+    if data.len >= DataThreshold {
+        vm.objects[record.n as usize].indexed = true
+        vm.keep = true
+    }
+    while !vm.failed {
+        let start = fields.val.pos
+        let entry = fields.val.Next()
+        if entry.err != 0 {
+            return jsFail(vm)
+        }
+        if entry.val.key.len == 0 {
+            break
+        }
+        let key = decodeValue(vm, entry.val.key, 1, true)
+        let value = entry.val.value
+        if value[0] == 91 || value[0] == 123 {
+            let colon = json.SkipWs(data, start + entry.val.key.len)
+            let pos = json.SkipWs(data, colon + 1)
+            let lazy = Value.{ kind: DeferredData, n: source.n + pos as i32, size: value.len }
+            putMember(vm, record.n as usize, key, lazy)
+        } else {
+            let scalar = decodeValue(vm, value, 1, true)
+            putMember(vm, record.n as usize, key, scalar)
+        }
+    }
+    return record
+}
+
+func readSlot(vm: &mut Runtime, slot: usize) -> Value {
+    let v = vm.props[slot].value
+    if v.kind != DeferredData {
+        return v
+    }
+    let result = dataValue(vm, v)
+    if !vm.failed {
+        vm.props[slot].value = result
+        vm.keep = true
+    }
+    return result
+}
+
+// Tables for large records share buckets. Keep the owner's identity in
+// each member and rebuild those chains when the collector moves objects.
+func dataBucket(key: []u8) -> usize {
+    var hash: u32
+    for i in 0..key.len {
+        hash = (hash * 33 + key[i] as u32) % DataBuckets as u32
+    }
+    return hash as usize
+}
+
+func indexData(vm: &mut Runtime, obj: usize, slot: usize) {
+    let bucket = dataBucket(rawValue(vm, vm.props[slot].key))
+    vm.props[slot].dataOwner = obj as u32
+    vm.props[slot].bucketNext = vm.dataBuckets[bucket]
+    vm.dataBuckets[bucket] = slot as u32
+}

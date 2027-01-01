@@ -121,6 +121,9 @@ func collectFrames(vm: &mut Runtime) {
         count += 1
         g.objects[i] = count as u32
     }
+    for i in 0..vm.dataBuckets.len {
+        vm.dataBuckets[i] = 0
+    }
     var slots: usize
     for i in 1..vm.members + 1 {
         if g.members[i] == 0 {
@@ -136,6 +139,9 @@ func collectFrames(vm: &mut Runtime) {
         relocate(g, &mut m.getter)
         relocate(g, &mut m.setter)
         vm.props[slots] = m
+        if m.dataOwner != 0 && m.key.kind == JString {
+            indexData(vm, g.objects[m.dataOwner as usize] as usize, slots)
+        }
     }
     for i in 1..slots + 1 {
         let alias = vm.props[i].imported

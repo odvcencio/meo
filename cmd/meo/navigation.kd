@@ -47,16 +47,61 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
     let payload = resourceBody[..]
     var budget = protocol.PAGE_RESOURCES
     let start = clock.mono_ns()
+    let limit = if policy.web_resources {
+        protocol.WEB_REQUESTS
+    } else {
+        protocol.RESOURCE_LIMIT
+    }
     var requests: usize
-    while requests < protocol.RESOURCE_LIMIT {
-        requests += 1
-        if sizeIn == 0 {
-            return true
-        }
-        if budget == 0 || clock.mono_ns() - start > 15000000000u64 {
-            break
-        }
+    var timers: usize
+    var sleepLeft = protocol.TIMER_SLEEP_MS
+    var denied: usize
+    while sizeIn != 0 && clock.mono_ns() - start <= 15000000000u64 {
         let kind = request[0]
+        var cost = 1usize
+        if kind == protocol.JS_PAIR {
+            cost = 2
+        } else if kind == protocol.CORS_DATA {
+            var at: usize
+            let api = protocol.ReadField(request[..sizeIn], 1, &mut at)
+            if api.is_some() && at < sizeIn && protocol.needsPreflight(request[at]) {
+                cost = 2
+            }
+        }
+        // A page can render results in short timer callbacks. Timers have
+        // their own budget, even after the last allowed network request.
+        if kind == protocol.TIMER {
+            if sizeIn != 2 || request[1] > 100 || timers == protocol.TIMER_LIMIT {
+                break
+            }
+            timers += 1
+            // A recurring progress indicator must not hold the agent for
+            // the entire network deadline. Drain later callbacks in order.
+            let delay = if request[1] as i32 < sleepLeft {
+                request[1] as i32
+            } else {
+                sleepLeft
+            }
+            if delay > 0 {
+                clock.sleep_ms(delay)
+                sleepLeft -= delay
+            }
+        } else if requests + cost > limit || budget == 0 {
+            // Deliver bounded failures so a rejected fetch can settle
+            // and unrelated callbacks still have an opportunity to run.
+            if denied == protocol.RESOURCE_LIMIT {
+                break
+            }
+            denied += 1
+            let failed = ipcCall(origin, protocol.OP_RESOURCE, 0u8, b"", request[..])
+            if failed.is_none() {
+                return false
+            }
+            sizeIn = failed.val.len
+            continue
+        } else {
+            requests += cost
+        }
         var url: [2048]u8
         let n = if kind == protocol.JS_PAIR || kind == protocol.CORS_DATA {
             0usize
@@ -65,14 +110,6 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
         }
         var size: usize
         if kind == protocol.CORS_DATA {
-            var at: usize
-            let api = protocol.ReadField(request[..sizeIn], 1, &mut at)
-            if api.is_some() && at < sizeIn && protocol.needsPreflight(request[at]) {
-                if requests == protocol.RESOURCE_LIMIT {
-                    break
-                }
-                requests += 1
-            }
             let limit = if budget < protocol.CORS_BYTES + 2 {
                 budget
             } else {
@@ -99,13 +136,7 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
                 budget -= size
             }
         } else if kind == protocol.JS_PAIR {
-            if requests == protocol.RESOURCE_LIMIT {
-                break
-            }
-            requests += 1
             size = fetchPair(base, request[1..sizeIn], broker, policy, payload[..], &mut budget)
-        } else if kind == protocol.TIMER && sizeIn == 2 && request[1] <= 100 {
-            clock.sleep_ms(request[1] as i32)
         } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.ANONYMOUS_GET || kind == protocol.KDB_DATA) {
             var final: [2048]u8
             var len: usize

@@ -9,6 +9,7 @@ import (
 // object references belong to this origin's arena. Index zero is empty.
 const (
     callLimit: usize = 580
+    MaxArrayItems: usize = 65536
     JUndefined: u8 = 0
     JString: u8 = 1
     JNumber: u8 = 2
@@ -46,6 +47,8 @@ const (
     JInfinity: u8 = 34
     JNaN: u8 = 35
     JXhr: u8 = 36
+    JUrl: u8 = 37
+    JParams: u8 = 38
     JBad: u8 = 255
 )
 
@@ -84,11 +87,13 @@ struct Member {
     exportKind: u8,
     imported: usize,
     bucketNext: u32,
+    dataOwner: u32,
 }
 
 struct JsObject {
     date: bool,
     boxed: bool,
+    indexed: bool,
     mediaQuery: bool,
     blockScope: bool,
     head: usize,
@@ -119,6 +124,7 @@ struct Runtime {
     yielded: Value,
     builtins: usize,
     buckets: [8192]u32,
+    dataBuckets: [DataBuckets]u32,
     observers: [16]Observer,
     symbols: usize,
     symbolId: i32,
@@ -153,7 +159,7 @@ struct Runtime {
     // Track the referring script through callbacks and lazy compilation.
     sourceId: u8,
     classics: usize,
-    referrers: [AgentModule + protocol.RESOURCE_LIMIT + 1]Value,
+    referrers: [AgentModule + protocol.WEB_REQUESTS + 1]Value,
     namespaces: [AgentModule + 1]Value,
     metadata: [AgentModule + 1]Value,
     scopes: [AgentModule + 1]usize,
@@ -187,6 +193,7 @@ struct Runtime {
     jobOrder: usize,
     waiting: JsJob,
     partner: JsJob,
+    interactive: bool,
     ready: bool,
     asyncResult: Value,
     paused: bool,
@@ -199,6 +206,9 @@ func initRuntime(vm: &mut Runtime) {
     }
     vm.yielded = Value.{  }
     vm.builtins = 0
+    for i in 0..vm.dataBuckets.len {
+        vm.dataBuckets[i] = 0
+    }
     for i in 0..vm.buckets.len {
         vm.buckets[i] = 0
     }
@@ -267,6 +277,7 @@ func initRuntime(vm: &mut Runtime) {
     vm.breakLabel = Value.{  }
     vm.continuing = false
     vm.breaking = false
+    vm.interactive = false
     vm.ready = false
     vm.bindingCount = 0
     vm.paused = false
@@ -317,17 +328,21 @@ func rawValue(vm: &Runtime, v: Value) -> []u8 {
 }
 
 func jsText(vm: &mut Runtime, v: Value) -> []u8 {
+    if v.kind == JUrl {
+        return rawValue(vm, vm.objects[v.n as usize].bound)
+    }
+    if v.kind == JParams {
+        let encoded = queryEncode(vm, v)
+        return rawValue(vm, encoded)
+    }
+    if v.kind == JNative && rawValue(vm, v).as_str() == "location" {
+        return rawValue(vm, vm.origin)
+    }
     if v.kind == JString || v.kind == JNative || v.kind == JRegex {
         return rawValue(vm, v)
     }
-    if v.kind == JFraction && v.n == 0 {
-        var buf: [24]u8
-        let n = formatI64(buf[..], v.size as i64)
-        let strVal = jsString(vm, buf[..n])
-        return rawValue(vm, strVal)
-    }
     if v.kind == JFraction {
-        let strVal = fixedText(vm, v, 8, true)
+        let strVal = numberString(vm, v, 0, false)
         return rawValue(vm, strVal)
     }
     if v.kind == JNumber {
@@ -444,6 +459,16 @@ func findMember(vm: &Runtime, obj: usize, key: Value) -> usize {
         }
         return object.head + 1 - object.length + key.n as usize
     }
+    if object.indexed && key.kind == JString {
+        var slot = vm.dataBuckets[dataBucket(rawValue(vm, key))] as usize
+        while slot != 0 {
+            if vm.props[slot].dataOwner == obj as u32 && same(vm, vm.props[slot].key, key) {
+                return slot
+            }
+            slot = vm.props[slot].bucketNext as usize
+        }
+        return 0
+    }
     if obj != 0 && (obj == 1 || obj == vm.scopes[1]) && key.kind == JString {
         var slot = vm.buckets[nameBucket(vm, obj, key)] as usize
         while slot != 0 {
@@ -479,14 +504,14 @@ func inheritedSlot(vm: &Runtime, obj: usize, key: Value) -> usize {
     return 0
 }
 
-func readMember(vm: &Runtime, obj: usize, key: Value) -> Value {
+func readMember(vm: &mut Runtime, obj: usize, key: Value) -> Value {
     let i = findMember(vm, obj, key)
     let alias = vm.props[i].imported
-    return if alias == 0 {
-        vm.props[i].value
+    return readSlot(vm, if alias == 0 {
+        i
     } else {
-        vm.props[alias].value
-    }
+        alias
+    })
 }
 
 func putMember(vm: &mut Runtime, obj: usize, key: Value, value: Value) {
@@ -515,7 +540,9 @@ func putMember(vm: &mut Runtime, obj: usize, key: Value, value: Value) {
         }
         vm.props[i] = Member.{ key: key, prev: vm.objects[obj].head }
         vm.objects[obj].head = i
-        if (obj == 1 || obj == vm.scopes[1]) && key.kind == JString {
+        if object.indexed && key.kind == JString {
+            indexData(vm, obj, i)
+        } else if (obj == 1 || obj == vm.scopes[1]) && key.kind == JString {
             let index = nameBucket(vm, obj, key)
             vm.props[i].bucketNext = vm.buckets[index]
             vm.buckets[index] = i as u32
@@ -528,7 +555,7 @@ func putMember(vm: &mut Runtime, obj: usize, key: Value, value: Value) {
 }
 
 func jsPush(vm: &mut Runtime, arr: Value, value: Value) {
-    if vm.failed || arr.kind != JArray || vm.objects[arr.n as usize].length >= 16384 {
+    if vm.failed || arr.kind != JArray || vm.objects[arr.n as usize].length >= MaxArrayItems {
         vm.failed = true
         return
     }
@@ -586,7 +613,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"navigator") {
         return Value.{ kind: JNavigator }
     }
-    let globals = ["btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "Array", "location", "history", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
+    let globals = ["btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "URLSearchParams", "Array", "location", "history", "parseInt", "parseFloat", "isFinite", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

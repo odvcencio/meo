@@ -71,6 +71,7 @@ struct Browser {
     dragging: bool,
     lens: protocol.Lens,
     panel: usize,
+    lensOpen: bool,
     first: usize,
     highlight: u32,
     note: str,
@@ -268,7 +269,23 @@ func addressFocus(b: &mut Browser) -> u8 {
     return REDRAW
 }
 
+func PageWidth(b: &Browser) -> i32 {
+    return if b.lensOpen {
+        PAGE_W
+    } else {
+        SHELL_W as i32
+    }
+}
+
+func toggleLens(b: &mut Browser) -> u8 {
+    b.lensOpen = !b.lensOpen
+    resetView(b)
+    filter(b)
+    return REDRAW
+}
+
 func selectPanel(b: &mut Browser, panel: usize) -> u8 {
+    b.lensOpen = true
     b.panel = panel
     b.first = 0
     b.searching = false
@@ -306,6 +323,9 @@ func pointerAction(b: &mut Browser) -> u8 {
         if x >= plus && x < plus + 44i32 {
             return ADD
         }
+        if x >= 1002 && x < 1136 {
+            return toggleLens(b)
+        }
         if x >= 1136i32 {
             return selectPanel(b, 2)
         }
@@ -340,14 +360,17 @@ func pointerAction(b: &mut Browser) -> u8 {
         }
         WriteAddress(&mut b.address, b"about:keys")
         return GO
-    } else if y < TOP + PAGE_H && x < PAGE_W {
+    } else if y < TOP + PAGE_H && x < PageWidth(b) {
         b.highlight = 0u32
-        if x >= PAGE_W - 12i32 && b.lens.height > PAGE_H {
+        if x >= PageWidth(b) - 12i32 && b.lens.height > PAGE_H {
             b.dragging = true
             return dragScroll(b)
         }
         return CLICK
-    } else if x >= PAGE_W && y < TOP + PAGE_H {
+    } else if x >= PageWidth(b) && y < TOP + PAGE_H {
+        if y < 149 && x >= 1210 {
+            return toggleLens(b)
+        }
         if y >= 149i32 && y < 191i32 {
             if x < 1057i32 {
                 return selectPanel(b, 0)
@@ -474,7 +497,7 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
         return dragScroll(b)
     }
     if ev.wheel_y != 0 && !b.dragging && b.my >= TOP && b.my < TOP + PAGE_H {
-        if b.mx < PAGE_W {
+        if b.mx < PageWidth(b) {
             b.scrollTo = b.lens.scroll - ev.wheel_y * 54
             return SCROLL
         }
@@ -513,7 +536,13 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
             filter(b)
             return REDRAW
         }
+        if b.lensOpen {
+            return toggleLens(b)
+        }
         return QUIT
+    }
+    if shortcut == 32 {
+        return toggleLens(b)
     }
     if shortcut == 46 {
         return addressFocus(b)

@@ -149,7 +149,7 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
     } else if protocol.eqAsciiCI(prop, b"right") {
         node.rightEdge = cssLength(val, em) == 0
     } else if protocol.eqAsciiCI(prop, b"clip") {
-        node.clipped = text.Equal(val, b"rect(0 0 0 0)") || text.Equal(val, b"rect(0, 0, 0, 0)")
+        node.clipped = text.Equal(val, b"rect(0,0,0,0)") || text.Equal(val, b"rect(0 0 0 0)") || text.Equal(val, b"rect(0, 0, 0, 0)")
     } else if protocol.eqAsciiCI(prop, b"transform") {
         node.shift = 0
         if val.len >= 12 && val.as_str().starts_with("translateX(") && val[val.len - 1] == 41 {
@@ -201,11 +201,15 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         if c.is_some() {
             doc.nodes[idx as usize].bg = c.val
             doc.nodes[idx as usize].has_bg = true
+        } else if protocol.eqAsciiCI(val, b"transparent") {
+            node.has_bg = false
         }
     } else if protocol.eqAsciiCI(prop, b"color") {
         let c = ParseColor(val)
         if c.is_some() {
             doc.nodes[idx as usize].fg = c.val
+        } else if protocol.eqAsciiCI(val, b"inherit") {
+            node.fg = doc.nodes[node.parent as usize].fg
         }
     } else if protocol.eqAsciiCI(prop, b"border") {
         node.has_border = !text.Equal(val, b"none") && !text.Equal(val, b"0") && !text.Equal(val, b"0px")
@@ -219,9 +223,10 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
     } else if protocol.eqAsciiCI(prop, b"border-color") {
         let c = ParseColor(val)
         if c.is_some() {
-            doc.nodes[idx as usize].border_color = c.val
-            doc.nodes[idx as usize].has_border = true
+            node.border_color = c.val
         }
+    } else if protocol.eqAsciiCI(prop, b"border-width") {
+        node.has_border = cssLength(val, em) > 0
     } else if prop.as_str().starts_with("padding") || prop.as_str().starts_with("margin") {
         spacing(node, prop, val, em)
     } else if protocol.eqAsciiCI(prop, b"text-decoration") || protocol.eqAsciiCI(prop, b"text-decoration-line") {
@@ -444,8 +449,13 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
             node.display = DISP_NONE
         }
         cascade(doc, idx)
-        if text.Equal(tag, b"noscript") || (text.Equal(tag, b"dialog") && GetAttr(doc, idx, b"open").is_none()) || GetAttr(doc, idx, b"popover").is_some() {
+        if node.bindingHidden || text.Equal(tag, b"noscript") || (text.Equal(tag, b"dialog") && GetAttr(doc, idx, b"open").is_none()) || GetAttr(doc, idx, b"popover").is_some() {
             node.display = DISP_NONE
+        }
+        // Clipped labels still contribute to a control's accessible name.
+        // A separate display:none or hidden binding removes it entirely.
+        if node.display == DISP_NONE {
+            node.clipped = false
         }
         if node.clipped || (node.fixed && ((node.rightEdge && node.shift == 1) || (!node.rightEdge && node.shift == -1))) {
             node.display = DISP_NONE

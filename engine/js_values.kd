@@ -7,9 +7,35 @@ import (
 )
 
 func jsonValue(vm: &mut Runtime, raw: []u8, depth: usize) -> Value {
+    return decodeValue(vm, raw, depth, false)
+}
+
+func decodeValue(vm: &mut Runtime, raw: []u8, depth: usize, mutable: bool) -> Value {
     let data = text.TrimAscii(raw)
     if data.len == 0 || depth >= 12 {
         return jsFail(vm)
+    }
+    if data[0] == 123 && mutable {
+        var fields = json.NewObjIter(data)
+        if fields.err != 0 {
+            return jsFail(vm)
+        }
+        let record = allocObject(vm, JObject, 0)
+        while !vm.failed {
+            let entry = fields.val.Next()
+            if entry.err != 0 {
+                return jsFail(vm)
+            }
+            if entry.val.key.len == 0 {
+                break
+            }
+            let key = decodeValue(vm, entry.val.key, depth + 1, true)
+            let value = decodeValue(vm, entry.val.value, depth + 1, true)
+            if !vm.failed {
+                putMember(vm, record.n as usize, key, value)
+            }
+        }
+        return record
     }
     if data[0] == 123 {
         var v = jsString(vm, data)
@@ -32,7 +58,7 @@ func jsonValue(vm: &mut Runtime, raw: []u8, depth: usize) -> Value {
             if item.val.len == 0 {
                 break
             }
-            let v = jsonValue(vm, item.val, depth + 1)
+            let v = decodeValue(vm, item.val, depth + 1, mutable)
             jsPush(vm, array, v)
         }
         return array
@@ -65,6 +91,22 @@ func sequenceLength(vm: &Runtime, obj: Value) -> usize {
 }
 
 func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
+    if obj.kind == JStorage {
+        if jsText(vm, key).as_str() == "length" {
+            return num(vm.stores[obj.n as usize].count as i32)
+        }
+        let got = vm.stores[obj.n as usize].Find(jsText(vm, key), -1)
+        if got.is_some() {
+            return jsString(vm, got.val)
+        }
+        return Value.{  }
+    }
+    if obj.kind == JObject && obj.n == 1 && key.kind == JString {
+        let name = rawValue(vm, key).as_str()
+        if name == "localStorage" || name == "sessionStorage" {
+            return jsName(vm, 1, key)
+        }
+    }
     if obj.kind == JObject || (obj.kind == JArray && key.kind == JNumber) {
         return readMember(vm, obj.n as usize, key)
     }

@@ -5,7 +5,7 @@ import (
     std.text
 )
 
-// Each reply describes at most one GET. Only the supervisor has the final
+// A reply can request one resource or two script GETs. Only the supervisor has the final
 // document URL, the navigation policy and a channel to the network broker.
 struct PageLoad {
     base: [2048]u8,
@@ -47,7 +47,16 @@ func resourceKind(doc: &Document, node: i32, viewport: i32) -> u8 {
 }
 
 func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8) {
-    if load.pending == protocol.JS_DATA || load.pending == protocol.TIMER || load.pending == protocol.KDB_DATA || load.pending == protocol.KDB_POST {
+    if load.pending == protocol.JS_PAIR {
+        var pos: usize
+        let first = protocol.ReadField(data, 0, &mut pos)
+        let second = protocol.ReadField(data, pos, &mut pos)
+        let partner = st.vm.partner
+        st.vm.partner = JsJob.{  }
+        jsReply(st, doc, first ?? b"")
+        st.vm.waiting = partner
+        jsReply(st, doc, second ?? b"")
+    } else if load.pending == protocol.JS_DATA || load.pending == protocol.TIMER || load.pending == protocol.KDB_DATA || load.pending == protocol.KDB_POST {
         jsReply(st, doc, data)
     } else if load.pending == protocol.JSON_DATA {
         let ok = resumeFetch(st, doc, data)
@@ -82,8 +91,22 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
     }
 }
 
+func readyDocument(st: &mut ScriptState, doc: &mut Document) {
+    if st.vm.ready {
+        return
+    }
+    st.vm.ready = true
+    mountBindings(st, doc)
+    let _ready = fireEvent(st, doc, 0, "DOMContentLoaded")
+}
+
 func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8, finish: bool, mut out: []mut u8) -> usize {
     if finish || out.len < 2049 {
+        if finish && st.loading {
+            // Exhausting the resource budget must not disable the DOM.
+            load.cursor = doc.node_count
+            readyDocument(st, doc)
+        }
         st.scope = 0
         load.active = 0
         st.loading = false
@@ -91,6 +114,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         load.pending = 0
         cancelManaged(st, doc)
         st.vm.jobCount = 0
+        st.vm.partner = JsJob.{  }
         st.vm.waiting = JsJob.{  }
         leaveTurn(&mut st.vm)
         return 0
@@ -156,6 +180,14 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         if ref.len == 0 || ref.len > 2048 || ref.as_str().starts_with("data:") {
             continue
         }
+        // Filter unsupported references before spending the IPC round trip
+        // and page request budget. The supervisor validates every URL again.
+        if load.baseLen > 0 {
+            var resolved: [2048]u8
+            if protocol.ResourceUrl(load.base[..load.baseLen], ref, resolved[..]) == 0 {
+                continue
+            }
+        }
         if kind == protocol.IMAGE {
             // Leave room for later styles and scripts on image-heavy pages.
             let pathEnd = text.FindByte(ref, 63) ?? ref.len
@@ -169,10 +201,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         out[0] = kind
         return text.Put(out, 1, ref)
     }
-    if !st.vm.ready {
-        st.vm.ready = true
-        let _ready = fireEvent(st, doc, 0, "DOMContentLoaded")
-    }
+    readyDocument(st, doc)
     let pending = jsRequest(st, doc, out)
     if pending > 0 {
         load.pending = out[0]

@@ -114,6 +114,7 @@ func checkFrame(index: usize, frame: []u8) uses /fs:rw, /io/stderr:wo {
 }
 
 func prepare(origin: &cell.CellHandle) uses /proc:exec {
+    desk.lensOpen = true
     desk.count = 1
     compositor.Visit(&mut desk, b"about:guide")
     let _metrics = request(origin, protocol.OP_METRICS, protocol.advances[..], wire[..])

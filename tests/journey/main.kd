@@ -62,6 +62,9 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     let page = desk.reader[..desk.readerLen].as_str()
     if name == "home" {
         assert(desk.count == 1 && url == "about:meo" && str.contains(page, "Listening for a signal"))
+    } else if name == "lens-on" || name == "lens-off" {
+        assert(desk.lensOpen == (name == "lens-on"))
+        assert(fb.w == compositor.PageWidth(&desk) as usize)
     } else if name == "iana" {
         assert(url == "https://www.iana.org/" && str.contains(page, "Domain Names") && str.contains(page, "Root Zone Management"))
         frame()
@@ -211,6 +214,10 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
         control(ev, "button", "Go")
     } else if name == "root-link" {
         control(ev, "link", "Root Zone Management")
+    } else if name == "toggle-lens" {
+        click(ev, 1050, 22)
+    } else if name == "dismiss-lens" {
+        click(ev, 1230, 124)
     } else if name == "reader" {
         click(ev, 1090, 170)
     } else if name == "wheel" {

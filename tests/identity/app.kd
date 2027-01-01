@@ -125,7 +125,7 @@ func sunrise() -> []u8 {
 
 func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
     if index == 18 || index == 19 {
-        var body = b"<form method=post action='/save'><input name='q' value='A+B'><button>Submit</button></form>"
+        var body = b"<form method=post action='/save'><input name='q' value='A+B'><button>Submit</button></form><p id='visits'></p><script>const prev=localStorage.getItem('visit');document.querySelector('#visits').textContent=(prev||'First visit')+' '+(sessionStorage.getItem('temp')||'Fresh tab');localStorage.setItem('visit','Welcome back');sessionStorage.setItem('temp','Old tab');</script>"
         if index == 18 {
             assert(request.as_str().starts_with("GET /form HTTP/1.1\r\n"))
         } else {

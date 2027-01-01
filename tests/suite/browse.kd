@@ -2,7 +2,10 @@
 // fixed element numbers or downloaded copies of a site's HTML.
 pkg main
 
-import std.text
+import (
+    std.http
+    std.text
+)
 
 struct Browser {
     reader: i32,
@@ -84,22 +87,58 @@ func repository(b: &Browser) uses /proc:exec {
     assert(str.contains(page, "Run Mèo") && str.contains(page, "meo-linux-amd64.tar"))
 }
 
+func navigationMenu(b: &Browser) uses /proc:exec {
+    let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    assert(!str.contains(tree, "\"name\":\"Close navigation\""))
+    clickRef(b, reference(tree, "\",\"role\":\"button\",\"name\":\"Show navigation\"", false))
+    let opened = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    assert(str.contains(opened, "\"role\":\"link\",\"name\":\"Installation\""))
+    clickRef(b, reference(opened, "\",\"role\":\"button\",\"name\":\"Close navigation\"", false))
+    let closed = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    assert(!str.contains(closed, "\"name\":\"Close navigation\""))
+    let add = reference(closed, "\",\"role\":\"button\",\"name\":\"Increment\"", false)
+    clickRef(b, add)
+    clickRef(b, add)
+    let page = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(page, "Increment\\n2\\n"))
+}
+
+// Only this origin opts into script evaluation. Exercise its live JSON
+// service without relying on the site's compiled search UI.
+func storyRequests(b: &Browser) uses /proc:exec {
+    let _loaded = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"async function story(path){const r=await fetch(path);const data=await r.json();return data.title;} Promise.all([story('/api/v1/items/2'),story('/api/v1/items/3')]).then(v=>{localStorage.setItem('title',v[0]);sessionStorage.setItem('second',v[1]);document.querySelector('body').textContent=v.join(' / ');});\"}}\n")
+    let result = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(result, "Guide to Startups / Woz Interview"))
+    let _opened = ask(b, "{\"name\":\"new_tab\"}\n")
+    let _nav = ask(b, "{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://hn.algolia.com/\"}}\n")
+    let _read = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"document.querySelector('body').textContent=localStorage.title+' / '+(sessionStorage.second||'fresh');localStorage.title='updated';\"}}\n")
+    assert(str.contains(ask(b, "{\"name\":\"get_page_text\"}\n"), "Guide to Startups / fresh"))
+    let _switch = ask(b, "{\"name\":\"switch_tab\",\"arguments\":{\"id\":0}}\n")
+    let _check = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"if(localStorage.title!=='updated'||!sessionStorage.second){document.querySelector('body').textContent='storage mismatch';}\"}}\n")
+    assert(str.contains(ask(b, "{\"name\":\"get_page_text\"}\n"), "Guide to Startups / Woz Interview"))
+}
+
 func browse() -> i32 uses /proc:exec, /io/stdout:wo, /clock:ro {
-    let hosts = ["docs.rs", "github.com"]
-    let urls = ["https://docs.rs/", "https://github.com/odvcencio/meo"]
-    let shots = ["serde.png", "github.png"]
+    let hosts = ["docs.rs", "github.com", "alpinejs.dev", "hn.algolia.com"]
+    let urls = ["https://docs.rs/", "https://github.com/odvcencio/meo", "https://alpinejs.dev/start-here", "https://hn.algolia.com/"]
+    let shots = ["serde.png", "github.png", "alpine.png", "stories.png"]
     let extra = os.argc() - 2
     if extra > 4 || extra % 2 != 0 {
         return 2
     }
     for i in 0..hosts.len {
-        var args = ["--mcp-stdio", "--desktop-web", "--allow-mutate", "--allow-origin", hosts[i], "--window-shot", shots[i], urls[i], "", "", "", ""]
+        var args = ["--mcp-stdio", "--desktop-web", "--allow-mutate", "--allow-origin", hosts[i], "--window-shot", shots[i], urls[i], "", "", "", "", ""]
+        var count = 8usize
+        if i == 3 {
+            args[count] = "--allow-script"
+            count += 1
+        }
         for j in 0..extra {
             let arg = os.argv(2 + j)
             if j % 2 == 0 && arg != "--ca-file" && arg != "--dns" {
                 return 2
             }
-            args[8 + j] = arg
+            args[count + j] = arg
         }
         var b: Browser
         var env: [0]str
@@ -108,29 +147,87 @@ func browse() -> i32 uses /proc:exec, /io/stdout:wo, /clock:ro {
         } else {
             "./meo"
         }
-        let child = proc.start_pipes(bin, args[..8 + extra], env[..], "", &mut b.writer, &mut b.reader)
+        let child = proc.start_pipes(bin, args[..count + extra], env[..], "", &mut b.writer, &mut b.reader)
         assert(child.err == 0)
         if i == 0 {
             searchDocs(&b)
-        } else {
+        } else if i == 1 {
             repository(&b)
+        } else if i == 2 {
+            navigationMenu(&b)
+        } else {
+            storyRequests(&b)
         }
-        proc.cell_pipe_close(b.writer)
-        proc.cell_pipe_close(b.reader)
-        var exit: i32
-        var done = false
-        for j in 0..500 {
-            let w = proc.wait_nb(child.val, &mut exit)
-            assert(w.err == 0)
-            if w.val {
-                done = true
-                break
-            }
-            clock.sleep_ms(10)
-        }
-        assert(done && exit == 0)
+        finishBrowser(&b, child.val)
         println("PASS live {} navigation, page content and {}", hosts[i], shots[i])
     }
     println("MEO_BROWSE_OK")
     return 0
+}
+
+func finishBrowser(b: &Browser, pid: i32) uses /proc:exec, /clock:ro {
+    proc.cell_pipe_close(b.writer)
+    proc.cell_pipe_close(b.reader)
+    var exit: i32
+    var done = false
+    for j in 0..500 {
+        let w = proc.wait_nb(pid, &mut exit)
+        assert(w.err == 0)
+        if w.val {
+            done = true
+            break
+        }
+        clock.sleep_ms(10)
+    }
+    assert(done && exit == 0)
+}
+
+// Hold both responses until both requests arrive. A sequential transport
+// cannot complete this test, even if its promises resolve in the right order.
+func parallelReads() uses /net:rw, /proc:exec, /clock:ro, /io/stdout:wo {
+    let listener = net.listen("127.0.0.1:0")
+    assert(listener.err == 0)
+    defer net.close(listener.val)
+    let port = net.local_port(listener.val)
+    assert(port.err == 0)
+    var url: [96]u8
+    let page = format(url[..], "http://127.0.0.1:{}/", port.val) ?? ""
+    let args = ["--mcp-stdio", "--allow-local", "--desktop-web", "--allow-origin", "127.0.0.1", page]
+    var b: Browser
+    var env: [0]str
+    let child = proc.start_pipes("./meo", args[..], env[..], "", &mut b.writer, &mut b.reader)
+    assert(child.err == 0)
+    let first = net.accept_timeout(listener.val, 6000)
+    assert(first.err == 0)
+    var buf: [4096]u8
+    let req = http.Receive(first.val, buf[..], 3000)
+    assert(req.err == 0 && req.val.path.as_str() == "/")
+    let html = b"<body><main x-data=\"{ name:'waiting' }\" x-init=\"Promise.all([fetch('/left').then(r=>r.json()),fetch('/right').then(r=>r.json())]).then(rows=>{name=rows[0].name+' '+rows[1].name;})\"><p x-text='name'></p></main></body>"
+    assert(http.SendBytes(first.val, 200, b"text/html", b"", html))
+    net.close(first.val)
+    var sockets: [2]i32
+    var seen: [2]bool
+    for i in 0..2 {
+        let fd = net.accept_timeout(listener.val, 4000)
+        assert(fd.err == 0)
+        let get = http.Receive(fd.val, buf[..], 3000)
+        assert(get.err == 0 && get.val.IsGet())
+        let path = get.val.path.as_str()
+        assert(path == "/left" || path == "/right")
+        let idx = if path == "/left" {
+            0usize
+        } else {
+            1usize
+        }
+        assert(!seen[idx])
+        sockets[idx] = fd.val
+        seen[idx] = true
+    }
+    assert(http.SendBytes(sockets[1], 200, b"application/json", b"", b"{\"name\":\"second\"}"))
+    net.close(sockets[1])
+    assert(http.SendBytes(sockets[0], 200, b"application/json", b"", b"{\"name\":\"first\"}"))
+    net.close(sockets[0])
+    assert(str.contains(ask(&b, "{\"name\":\"get_page_text\"}\n"), "first second"))
+    finishBrowser(&b, child.val)
+    println("PASS two broker GETs arrived before either response, with reverse delivery")
 }

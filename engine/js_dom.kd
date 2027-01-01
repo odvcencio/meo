@@ -205,6 +205,14 @@ func setStyleProperty(doc: &mut Document, idx: i32, key: []u8, val: []u8) -> boo
 }
 
 func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: Value) {
+    if obj.kind == JStorage {
+        let name = jsText(vm, key)
+        let data = jsText(vm, value)
+        if !vm.stores[obj.n as usize].Change(name, data, false) {
+            vm.failed = true
+        }
+        return
+    }
     if obj.kind == JObject || obj.kind == JArray {
         putMember(vm, obj.n as usize, key, value)
         if !vm.failed && obj.kind == JArray && key.kind == JNumber && key.n >= 0 && key.n < 2048 && key.n as usize >= vm.objects[obj.n as usize].length {

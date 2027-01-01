@@ -1,6 +1,9 @@
 pkg meo.engine
 
-import std.text
+import (
+    meo.protocol
+    std.text
+)
 
 // Classic scripts compile once per navigation. All source, closures and
 // object references belong to this origin's arena. Index zero is empty.
@@ -24,6 +27,7 @@ const (
     JBuffer: u8 = 16
     JRegex: u8 = 17
     JDataset: u8 = 18
+    JStorage: u8 = 19
     JBad: u8 = 255
 )
 
@@ -65,6 +69,9 @@ struct Listener {
 }
 
 struct Runtime {
+    bindings: [256]Directive,
+    bindingCount: usize,
+    stores: [2]protocol.WebMap,
     arena: [262144]u8,
     used: usize,
     code: [8192]Syntax,
@@ -96,6 +103,7 @@ struct Runtime {
     jobCount: usize,
     jobOrder: usize,
     waiting: JsJob,
+    partner: JsJob,
     ready: bool,
     asyncResult: Value,
     paused: bool,
@@ -103,6 +111,9 @@ struct Runtime {
 }
 
 func initRuntime(vm: &mut Runtime) {
+    for i in 0..2 {
+        vm.stores[i] = protocol.WebMap.{  }
+    }
     vm.used = 0
     vm.compiled = 0
     vm.members = 0
@@ -123,8 +134,10 @@ func initRuntime(vm: &mut Runtime) {
     vm.failed = false
     vm.jobCount = 0
     vm.jobOrder = 0
+    vm.partner = JsJob.{  }
     vm.waiting = JsJob.{  }
     vm.ready = false
+    vm.bindingCount = 0
     vm.paused = false
     vm.keep = false
     vm.asyncResult = Value.{  }
@@ -345,7 +358,13 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"undefined") {
         return Value.{  }
     }
-    let globals = ["console", "Promise", "fetch", "queueMicrotask", "setTimeout", "requestAnimationFrame", "URL", "Array", "location", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener"]
+    if text.Equal(name, b"localStorage") {
+        return Value.{ kind: JStorage, n: 0 }
+    }
+    if text.Equal(name, b"sessionStorage") {
+        return Value.{ kind: JStorage, n: 1 }
+    }
+    let globals = ["console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "requestAnimationFrame", "URL", "Array", "location", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

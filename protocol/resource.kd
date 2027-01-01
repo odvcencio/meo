@@ -13,6 +13,8 @@ const (
     KDB_DATA: u8 = 7
     KDB_POST: u8 = 8
     PAGE_POST: u8 = 9
+    JS_PAIR: u8 = 10
+    PAIR_BYTES: usize = 4105
     FORM_BYTES: usize = 8192
     FORM_REQUEST: usize = 10246
     FORM_BOUNDARY = "----MeoFormBoundary7ca802f1df"

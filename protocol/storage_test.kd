@@ -1,0 +1,27 @@
+pkg meo.protocol
+
+test "storage updates are bounded and preserve key order" {
+    var a: WebMap
+    assert(a.Change(b"x", b"1", false) && a.Change(b"y", b"last", false))
+    assert(a.Change(b"x", b"longer", false))
+    assert(a.Find(b"y", -1).val.as_str() == "last" && a.Find(b"", 0).val.as_str() == "x")
+    assert(a.Change(b"x", b"", false))
+    assert(a.Find(b"x", -1).val.len == 0 && a.Find(b"", 1).val.as_str() == "y")
+    var oversized: [STORE_BYTES]u8
+    assert(!a.Change(b"y", oversized[..], false) && a.Find(b"y", -1).val.as_str() == "last")
+    var b: WebMap
+    assert(b.Load(a.data[..a.used]) && !b.changed)
+    assert(!b.Load(a.data[..a.used - 1]) && b.count == 2)
+    assert(b.Change(b"x", b"", true) && b.count == 1 && b.Find(b"", 0).val.as_str() == "y")
+}
+
+test "storage partitions on scheme, host and effective port only" {
+    var key: [272]u8
+    let a = StorageKey(b"https://EXAMPLE.org/a?q=1", key[..])
+    assert(key[..a].as_str() == "https://example.org:443")
+    let b = StorageKey(b"https://example.org:443/b", key[..])
+    assert(key[..b].as_str() == "https://example.org:443")
+    let c = StorageKey(b"http://example.org:8080/", key[..])
+    assert(key[..c].as_str() == "http://example.org:8080")
+    assert(StorageKey(b"about:guide", key[..]) == 0)
+}

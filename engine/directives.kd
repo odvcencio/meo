@@ -1,0 +1,196 @@
+// Alpine-style directives use the page's own compiled expressions and
+// lexical scopes. Only mount source markup during initial document load.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct Directive {
+    node: i32,
+    scope: usize,
+    show: usize,
+    label: usize,
+    model: usize,
+    click: usize,
+    outside: usize,
+}
+
+func bindingExpr(vm: &mut Runtime, source: []u8) -> usize {
+    if source.len == 0 {
+        return 0
+    }
+    let used = vm.used
+    let compiled = vm.compiled
+    vm.failed = false
+    var p = JsParser.{ src: source }
+    lex(&mut p)
+    let expr = parseJsExpr(vm, &mut p, 1)
+    if vm.failed || p.bad || p.token.len != 0 {
+        vm.used = used
+        vm.compiled = compiled
+        vm.failed = false
+        return 0
+    }
+    return expr
+}
+
+func directiveCode(vm: &mut Runtime, doc: &Document, node: i32, name: []u8, alias: []u8) -> usize {
+    let source = GetAttr(doc, node, name) ?? (GetAttr(doc, node, alias) ?? b"")
+    if source.len == 0 {
+        return 0
+    }
+    vm.failed = false
+    let code = compileJs(vm, source)
+    vm.failed = false
+    return code
+}
+
+func executeBinding(st: &mut ScriptState, doc: &mut Document, scope: usize, code: usize) {
+    if code == 0 {
+        return
+    }
+    let vm = &mut st.vm
+    vm.failed = false
+    runStatements(st, doc, scope, code)
+    vm.returning = false
+    vm.paused = false
+    vm.failed = false
+}
+
+func mountBindings(st: &mut ScriptState, doc: &mut Document) {
+    let vm = &mut st.vm
+    var scopes: [protocol.MAX_DOM_NODES]usize
+    let skip = scopes.len
+    for i in 1..doc.node_count {
+        let node = i as i32
+        let el = &doc.nodes[i]
+        if el.kind != NODE_ELEM || el.parent < 0 {
+            continue
+        }
+        var scope = scopes[el.parent as usize]
+        if scope == skip || text.Equal(NodeTag(doc, node), b"template") || GetAttr(doc, node, b"x-ignore").is_some() {
+            scopes[i] = skip
+            continue
+        }
+        let data = GetAttr(doc, node, b"x-data")
+        if data.is_some() {
+            let source = text.TrimAscii(data.val)
+            let root = bindingExpr(vm, if source.len == 0 {
+                b"{}"
+            } else {
+                source
+            })
+            if root == 0 || vm.code[root].op != RecordLiteral {
+                scopes[i] = skip
+                continue
+            }
+            if scope == 0 {
+                scope = 1
+            }
+            let state = evaluate(st, doc, scope, root)
+            if state.kind != JObject || vm.failed {
+                vm.failed = false
+                scopes[i] = skip
+                continue
+            }
+            vm.objects[state.n as usize].parent = scope
+            scope = state.n as usize
+        }
+        scopes[i] = scope
+        if scope == 0 || el.privateInput {
+            continue
+        }
+        if vm.bindingCount == vm.bindings.len || st.aborted {
+            break
+        }
+        var b = Directive.{ node: node, scope: scope }
+        b.show = bindingExpr(vm, GetAttr(doc, node, b"x-show") ?? b"")
+        b.label = bindingExpr(vm, GetAttr(doc, node, b"x-text") ?? b"")
+        b.model = bindingExpr(vm, GetAttr(doc, node, b"x-model") ?? b"")
+        b.click = directiveCode(vm, doc, node, b"x-on:click", b"@click")
+        b.outside = directiveCode(vm, doc, node, b"x-on:click.outside", b"@click.outside")
+        if b.show != 0 || b.label != 0 || b.model != 0 || b.click != 0 || b.outside != 0 {
+            vm.bindings[vm.bindingCount] = b
+            vm.bindingCount += 1
+        }
+        executeBinding(st, doc, scope, directiveCode(vm, doc, node, b"x-init", b"x-init"))
+    }
+}
+
+func bindingEvent(st: &mut ScriptState, doc: &mut Document, node: i32, name: str) {
+    let vm = &mut st.vm
+    for i in 0..vm.bindingCount {
+        let b = vm.bindings[i]
+        if b.node != node || doc.nodes[node as usize].privateInput {
+            continue
+        }
+        if name == "click" {
+            executeBinding(st, doc, b.scope, b.click)
+        }
+        if name == "input" && b.model != 0 && vm.code[b.model].op == Variable {
+            let key = vm.code[b.model].token
+            let owner = scopeFor(vm, b.scope, key)
+            if owner > 1 {
+                let value = domGet(vm, doc, element(node), "value")
+                putMember(vm, owner, key, value)
+            }
+        }
+    }
+}
+
+func outsideClick(st: &mut ScriptState, doc: &mut Document, target: i32) {
+    let vm = &mut st.vm
+    for i in 0..vm.bindingCount {
+        let b = vm.bindings[i]
+        if b.outside == 0 || doc.nodes[b.node as usize].bindingHidden || !connected(doc, b.node) {
+            continue
+        }
+        var parent = target
+        while parent >= 0 && parent != b.node {
+            parent = doc.nodes[parent as usize].parent
+        }
+        if parent < 0 {
+            executeBinding(st, doc, b.scope, b.outside)
+        }
+    }
+}
+
+func refreshBindings(st: &mut ScriptState, doc: &mut Document) {
+    let vm = &mut st.vm
+    let failed = vm.failed
+    for i in 0..vm.bindingCount {
+        let b = vm.bindings[i]
+        if st.aborted {
+            break
+        }
+        if !connected(doc, b.node) || doc.nodes[b.node as usize].privateInput {
+            continue
+        }
+        if b.show != 0 {
+            vm.failed = false
+            let visible = evaluate(st, doc, b.scope, b.show)
+            if !vm.failed {
+                doc.nodes[b.node as usize].bindingHidden = !truth(visible)
+            }
+        }
+        if b.label != 0 || b.model != 0 {
+            vm.failed = false
+            let result = evaluate(st, doc, b.scope, if b.label != 0 {
+                b.label
+            } else {
+                b.model
+            })
+            let value = jsText(vm, result)
+            if !vm.failed {
+                if b.label != 0 {
+                    let _text = SetNodeText(doc, b.node, value)
+                } else {
+                    let _set = changeAttr(doc, b.node, "value", value, false)
+                }
+            }
+        }
+    }
+    vm.failed = failed
+}

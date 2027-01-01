@@ -1,0 +1,89 @@
+pkg meo.engine
+
+import meo.protocol
+
+test "directives bind inherited state to text, forms, visibility and outside clicks" {
+    var doc: Document
+    var st: ScriptState
+    var load: PageLoad
+    var out: [protocol.PAIR_BYTES]u8
+    ParseHtml(&mut doc, b"<main x-data=\"{ show: false, query: 'a' }\"><button id='open' x-on:click='show = ! show'>Menu</button><section id='items' x-show='show' @click.outside='show = false'><input x-model='query' id='entry'><div x-data='{ count: 0 }'><button id='add' @click='count++'>Add</button><span id='result' x-text='query + count'></span></div></section></main><button id='reset'>Reset</button>")
+    InitScript(&mut st)
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
+    let items = FindById(&doc, b"items") as usize
+    let result = FindById(&doc, b"result") as usize
+    assert(st.vm.bindingCount == 5)
+    assert(doc.nodes[items].bindingHidden)
+    assert(NodeText(&doc, doc.nodes[result].first_child).as_str() == "a0")
+    let code = st.vm.compiled
+    let open = FindById(&doc, b"open")
+    assert(Dispatch(&mut st, &mut doc, open, true) && !doc.nodes[items].bindingHidden)
+    let input = FindById(&doc, b"entry")
+    assert(SetAttr(&mut doc, input, b"value", b"z"))
+    assert(Dispatch(&mut st, &mut doc, input, false))
+    let add = FindById(&doc, b"add")
+    for i in 0..10 {
+        assert(Dispatch(&mut st, &mut doc, add, true))
+    }
+    assert(NodeText(&doc, doc.nodes[result].first_child).as_str() == "z10")
+    assert(st.vm.compiled == code && !doc.nodes[items].bindingHidden)
+    let reset = FindById(&doc, b"reset")
+    assert(Dispatch(&mut st, &mut doc, reset, true) && doc.nodes[items].bindingHidden)
+}
+
+test "local and session storage have independent ordered keys and string values" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"localStorage.setItem('count',10);window.sessionStorage.count=2;localStorage.flag=true;console.log(localStorage.length,localStorage.key(1),window.localStorage.count+1,sessionStorage.getItem('count'));localStorage.removeItem('count');console.log(localStorage.getItem('count'),localStorage.key(0));localStorage.clear();console.log(localStorage.length,sessionStorage.length);"))
+    assert(st.console_buf[..st.console_len].as_str() == "2 flag 101 2\nnull flag\n0 1\n")
+}
+
+test "a pair of network responses resumes promises and updates bindings" {
+    var doc: Document
+    var st: ScriptState
+    var load: PageLoad
+    var out: [protocol.PAIR_BYTES]u8
+    ParseHtml(&mut doc, b"<div x-data=\"{ label: 'waiting' }\" x-init=\"Promise.all([fetch('/a').then(r=>r.json()),fetch('/b').then(r=>r.json())]).then(items=>{label=items[0].name+items[1].name;})\"><span id='msg' x-text='label'></span></div>")
+    InitScript(&mut st)
+    let size = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
+    assert(size == 13 && out[0] == protocol.JS_PAIR)
+    var pos: usize
+    assert(protocol.ReadField(out[..size], 1, &mut pos).val.as_str() == "/a")
+    assert(protocol.ReadField(out[..size], pos, &mut pos).val.as_str() == "/b")
+    var reply: [128]u8
+    let a = protocol.PutField(reply[..], 0, b"{\"name\":\"left\"}")
+    let b = protocol.PutField(reply[..], a, b"{\"name\":\"right\"}")
+    assert(Advance(&mut load, &mut doc, &mut st, reply[..b], false, out[..]) == 0)
+    let msg = FindById(&doc, b"msg")
+    assert(NodeText(&doc, doc.nodes[msg as usize].first_child).as_str() == "leftright")
+}
+
+test "promise aggregators preserve rejections and wait for asynchronous cleanup" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"Promise.allSettled([42,Promise.reject('missing')]).then(a=>console.log(a[0].status,a[0].value,a[1].status,a[1].reason));"))
+    assert(runClassic(&mut st, &mut doc, b"Promise.race([Promise.reject('first'),2]).finally(()=>Promise.resolve('done').then(x=>console.log(x))).then(null,e=>console.log(e));Promise.resolve(1).finally(()=>Promise.reject('override')).catch(e=>console.log(e));"))
+    assert(st.console_buf[..st.console_len].as_str() == "fulfilled 42 rejected missing\ndone\noverride\nfirst\n")
+}
+
+test "JSON restores mutable objects and arrays from Web Storage" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"localStorage.user=JSON.stringify({name:'Mèo',prefs:[true,{n:1}],skip:undefined});const user=JSON.parse(localStorage.user);user.prefs[1].n++;console.log(JSON.stringify(user));"))
+    assert(st.console_buf[..st.console_len].as_str() == "{\"name\":\"Mèo\",\"prefs\":[true,{\"n\":2}]}\n")
+    assert(!runClassic(&mut st, &mut doc, b"const cycle={};cycle.link=cycle;JSON.stringify(cycle);"))
+    assert(!runClassic(&mut st, &mut doc, b"JSON.parse('true false')"))
+}
+
+test "visually clipped names remain available without drawing a border for border color alone" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>*{border-color:#ccc}.sr{clip:rect(0,0,0,0)}</style><button id='b'><span class='sr'>Open</span><span class='sr' hidden>Hidden</span></button>")
+    ApplyStylesAt(&mut doc, 1264)
+    var buf: [48]u8
+    let node = FindById(&doc, b"b")
+    let n = collectLabel(&doc, node, buf[..], 0, true)
+    assert(buf[..n].as_str() == "Open" && !doc.nodes[node as usize].has_border)
+}

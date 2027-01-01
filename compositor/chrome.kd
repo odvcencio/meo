@@ -133,7 +133,26 @@ func bar(f: &mut Framebuffer, b: &Browser) {
         rounded(f, plus + 5, 8, 34, 34, 8, HOVER)
     }
     icon(f, plus + 13, 16, 8u8, MUTED)
-    if over(b, 1136, 4, 120, 36) || b.panel == 2 {
+    if over(b, 1002, 4, 134, 36) || b.lensOpen {
+        rounded(f, 1008, 6, 124, 32, 8, HOVER)
+    }
+    let lensInk = if b.lensOpen {
+        LILAC
+    } else {
+        MUTED
+    }
+    strokeRect(f, 1020, 15, 18, 15, lensInk)
+    fillRect(f, 1032, 16, if b.lensOpen {
+        5i32
+    } else {
+        1i32
+    }, 13, lensInk)
+    Label(f, 1047, 14, 82, 5u8, true, if b.lensOpen {
+        LILAC
+    } else {
+        INK
+    }, b"Page lens")
+    if over(b, 1136, 4, 120, 36) || (b.lensOpen && b.panel == 2) {
         rounded(f, 1146, 6, 104, 32, 8, HOVER)
     }
     icon(f, 1160, 13, 10u8, AMBER)
@@ -207,9 +226,13 @@ func side(f: &mut Framebuffer, b: &Browser) {
     fillRect(f, 960, TOP, 304, PAGE_H, PANEL)
     fillRect(f, 960, TOP, 1, PAGE_H, LINE)
     Label(f, 981, 115, 201, 1u8, true, INK, b"Page lens")
-    rounded(f, 1183, 114, 59, 22, 10, 0x173633u32)
-    rounded(f, 1193, 122, 6, 6, 3, MINT)
-    Label(f, 1204, 117, 38, 6u8, true, MINT, b"LIVE")
+    rounded(f, 1144, 114, 59, 22, 10, 0x173633u32)
+    rounded(f, 1154, 122, 6, 6, 3, MINT)
+    Label(f, 1165, 117, 38, 6u8, true, MINT, b"LIVE")
+    if over(b, 1210, 99, 49, 48) {
+        rounded(f, 1216, 109, 32, 32, 8, HOVER)
+    }
+    icon(f, 1223, 116, 9u8, MUTED)
     let tabs = ["Elements", "Reader", "Saved", "Activity"]
     let starts: [4]i32 = [977, 1063, 1130, 1190]
     for i in 0..tabs.len {
@@ -385,11 +408,13 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
     let thumb = ThumbSize(b)
     if thumb > 0 {
         let offset = ((b.lens.scroll as i64) * ((PAGE_H - thumb) as i64) / ((b.lens.height - PAGE_H) as i64)) as i32
-        fillRect(f, PAGE_W - 9, TOP, 9, PAGE_H, PANEL)
-        rounded(f, PAGE_W - 8, TOP + offset, 6, thumb, 3, LILAC)
+        fillRect(f, PageWidth(b) - 9, TOP, 9, PAGE_H, PANEL)
+        rounded(f, PageWidth(b) - 8, TOP + offset, 6, thumb, 3, LILAC)
     }
     bar(f, b)
-    side(f, b)
+    if b.lensOpen {
+        side(f, b)
+    }
     fillRect(f, 0, 736, 1264, 32, BASE)
     fillRect(f, 0, 736, 1264, 1, LINE)
     if b.note.len > 0 {

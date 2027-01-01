@@ -63,14 +63,20 @@ func resolveSibling(bin_name: str, mut out: []mut u8) -> usize {
 }
 
 func ipcCall(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8, mut out: []mut u8) -> ?[]u8 uses /proc:exec {
+    if !sendIpc(h, op, flags, payload) {
+        return none
+    }
+    return receiveIpc(h, out)
+}
+
+func sendIpc(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8) -> bool uses /proc:exec {
     var tx: [524300]u8
     let tn = protocol.EncodeMsg(op, flags, payload, tx[..])
-    if tn == 0 {
-        return none
-    }
-    if cell.WriteFrame(h.stdin_w, tx[0..tn], MAX_IPC).err != 0 {
-        return none
-    }
+    return tn > 0 && cell.WriteFrame(h.stdin_w, tx[..tn], MAX_IPC).err == 0
+}
+
+func receiveIpc(h: &mut cell.CellHandle, mut out: []mut u8) -> ?[]u8 uses /proc:exec {
+    var tx: [524300]u8
     let rn = cell.ReadFrame(h.stdout_r, tx[..], MAX_IPC)
     if rn.err != 0 {
         return none

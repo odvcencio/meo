@@ -198,6 +198,7 @@ test "direct cursor supports a click, held drag, release and wheel" {
     assert(WindowAction(&mut b, &e) == SCROLL && b.scrollTo == 208)
     e.wheel_y = 0
     e.buttons = 1
+    b.lensOpen = true
     e.pointer_x = PAGE_W - 5
     assert(WindowAction(&mut b, &e) == SCROLL && b.dragging)
     let before = b.scrollTo

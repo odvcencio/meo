@@ -256,7 +256,7 @@ func checkBoard() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     var total: usize
     for y in 0..height {
         var row: usize
-        for x in 0..960 {
+        for x in 0..1264 {
             let i = y * rowBytes + 1 + x * 3
             let color = ((nativeRgb[i] as u32) << 16u32) | ((nativeRgb[i + 1] as u32) << 8u32) | nativeRgb[i + 2] as u32
             if color == 0x19505bu32 {
@@ -279,7 +279,7 @@ func checkBoard() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
-func main() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if os.argc() > 1 {
         if os.argv(1) == "--browse" {
             return browse()
@@ -289,6 +289,10 @@ func main() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr
         }
         eprintln("usage: e2e [--web|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
+    }
+    // Windows AppContainer brokers cannot connect to a loopback listener.
+    if !os.windows() {
+        parallelReads()
     }
     let text = ["--text", "about:keys"]
     let readonly = ["--mcp-stdio"]

@@ -7,13 +7,13 @@ import (
     meo.compositor
     meo.protocol
     std.cell
+    std.text
 )
 
 var postOrigin: str
 
 const (
     MAX_IPC: usize = 524288
-    VIEW_W: i32 = 960i32
     VIEW_H: i32 = 640i32
 )
 
@@ -61,8 +61,9 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --dns IP                  Use a specific DNS server")
             println("  --ca-file FILE            Use a PEM trust bundle for HTTPS")
             println("  --window                  Open the native window")
-            println("  --shot FILE               Write a 960 x 640 PNG")
+            println("  --shot FILE               Write a page PNG at the active width")
             println("  --window-shot FILE        Capture the complete window offscreen")
+            println("  --profile FILE            Persist localStorage across launches")
             println("  --panel NAME              Start in elements, reader, saved or activity")
             println("  --a11y | --dump | --text  Print controls, Markdown or both")
             println("  --mcp ADDR | --plan9 ADDR Serve the tab over HTTP or 9P, or both")
@@ -109,8 +110,12 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         } else if a == "--window-shot" && i + 1 < os.argc() {
             i += 1
             windowShot = os.argv(i)
+        } else if a == "--profile" && i + 1 < os.argc() {
+            i += 1
+            profile = os.argv(i)
         } else if a == "--panel" && i + 1 < os.argc() {
             i += 1
+            desk.lensOpen = true
             desk.panel = match os.argv(i) {
                 "elements" => 0usize,
                 "reader" => 1usize,
@@ -180,6 +185,10 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         }
         i += 1
     }
+    if !openProfile() {
+        eprintln("Mèo: invalid storage profile")
+        return 2
+    }
     if !setupIdentity() {
         eprintln("Mèo: supply a Factotum socket, exact HTTPS origin, public DER certificate and key name together")
         return 2
@@ -208,7 +217,6 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     defer compositor.CloseFonts()
     // Always load workers next to this executable.
     var originPathBuf: [512]u8
-    var netPathBuf: [512]u8
     var vaultPathBuf: [512]u8
     let originLen = resolveSibling("meo-origin", originPathBuf[..])
     let netLen = resolveSibling("meo-net", netPathBuf[..])
@@ -228,8 +236,6 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             cell.ShmClose(&mut shm.val)
         }
     }
-    var emptyArgs: [0]str
-    var emptyPaths: [0]str
     let originCfg = cell.CellConfig.{ binary_path: originPath, argv_name: "meo-origin", args: emptyArgs[..], allow_net: false, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 60u64, nofile: 32u64, shm_fd: if hasShm {
         shm.val.fd
     } else {
@@ -249,6 +255,13 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         return 71
     }
     defer release(&mut netRes.val)
+    networkConfig = netCfg
+    brokerCaLen = text.Put(brokerCa[..], 0, ca.bytes())
+    defer {
+        if parallelReady {
+            release(&mut secondBroker)
+        }
+    }
     if !initBroker(&mut netRes.val, ca) {
         eprintln("meo: broker initialization failed. Check the PEM CA bundle at {}", ca)
         return 71
@@ -335,6 +348,10 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         if !serve(windowMode, smokeFrames, mcpAddr, plan9Addr, &policy, &mut originRes.val, &mut netRes.val, &mut curUrl, &mut curUrlLen, &shm.val, hasShm, &mut fb, scratch[..]) {
             return 1
         }
+    }
+    if !saveProfile() {
+        eprintln("Mèo: cannot save profile")
+        return 1
     }
     let _q1 = ipcCall(&mut originRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])
     let _q2 = ipcCall(&mut netRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])

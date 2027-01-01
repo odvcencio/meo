@@ -9,13 +9,15 @@ import (
 const (
     Microtask: u8 = 1
     ThenJob: u8 = 2
-    CatchJob: u8 = 3
+    FinallyJob: u8 = 3
     ResumeJob: u8 = 4
     FetchJob: u8 = 5
     TimerJob: u8 = 6
     FollowJob: u8 = 7
     CollectJob: u8 = 8
     ManagedJob: u8 = 9
+    SettledJob: u8 = 10
+    CleanupJob: u8 = 11
 )
 
 // An await saves only the unfinished branches of its own invocation.
@@ -31,6 +33,7 @@ struct JsJob {
     kind: u8,
     order: usize,
     fn: Value,
+    onError: Value,
     arg: Value,
     promise: Value,
     depends: Value,
@@ -86,7 +89,7 @@ func settle(vm: &mut Runtime, promise: Value, result: Value, rejected: bool) {
     }
 }
 
-func collectPromises(vm: &mut Runtime, items: Value) -> Value {
+func collectPromises(vm: &mut Runtime, items: Value, method: str) -> Value {
     if items.kind != JArray {
         return jsFail(vm)
     }
@@ -95,6 +98,18 @@ func collectPromises(vm: &mut Runtime, items: Value) -> Value {
         return jsFail(vm)
     }
     let promise = newPromise(vm)
+    if method == "race" {
+        for i in 0..count {
+            let dep = readMember(vm, items.n as usize, num(i as i32))
+            let _queued = queueJs(vm, JsJob.{ kind: FollowJob, depends: dep, promise: promise })
+        }
+        return promise
+    }
+    let kind = if method == "allSettled" {
+        SettledJob
+    } else {
+        CollectJob
+    }
     let values = allocObject(vm, JArray, 0)
     if vm.failed {
         return Value.{  }
@@ -104,7 +119,7 @@ func collectPromises(vm: &mut Runtime, items: Value) -> Value {
         let key = num(i as i32)
         let dep = readMember(vm, items.n as usize, key)
         jsPush(vm, values, Value.{  })
-        let _queued = queueJs(vm, JsJob.{ kind: CollectJob, depends: dep, promise: promise, key: key, arg: values })
+        let _queued = queueJs(vm, JsJob.{ kind: kind, depends: dep, promise: promise, key: key, arg: values })
     }
     if count == 0 {
         settle(vm, promise, values, false)
@@ -160,6 +175,7 @@ func responseValue(vm: &mut Runtime, response: Value, method: str) -> Value {
 
 func runJob(st: &mut ScriptState, doc: &mut Document, job: JsJob) {
     let vm = &mut st.vm
+    vm.failed = false
     var arg = job.depends
     var rejected = false
     if arg.kind == JPromise {
@@ -167,7 +183,25 @@ func runJob(st: &mut ScriptState, doc: &mut Document, job: JsJob) {
         rejected = readMember(vm, obj, num(0)).n < 0
         arg = readMember(vm, obj, num(1))
     }
-    if job.kind == CollectJob {
+    if job.kind == SettledJob {
+        let record = allocObject(vm, JObject, 0)
+        let status = jsString(vm, if rejected {
+            b"rejected"
+        } else {
+            b"fulfilled"
+        })
+        let key = jsString(vm, if rejected {
+            b"reason"
+        } else {
+            b"value"
+        })
+        let field = jsString(vm, b"status")
+        putMember(vm, record.n as usize, field, status)
+        putMember(vm, record.n as usize, key, arg)
+        arg = record
+        rejected = vm.failed
+    }
+    if job.kind == CollectJob || job.kind == SettledJob {
         if rejected {
             settle(vm, job.promise, arg, true)
         } else {
@@ -181,14 +215,36 @@ func runJob(st: &mut ScriptState, doc: &mut Document, job: JsJob) {
         }
         return
     }
-    if job.kind == FollowJob || (job.kind == ThenJob && rejected) || (job.kind == CatchJob && !rejected) || (job.kind == ResumeJob && rejected) {
+    if job.kind == CleanupJob {
+        if rejected {
+            settle(vm, job.promise, arg, true)
+        } else {
+            settle(vm, job.promise, job.arg, job.key.n != 0)
+        }
+        return
+    }
+    let callback = if job.kind == ThenJob && rejected {
+        job.onError
+    } else {
+        job.fn
+    }
+    if job.kind == FollowJob || ((job.kind == ThenJob || job.kind == FinallyJob) && callback.kind != JFunction) || (job.kind == ResumeJob && rejected) {
         settle(vm, job.promise, arg, rejected)
         return
     }
-    vm.failed = false
     vm.returning = false
     vm.paused = false
-    if job.kind == ResumeJob {
+    if job.kind == FinallyJob {
+        var empty: [0]Value
+        let cleanup = invokeJs(st, doc, callback, empty[..], Value.{  })
+        if vm.failed {
+            settle(vm, job.promise, Value.{  }, true)
+        } else if cleanup.kind == JPromise {
+            let _wait = queueJs(vm, JsJob.{ kind: CleanupJob, depends: cleanup, promise: job.promise, arg: arg, key: boolean(rejected) })
+        } else {
+            settle(vm, job.promise, arg, rejected)
+        }
+    } else if job.kind == ResumeJob {
         if job.arg.kind != JUndefined {
             jsSet(vm, doc, job.arg, job.key, arg)
         } else if job.key.kind == JString {
@@ -222,7 +278,7 @@ func runJob(st: &mut ScriptState, doc: &mut Document, job: JsJob) {
         vm.asyncResult = Value.{  }
     } else {
         let args = [arg]
-        let result = invokeJs(st, doc, job.fn, args[..], Value.{  })
+        let result = invokeJs(st, doc, callback, args[..], Value.{  })
         settle(vm, job.promise, result, vm.failed)
     }
     vm.returning = false
@@ -271,6 +327,23 @@ func jsRequest(st: &mut ScriptState, doc: &mut Document, mut out: []mut u8) -> u
         }
         let job = removeJob(vm, i)
         vm.waiting = job
+        if kind == FetchJob && out.len >= protocol.PAIR_BYTES {
+            // Pending promise reactions can sit between independent fetches.
+            // Never overtake a timer or a managed form request.
+            for j in i..vm.jobCount {
+                let next = vm.jobs[j].kind
+                if next == TimerJob || next == ManagedJob {
+                    break
+                }
+                if next != FetchJob {
+                    continue
+                }
+                vm.partner = removeJob(vm, j)
+                out[0] = protocol.JS_PAIR
+                let end = protocol.PutField(out, 1, rawValue(vm, job.arg))
+                return protocol.PutField(out, end, rawValue(vm, vm.partner.arg))
+            }
+        }
         if kind == TimerJob {
             out[0] = protocol.TIMER
             out[1] = job.arg.n as u8
@@ -310,4 +383,5 @@ func jsReply(st: &mut ScriptState, doc: &mut Document, data: []u8) {
         settle(vm, job.promise, response, response.kind != JResponse)
     }
     drainJs(st, doc)
+    refreshBindings(st, doc)
 }

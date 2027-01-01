@@ -38,6 +38,8 @@ func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlL
         desk.active = idx
     }
     * urlLen = text.Put(url[..], 0, compositor.Current(&desk))
+    var ack: [32]u8
+    let _sync = ipcCall(origin, protocol.OP_STORAGE, 1, stored(url[..* urlLen], 0), ack[..])
     resetPanel()
 }
 
@@ -62,7 +64,11 @@ func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize
         return false
     }
     var status: [256]u8
-    if ipcCall(&mut h.val, protocol.OP_METRICS, 0u8, protocol.advances[..], status[..]).is_none() || ipcCall(&mut h.val, protocol.OP_BUILTIN, 0u8, b"about:meo", status[..]).is_none() {
+    if ipcCall(&mut h.val, protocol.OP_METRICS, 0u8, protocol.advances[..], status[..]).is_none() || ipcCall(&mut h.val, protocol.OP_BUILTIN, if desk.lensOpen {
+        0u8
+    } else {
+        1u8
+    }, b"about:meo", status[..]).is_none() {
         release(&mut h.val)
         return false
     }
@@ -88,6 +94,11 @@ func closeTab(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlL
             1
         }
         activate(other, origin, url, urlLen)
+    }
+    for i in 0..sites.len {
+        if sites[i].tab == desk.tabs[idx].id + 1u32 {
+            sites[i].length = 0
+        }
     }
     release(&mut parked[idx])
     for i in idx + 1..desk.count {
@@ -259,7 +270,7 @@ func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, ori
     let tab = &desk.tabs[desk.active]
     var p = text.Put(out, 0, b"{\"ok\":true,\"id\":")
     var buf: [160]u8
-    let values = format(buf[..], "{},\"width\":{},\"height\":{},\"documentHeight\":{},\"y\":{}", tab.id, VIEW_W, VIEW_H, desk.lens.height, desk.lens.scroll) ?? ""
+    let values = format(buf[..], "{},\"width\":{},\"height\":{},\"documentHeight\":{},\"y\":{}", tab.id, compositor.PageWidth(&desk), VIEW_H, desk.lens.height, desk.lens.scroll) ?? ""
     p = text.Put(out, p, values.bytes())
     p = text.Put(out, p, b",\"title\":\"")
     p = protocol.AppendJsonEscaped(out, p, desk.lens.title)

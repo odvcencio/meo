@@ -1,0 +1,105 @@
+pkg meo.engine
+
+import std.json
+
+func parseJsonValue(vm: &mut Runtime, source: []u8) -> Value {
+    let parsed = json.ReadValue(source, 0)
+    if parsed.err != 0 || json.SkipWs(source, parsed.val.end) != source.len {
+        return jsFail(vm)
+    }
+    return decodeValue(vm, source, 0, true)
+}
+
+// Use the standard library writer for escaping. Visit object members in
+// insertion order, bounding both nesting and the total bytes produced.
+struct Encoder {
+    writer: json.JsonBuf,
+    out: [32768]u8,
+    path: [12]i32,
+    order: [8192]usize,
+    count: usize,
+    remaining: usize,
+}
+
+func encodeValue(vm: &mut Runtime, enc: &mut Encoder, value: Value, depth: usize) -> bool {
+    if depth >= enc.path.len || enc.remaining == 0 || enc.writer.overflow || vm.failed {
+        return false
+    }
+    enc.remaining -= 1
+    let w = &mut enc.writer
+    if value.kind == JString {
+        json.StrVal(w, enc.out[..], rawValue(vm, value))
+    } else if value.kind == JNumber {
+        json.I64Val(w, enc.out[..], value.n as i64)
+    } else if value.kind == JBool {
+        json.BoolVal(w, enc.out[..], truth(value))
+    } else if value.kind == JJson {
+        // Network response records already contain validated JSON.
+        json.maybe_comma(w, enc.out[..])
+        json.put_bytes(w, enc.out[..], rawValue(vm, value))
+        w.need_comma = true
+    } else if value.kind == JObject || value.kind == JArray {
+        for i in 0..depth {
+            if enc.path[i] == value.n {
+                return false
+            }
+        }
+        enc.path[depth] = value.n
+        let index = value.n as usize
+        if value.kind == JArray {
+            json.ArrBegin(w, enc.out[..])
+            for i in 0..vm.objects[index].length {
+                let item = readMember(vm, index, num(i as i32))
+                if !encodeValue(vm, enc, item, depth + 1) {
+                    return false
+                }
+            }
+            json.ArrEnd(w, enc.out[..])
+        } else {
+            let start = enc.count
+            var field = vm.objects[index].head
+            while field > 0 {
+                if enc.count == enc.order.len || enc.remaining == 0 {
+                    return false
+                }
+                enc.remaining -= 1
+                enc.order[enc.count] = field
+                enc.count += 1
+                field = vm.props[field].prev
+            }
+            json.ObjBegin(w, enc.out[..])
+            while enc.count > start {
+                enc.count -= 1
+                let member = vm.props[enc.order[enc.count]]
+                if member.value.kind == JUndefined || member.value.kind == JFunction {
+                    continue
+                }
+                json.Key(w, enc.out[..], jsText(vm, member.key))
+                if !encodeValue(vm, enc, member.value, depth + 1) {
+                    return false
+                }
+            }
+            json.ObjEnd(w, enc.out[..])
+        }
+    } else {
+        json.NullVal(w, enc.out[..])
+    }
+    return !vm.failed
+}
+
+func stringify(vm: &mut Runtime, value: Value) -> Value {
+    if value.kind == JUndefined || value.kind == JFunction {
+        return Value.{  }
+    }
+    var enc: Encoder
+    enc.writer = json.JsonInit(enc.out.len)
+    enc.remaining = 16384
+    if !encodeValue(vm, &mut enc, value, 0) {
+        return jsFail(vm)
+    }
+    let data = json.JsonText(&enc.writer, enc.out[..])
+    if data.err != 0 {
+        return jsFail(vm)
+    }
+    return jsString(vm, data.val)
+}

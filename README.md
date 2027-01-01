@@ -1,8 +1,8 @@
 # Mèo
 
-Mèo is a native browser for macOS, Windows and Linux written in [Kuda](https://github.com/odvcencio/kuda). You and an agent can work in the same tab. Type a message, let an agent press the button, and watch the result appear in the window. The agent can read that change as Markdown, inspect the accessibility tree, or request the page pixels.
+Mèo is a native browser for macOS, Windows and Linux written in [Kuda](https://github.com/odvcencio/kuda). Search [docs.rs](https://docs.rs/) for `serde`, open the crate and read the documentation. Open **Page lens** to see the links, controls and text an agent can use in the same tab.
 
-![Mèo showing a message sent from Kuda, two tabs and the agent's recent actions](assets/meo.png)
+![Mèo displaying the Serde documentation on macOS with Page lens closed](assets/browsing.png)
 
 ## Run Mèo
 
@@ -23,6 +23,8 @@ To use a mouse, replace `event7` with a readable evdev node for your relative mo
 ```sh
 KUDA_MOUSE_DEVICE=/dev/input/event7 ./meo --window
 ```
+
+Page lens starts closed. Click **Page lens** or press **Ctrl+O** to toggle it. The page reflows in place. Click **×** to dismiss the lens, or press Escape after clearing any active search or edit. Use `--panel reader` to start with Reader open.
 
 Left-click to activate a control or tab. Drag the scrollbar or use the wheel over the page or side panel. Mèo draws the pointer in the window. Page captures sent to agents omit it. An invalid mouse device prevents startup. Leave the variable unset for keyboard-only input. Headless mode never opens the device.
 
@@ -57,7 +59,7 @@ Run `"$KUDA_BIN" run build.kd -- desktops` to cross-compile and package the macO
 
 ### Browse public pages
 
-Build from source for the macOS DNS fix. Run the matching command in the extracted browser directory. These examples limit requests and redirects to IANA.
+Build from source for the latest browsing features, optional Page lens and macOS DNS fix. Run the matching command in the extracted browser directory. These examples limit requests and redirects to IANA.
 
 ```sh
 # Linux
@@ -152,7 +154,23 @@ Use `DOMContentLoaded`, `click` and `input` listeners, bubbling, `preventDefault
 
 Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search and single-select controls and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
 
-The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch` and `Promise.all`. Microtasks run before the next request. The supervisor processes requests serially, including `setTimeout` delays of 0–100 ms. The browser waits for this work before completing the action.
+The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch`, `finally`, `Promise.all`, `Promise.allSettled` and `Promise.race`. Microtasks run before the next request. Mèo can send two independent script GETs through separate network cells. Each counts against the request budget. Mèo delivers their replies to JavaScript in request order, so a slow first response can delay the second. Factotum sessions use one broker. Timers support delays of 0–100 ms. The browser waits for this work before completing the action.
+
+### Keep site preferences
+
+Run `./meo --window --profile meo.data` to save localStorage across launches. Without a profile, Mèo keeps both stores in memory. Pages on the same scheme, host and effective port share localStorage across tabs. Each tab has its own sessionStorage, which survives a reload and expires when the tab closes.
+
+```js
+localStorage.setItem("prefs", JSON.stringify({ density: "compact" }))
+const prefs = JSON.parse(localStorage.getItem("prefs"))
+sessionStorage.setItem("view", prefs.density)
+```
+
+Each store holds 12 KiB including keys and lengths. Mèo has 64 slots across origins and tabs. Use one browser process per profile. The supervisor writes the file atomically. The file is unencrypted and scripts can read their origin’s values, including agent code enabled by `--allow-script`. Keep credentials in Factotum and use a separate profile for automation.
+
+### Use reactive HTML
+
+Mèo compiles a subset of Alpine directives from the initial page. Use object literals in `x-data`, including nested scopes, and bind up to 256 elements with `x-show`, `x-text`, simple text `x-model`, `x-init`, `x-on:click` or `@click`. The `.outside` click modifier can dismiss a menu. Mèo refreshes these bindings after events and async replies. It skips template bodies and `x-ignore`. The upstream Alpine bundle, plugins, transitions and `x-for` are unsupported.
 
 ### Submit a form
 
@@ -263,7 +281,7 @@ An agent can still navigate as this identity and read the returned page. Limit a
 
 Mèo is experimental. Use it with test content and keep sensitive accounts out of it. It supports a subset of HTML, CSS, SVG and JavaScript. Many modern sites need features it lacks. Navigation is synchronous, history reloads documents, and each listener handles one connection at a time. The 9P interface supports the file operations above.
 
-The page is 960 × 640 inside a 1264 × 768 workspace. The Metal window scales that workspace on resize. Linux reuses its Vulkan device, surface and swapchain across frames. Mèo supports four tabs, 24 history entries per tab and 24 saved pages per session. Keyboard support is limited, especially for non-US layouts and input methods. Scroll with the arrow keys, Page Up, Page Down, Home, End or the scrollbar.
+The page is 1264 × 640 inside a 1264 × 768 workspace. Opening Page lens changes the page to 960 × 640. Page screenshots use the current width. The Metal window scales that workspace on resize. Linux reuses its Vulkan device, surface and swapchain across frames. Mèo supports four tabs, 24 history entries per tab and 24 saved pages per session. Keyboard support is limited, especially for non-US layouts and input methods. Scroll with the arrow keys, Page Up, Page Down, Home, End or the scrollbar.
 
 ## Verify and package
 
@@ -273,7 +291,7 @@ On Linux the Kuda build driver compiles all four commands, checks their worker s
 "$KUDA_BIN" run build.kd -- check
 ```
 
-The isolation check confirms that the supervisor rejects a modified renderer. The demo checks both denied and permitted input. The workspace test operates two tabs and compares the MCP image with `dist/viewport.png`. It also produces `dist/workspace.png`, the full window shown above.
+The isolation check confirms that the supervisor rejects a modified renderer. The demo checks both denied and permitted input. The workspace test operates two tabs and compares the MCP image with `dist/viewport.png`. It also produces `dist/workspace.png`, the full window with Activity open.
 
 For the optional live check, allow loopback sockets. The Kuda client starts Mèo on two ephemeral ports, compares MCP and 9P images before and after a tab switch, then shuts down its own browser. The second command uses a hidden Vulkan surface. On Linux and macOS the third starts a temporary Factotum service and a mutual TLS server, then checks the agent responses for credential values.
 
@@ -339,7 +357,9 @@ Run these optional checks in the extracted test directory. Together they contact
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
 
-The `--browse` check searches [docs.rs](https://docs.rs/) for `serde`, follows the result and verifies the documentation. It then opens [Mèo on GitHub](https://github.com/odvcencio/meo), clicks **Skip to content** and jumps to the README heading. It saves `serde.png` and `github.png` and prints `MEO_BROWSE_OK`.
+The `--browse` check searches [docs.rs](https://docs.rs/) for `serde`, follows the result and verifies the documentation. It then opens [Mèo on GitHub](https://github.com/odvcencio/meo), clicks **Skip to content** and jumps to the README heading. On [Alpine](https://alpinejs.dev/start-here), the check opens and closes the site navigation and verifies two updates to a bound counter. On [HN Search](https://hn.algolia.com/), a separate session uses `--allow-script` to fetch two live stories, check the titles and verify storage across tabs. The check exercises the public JSON API independently of the site's bundled search UI. It saves `serde.png`, `github.png`, `alpine.png` and `stories.png` and prints `MEO_BROWSE_OK`.
+
+The offline suite checks storage across browser restarts. On Linux and macOS a loopback server waits for two requests before sending either reply. Windows AppContainer blocks that loopback test.
 
 With `--web`, the shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one. It collapses and reopens a [comment thread](https://news.ycombinator.com/item?id=1) with the site's own script. It opens [SQLite](https://www.sqlite.org/index.html), clicks Search, types `json` after the page timer moves focus, closes and reopens the search box, then submits the form and checks the results.
 

@@ -37,6 +37,7 @@ struct DomNode {
     text_len: u32,
     textCapacity: u32,
     spaceBefore: bool,
+    bindingHidden: bool,
     sheetStart: usize,
     sheetSize: usize,
     columnWidth: i32,
@@ -529,7 +530,7 @@ func CollectText(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usiz
 func collectLabel(doc: &Document, idx: i32, mut out: []mut u8, at: usize, accessible: bool) -> usize {
     var p = at
     let nd = doc.nodes[idx as usize]
-    if accessible && (nd.ariaHidden || nd.display == DISP_NONE) {
+    if accessible && (nd.ariaHidden || (nd.display == DISP_NONE && !nd.clipped)) {
         return p
     }
     if accessible && text.Equal(NodeTag(doc, idx), b"img") {
@@ -831,7 +832,17 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                     let _px = poolAdd(doc, trimmed, &mut xo, &mut xl)
                     doc.nodes[tn as usize].text_off = xo
                     doc.nodes[tn as usize].text_len = xl
-                    doc.nodes[tn as usize].spaceBefore = pendingSpace
+                    // A space before the first word of a nested inline lives
+                    // between its outer box and the preceding sibling.
+                    var first = tn
+                    while first > 0 {
+                        doc.nodes[first as usize].spaceBefore = pendingSpace
+                        let parent = doc.nodes[first as usize].parent
+                        if parent <= 0 || doc.nodes[parent as usize].first_child != first {
+                            break
+                        }
+                        first = parent
+                    }
                     pendingSpace = isWs(tmp[dn - 1])
                     if cur > 0i32 && text.Equal(NodeTag(doc, cur), b"title") && doc.title_len == 0u32 {
                         doc.title_off = xo

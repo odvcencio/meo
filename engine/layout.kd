@@ -175,7 +175,7 @@ func inlineWidth(doc: &Document, idx: i32) -> i32 {
     while c >= 0 {
         let child = &doc.nodes[c as usize]
         if child.display != DISP_NONE {
-            if content > 0 {
+            if content > 0 && child.spaceBefore {
                 content += protocol.Advance(32u32, node.font_scale, node.bold)
             }
             content += inlineWidth(doc, c)
@@ -219,8 +219,8 @@ func flowText(doc: &mut Document, idx: i32, left: i32, width: i32, y: &mut i32, 
     let scale = parent.font_scale
     let height = lineHeight(scale)
     if *cursor > 0 {
-        if t.len > 0 && (t[0] == 41 || t[0] == 44 || t[0] == 46 || t[0] == 58 || t[0] == 59) && !node.spaceBefore {
-            *cursor -= protocol.Advance(32, scale, parent.bold)
+        if node.spaceBefore {
+            *cursor += protocol.Advance(32, scale, parent.bold)
         }
         let fit = protocol.Fit(t, width - *cursor, scale, parent.bold)
         if fit < t.len && !isWs(t[fit]) && text.FindByte(t[..fit], 32).is_none() {
@@ -243,7 +243,6 @@ func flowText(doc: &mut Document, idx: i32, left: i32, width: i32, y: &mut i32, 
         let next = skipSpaces(t, end)
         if next >= t.len {
             *cursor += protocol.Measure(t[pos..end], scale, parent.bold)
-            * cursor += protocol.Advance(32, scale, parent.bold)
             break
         }
         * y += *row
@@ -566,6 +565,9 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
                         w = need
                     }
                 }
+                if inlineRun && cursor > 0 && child.spaceBefore {
+                    cursor += protocol.Advance(32, nd.font_scale, nd.bold)
+                }
                 if !inlineRun || cursor + w > innerW {
                     cy += rowHeight
                     cursor = 0i32
@@ -576,7 +578,7 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
                     if ch > rowHeight {
                         rowHeight = ch
                     }
-                    cursor += w + protocol.Advance(32u32, nd.font_scale, nd.bold)
+                    cursor += w
                 } else {
                     cy += ch
                 }

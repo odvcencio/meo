@@ -130,7 +130,7 @@ test "live controls keep their references and retired children disappear" {
 
 test "specificity, inline flow, wrapping and clipped SVG use actual document geometry" {
     var doc: Document
-    ParseHtml(&mut doc, b"<style>#first{color:#123456}.word{color:red}span{color:blue}</style><p><span class='word' id='first'>one</span><span id='second'>two</span></p><svg height='20'><rect x='2' y='5' width='10' height='30' fill='#fed'/></svg>")
+    ParseHtml(&mut doc, b"<style>#first{color:#123456}.word{color:red}span{color:blue}</style><p><span class='word' id='first'>one</span> <span id='second'>two</span></p><svg height='20'><rect x='2' y='5' width='10' height='30' fill='#fed'/></svg>")
     ApplyStyles(&mut doc)
     let h = Layout(&mut doc, 240i32)
     let a = doc.nodes[FindById(&doc, b"first") as usize]

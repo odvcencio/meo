@@ -1,0 +1,131 @@
+// Origin data is a sequence of length-prefixed UTF-8 key/value pairs.
+// The wire and on-disk representations contain no pointers or file paths.
+pkg meo.protocol
+
+import std.text
+
+const (
+    OP_STORAGE: u8 = 26
+    STORE_BYTES: usize = 12288
+)
+
+struct WebMap {
+    data: [STORE_BYTES]u8,
+    used: usize,
+    count: usize,
+    changed: bool,
+}
+
+func (m: &mut WebMap) Load(src: []u8) -> bool {
+    if src.len > m.data.len {
+        return false
+    }
+    var pos: usize
+    var count: usize
+    while pos < src.len {
+        let key = ReadField(src, pos, &mut pos)
+        let val = ReadField(src, pos, &mut pos)
+        if key.is_none() || val.is_none() || !text.ValidUTF8(key.val) || !text.ValidUTF8(val.val) {
+            return false
+        }
+        count += 1
+    }
+    m.used = text.Put(m.data[..], 0, src)
+    m.count = count
+    m.changed = false
+    return true
+}
+
+func (m: &WebMap) Find(key: []u8, index: i32) -> ?[]u8 {
+    var pos: usize
+    for i in 0..m.count {
+        let k = ReadField(m.data[..m.used], pos, &mut pos)
+        let v = ReadField(m.data[..m.used], pos, &mut pos)
+        if k.is_none() || v.is_none() {
+            return none
+        }
+        if index == i as i32 {
+            return k
+        }
+        if index < 0 && text.Equal(k.val, key) {
+            return v
+        }
+    }
+    return none
+}
+
+func (m: &mut WebMap) Change(key: []u8, val: []u8, remove: bool) -> bool {
+    if !text.ValidUTF8(key) || !text.ValidUTF8(val) {
+        return false
+    }
+    var pos: usize
+    var start: usize
+    var found = false
+    while pos < m.used {
+        start = pos
+        let k = ReadField(m.data[..m.used], pos, &mut pos)
+        let old = ReadField(m.data[..m.used], pos, &mut pos)
+        if k.is_none() || old.is_none() {
+            return false
+        }
+        if text.Equal(k.val, key) {
+            if !remove && text.Equal(old.val, val) {
+                return true
+            }
+            found = true
+            break
+        }
+    }
+    if !found {
+        if remove {
+            return true
+        }
+        start = m.used
+    }
+    let size = if remove {
+        0usize
+    } else {
+        key.len + val.len + 8
+    }
+    let next = start + size
+    let tail = m.used - pos
+    if next + tail > m.data.len {
+        return false
+    }
+    if next > pos {
+        for i in 0..tail {
+            m.data[next + tail - 1 - i] = m.data[pos + tail - 1 - i]
+        }
+    } else if next < pos {
+        for i in 0..tail {
+            m.data[next + i] = m.data[pos + i]
+        }
+    }
+    if remove {
+        m.count -= 1
+    } else {
+        let end = PutField(m.data[..], start, key)
+        let _written = PutField(m.data[..], end, val)
+        if !found {
+            m.count += 1
+        }
+    }
+    m.used = next + tail
+    m.changed = true
+    return true
+}
+
+// Partition using the validated URL's scheme, case-folded hostname and
+// effective port. Navigation paths, queries and fragments are irrelevant.
+func StorageKey(url: []u8, mut out: []mut u8) -> usize {
+    var parts: UrlParts
+    if !ParseUrl(url, &mut parts) || parts.host_len == 0 || parts.host_len > 253 || parts.host_off + parts.host_len + 6 > out.len {
+        return 0
+    }
+    let end = parts.host_off + parts.host_len
+    for i in 0..end {
+        out[i] = asciiLower(url[i])
+    }
+    out[end] = 58
+    return formatUint(out, end + 1, parts.port as usize)
+}

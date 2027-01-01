@@ -8,22 +8,24 @@ import (
     std.text
 )
 
-func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
-    var payload: [protocol.DOCUMENT_BYTES + 2060]u8
+func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    var payload: [protocol.DOCUMENT_BYTES + 2068 + 2 * protocol.STORE_BYTES]u8
     if html.len > protocol.DOCUMENT_BYTES || base.len > 2048 {
         return false
     }
-    protocol.PutI32Le(payload[..], 0, VIEW_W)
+    protocol.PutI32Le(payload[..], 0, compositor.PageWidth(&desk))
     protocol.PutI32Le(payload[..], 4, VIEW_H)
-    let startHtml = protocol.PutField(payload[..], 8, base)
+    let start = protocol.PutField(payload[..], 8, base)
+    let local = protocol.PutField(payload[..], start, stored(base, 0))
+    let startHtml = protocol.PutField(payload[..], local, stored(base, desk.tabs[desk.active].id + 1u32))
     let endHtml = text.Put(payload[..], startHtml, html)
-    var request: [2049]u8
-    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, 2u8, payload[..endHtml], request[..])
-    return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val)
+    var request: [protocol.PAIR_BYTES]u8
+    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, 3u8, payload[..endHtml], request[..])
+    return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base)
 }
 
-func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, first: []u8) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
-    var request: [2049]u8
+func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, first: []u8) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    var request: [protocol.PAIR_BYTES]u8
     if first.len > request.len {
         return false
     }
@@ -31,7 +33,9 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
     var payload: [262144]u8
     var budget = 1048576usize
     let start = clock.mono_ns()
-    for i in 0..protocol.RESOURCE_LIMIT {
+    var requests: usize
+    while requests < protocol.RESOURCE_LIMIT {
+        requests += 1
         if sizeIn == 0 {
             return true
         }
@@ -40,9 +44,19 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
         }
         let kind = request[0]
         var url: [2048]u8
-        let n = protocol.ResourceUrl(base, request[1..sizeIn], url[..])
+        let n = if kind == protocol.JS_PAIR {
+            0usize
+        } else {
+            protocol.ResourceUrl(base, request[1..sizeIn], url[..])
+        }
         var size: usize
-        if kind == protocol.TIMER && sizeIn == 2 && request[1] <= 100 {
+        if kind == protocol.JS_PAIR {
+            if requests == protocol.RESOURCE_LIMIT {
+                break
+            }
+            requests += 1
+            size = fetchPair(base, request[1..sizeIn], broker, policy, payload[..], &mut budget)
+        } else if kind == protocol.TIMER && sizeIn == 2 && request[1] <= 100 {
             clock.sleep_ms(request[1] as i32)
         } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.KDB_DATA) {
             var final: [2048]u8
@@ -67,7 +81,9 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
 }
 
 func renderFrame(origin: &mut cell.CellHandle, shm: &cell.ShmRegion, has_shm: bool, fb: &mut compositor.Framebuffer, mut dl_buf: []mut u8, readback: bool) -> bool uses /io/stderr:wo, /gpu:rw, /window:rw, /proc:exec {
-    let respOpt = ipcCall(origin, protocol.OP_RENDER, 0u8, b"", dl_buf)
+    var size: [4]u8
+    protocol.PutI32Le(size[..], 0, compositor.PageWidth(&desk))
+    let respOpt = ipcCall(origin, protocol.OP_RENDER, 0u8, size[..], dl_buf)
     if respOpt.is_none() {
         return false
     }
@@ -118,7 +134,7 @@ func initBroker(h: &mut cell.CellHandle, ca: str) -> bool uses /fs:ro, /proc:exe
     return n != 0 && ipcCall(h, protocol.OP_NET_INIT, 0u8, buf[..n], result[..]).is_some()
 }
 
-func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, resource: u8, form: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, resource: u8, form: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     *final_url_len = 0
     if protocol.CheckNavigation(policy, url).err != 0 {
         return none
@@ -134,7 +150,6 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
         }
     }
     var req: [24576]u8
-    var rp = protocol.PutField(req[..], 0, url)
     let useIdentity = publicSize != 0 && protocol.ClientOrigin(identityOrigin.bytes(), url)
     let size = if useIdentity {
         publicSize
@@ -142,15 +157,7 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
         0usize
     }
     let cert = publicCert[..size]
-    rp = protocol.PutField(req[..], rp, cert)
-    if rp == 0 {
-        return none
-    }
-    rp = protocol.PutField(req[..], rp, form)
-    if rp == 0 {
-        return none
-    }
-    rp = protocol.EncodeHosts(policy, req[..], rp)
+    let rp = fetchMessage(policy, url, cert, form, req[..])
     if rp == 0 {
         return none
     }
@@ -167,7 +174,26 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if respOpt.is_none() {
         return none
     }
-    let resp = respOpt.val
+    return unpackFetch(policy, respOpt.val, body_out, final_url_out, final_url_len)
+}
+
+func fetchMessage(policy: &protocol.PolicyEnvelope, url: []u8, cert: []u8, form: []u8, mut req: []mut u8) -> usize {
+    var rp = protocol.PutField(req, 0, url)
+    if rp == 0 {
+        return 0
+    }
+    rp = protocol.PutField(req, rp, cert)
+    if rp == 0 {
+        return 0
+    }
+    rp = protocol.PutField(req, rp, form)
+    if rp == 0 {
+        return 0
+    }
+    return protocol.EncodeHosts(policy, req, rp)
+}
+
+func unpackFetch(policy: &protocol.PolicyEnvelope, resp: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 {
     if resp.len < 6 {
         return none
     }
@@ -185,7 +211,7 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     return some(body_out[0..bodyOpt.val.len])
 }
 
-func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     if !loadTarget(target, policy, origin, broker, url, urlLen) {
         return false
     }
@@ -199,10 +225,14 @@ func jumpTo(origin: &mut cell.CellHandle, fragment: []u8) -> bool uses /proc:exe
     return ipcCall(origin, protocol.OP_FRAGMENT, 0, fragment, reply[..]).is_some()
 }
 
-func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var status: [256]u8
     if str.starts_with(target.as_str(), "about:") {
-        if ipcCall(origin, protocol.OP_BUILTIN, 0u8, target, status[..]).is_none() {
+        if ipcCall(origin, protocol.OP_BUILTIN, if desk.lensOpen {
+            0u8
+        } else {
+            1u8
+        }, target, status[..]).is_none() {
             return false
         }
         * urlLen = text.Put(url[..], 0, target)
@@ -234,10 +264,13 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
     return fragment.is_none() || jumpTo(origin, finalUrl[fragment.val + 1..finalLen])
 }
 
-func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var href: [protocol.FORM_REQUEST]u8
     let reply = ipcCall(origin, op, 0u8, payload, href[..])
     if reply.is_none() {
+        return false
+    }
+    if !pullStorage(origin, url[..* urlLen]) {
         return false
     }
     if reply.val.len == 0 {
@@ -247,8 +280,8 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
         let allowed = op == protocol.OP_POINTER || (op == protocol.OP_KEY && payload.len == 1 && payload[0] == 13) || (op == protocol.OP_ACT_CLICK && policy.allow_mutate && protocol.ClientOrigin(postOrigin.bytes(), url[..* urlLen]))
         return sendForm(reply.val, allowed, policy, origin, broker, url, urlLen)
     }
-    if reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
-        return driveRequests(origin, url[..* urlLen], broker, policy, reply.val)
+    if reply.val[0] == protocol.JS_PAIR || reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
+        return driveRequests(origin, url[..* urlLen], broker, policy, reply.val) && pullStorage(origin, url[..* urlLen])
     }
     if str.starts_with(reply.val.as_str(), "about:") {
         return navigate(reply.val, policy, origin, broker, url, urlLen)
@@ -258,7 +291,7 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
     return n > 0 && navigate(target[0..n], policy, origin, broker, url, urlLen)
 }
 
-func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     if !policy.allow_mutate {
         return false
     }
@@ -276,7 +309,7 @@ func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &m
 
 // Only a direct activation can submit a form. Resolve the target again
 // against the supervisor's document URL and never replay a POST on redirect.
-func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     let managed = packet[0] == protocol.KDB_POST
     var next: usize
     let action = protocol.ReadField(packet, 1, &mut next)
@@ -297,9 +330,9 @@ func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, ori
         }
     }
     if managed {
-        var request: [2049]u8
+        var request: [protocol.PAIR_BYTES]u8
         let reply = ipcCall(origin, protocol.OP_RESOURCE, 0, body[..size], request[..])
-        return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && size > 0
+        return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base) && size > 0
     }
     if size == 0 || !loadHtml(origin, body[..size], target[..n], broker, policy) {
         return false
@@ -308,4 +341,101 @@ func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, ori
     compositor.Visit(&mut desk, url[..n])
     resetPanel()
     return true
+}
+
+// A second isolated broker is started only when a script has two independent
+// GETs outstanding. Factotum handshakes stay on the original channel.
+var networkConfig: cell.CellConfig
+
+var netPathBuf: [512]u8
+
+var emptyArgs: [0]str
+
+var emptyPaths: [0]str
+
+var brokerCa: [4096]u8
+
+var brokerCaLen: usize
+
+var secondBroker: cell.CellHandle
+
+var parallelReady: bool
+
+func parallelBroker() -> bool uses /fs:ro, /proc:exec {
+    if parallelReady {
+        return true
+    }
+    let worker = startWorker(networkConfig)
+    if worker.err != 0 {
+        return false
+    }
+    secondBroker = worker.val
+    if !initBroker(&mut secondBroker, brokerCa[..brokerCaLen].as_str()) {
+        release(&mut secondBroker)
+        return false
+    }
+    parallelReady = true
+    return true
+}
+
+func fetchPair(base: []u8, packet: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, mut out: []mut u8, budget: &mut usize) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    var offset: usize
+    var paths: [2][2048]u8
+    var lengths: [2]usize
+    for i in 0..2 {
+        let ref = protocol.ReadField(packet, offset, &mut offset)
+        if ref.is_none() {
+            return 0
+        }
+        let n = protocol.ResourceUrl(base, ref.val, paths[i][..])
+        if n != 0 && protocol.CheckNavigation(policy, paths[i][..n]).err == 0 {
+            lengths[i] = n
+        }
+    }
+    if offset != packet.len {
+        return 0
+    }
+    var pending = false
+    if lengths[0] > 0 && lengths[1] > 0 && publicSize == 0 && parallelBroker() {
+        var message: [8192]u8
+        let n = fetchMessage(policy, paths[1][..lengths[1]], b"", b"", message[..])
+        let flags = (protocol.JS_DATA << 1u8) | (if policy.allow_local {
+            1u8
+        } else {
+            0u8
+        }
+        )
+        pending = n != 0 && sendIpc(&mut secondBroker, protocol.OP_NET_FETCH, flags, message[..n])
+    }
+    var pos: usize
+    for i in 0..2 {
+        var data: [32768]u8
+        var final: [2048]u8
+        var count: usize
+        var n: usize
+        if lengths[i] > 0 {
+            let url = paths[i][..lengths[i]]
+            if pending && i == 1 {
+                var frame: [36864]u8
+                let resp = receiveIpc(&mut secondBroker, frame[..])
+                if resp.is_some() {
+                    let result = unpackFetch(policy, resp.val, data[..], final[..], &mut count)
+                    if result.is_some() {
+                        n = result.val.len
+                    }
+                }
+            } else {
+                let result = fetchViaNetBroker(broker, policy, url, protocol.JS_DATA, b"", data[..], final[..], &mut count)
+                if result.is_some() {
+                    n = result.val.len
+                }
+            }
+            if !text.Equal(final[..count], url) || n > *budget {
+                n = 0
+            }
+            * budget -= n
+        }
+        pos = protocol.PutField(out, pos, data[..n])
+    }
+    return pos
 }

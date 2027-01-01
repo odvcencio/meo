@@ -103,6 +103,10 @@ const (
     PostAllowed: u8 = 3
 )
 
+var profileName: [96]u8
+
+var profileSize: usize
+
 func browser(which: u8) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     var url: [128]u8
     let departures = which == Departures
@@ -118,7 +122,7 @@ func browser(which: u8) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     } else {
         "app.png"
     }
-    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", "--allow-mutate", pageUrl, "--allow-post-origin", origin, "--renderer", "gpu", "--window-shot", capture]
+    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", "--allow-mutate", "--profile", profileName[..profileSize].as_str(), pageUrl, "--allow-post-origin", origin, "--renderer", "gpu", "--window-shot", capture]
     let limit = if which == PostDenied {
         args.len - 6
     } else if which == PostAllowed {
@@ -155,6 +159,13 @@ func browser(which: u8) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
             signOnce()
         }
         n = readTree(reader)
+        let visits = if which == PostDenied {
+            "First visit"
+        } else {
+            "Welcome back"
+        }
+        let tree = output[..n].as_str()
+        assert(str.contains(tree, visits) && str.contains(tree, "Fresh tab") && !str.contains(tree, "Old tab"))
         let submit = control(output[..n], "\",\"role\":\"button\",\"name\":\"Submit\"")
         assert(submit.len > 1)
         clickAndRead(writer, submit)
@@ -304,10 +315,14 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     let port = net.local_port(webListener)
     assert(port.err == 0)
     origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
+    let profile = format(profileName[..], "profile-{}.meo", id) ?? ""
+    profileSize = profile.len
+    defer fs.unlink(profile)
     browser(Trip)
     browser(Departures)
     browser(PostDenied)
     browser(PostAllowed)
+    println("PASS localStorage survives relaunch, sessionStorage starts empty")
     println("PASS ordinary URL-encoded POST requires agent permission for the exact HTTPS origin")
     println("PASS managed multipart POST and sanitized receipt over mTLS")
     println("PASS Shimu reactive graph, three managed GETs, computed fares and retained input")

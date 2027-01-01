@@ -157,7 +157,8 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     }
     if act.kind == agent.ACT_EVAL_SCRIPT {
         let r = ipcCall(origin, protocol.OP_EVAL_SCRIPT, 0u8, act.arg_buf[0..act.arg_len], scratch[..])
-        if r.is_some() {
+        let base = cur_url[..* cur_url_len]
+        if r.is_some() && driveRequests(origin, base, netCell, policy, r.val) && pullStorage(origin, base) {
             return text.Put(resp_out, 0, b"{\"ok\":true,\"eval\":true}")
         }
     }

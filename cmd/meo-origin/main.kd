@@ -119,7 +119,32 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             sendResp(protocol.OP_RESP_OK, b"ok")
             continue
         }
+        if hdr.op == protocol.OP_STORAGE {
+            if hdr.flags == 1 {
+                if !script.vm.stores[0].Load(pay) {
+                    sendResp(protocol.OP_RESP_ERR, b"invalid local storage")
+                    continue
+                }
+                sendResp(protocol.OP_RESP_OK, b"")
+                continue
+            }
+            var n: usize
+            if script.vm.stores[0].changed || script.vm.stores[1].changed {
+                for i in 0..2 {
+                    let store = &mut script.vm.stores[i]
+                    n = protocol.PutField(tx[..], n, store.data[..store.used])
+                    store.changed = false
+                }
+            }
+            sendResp(protocol.OP_RESP_OK, tx[..n])
+            continue
+        }
         if hdr.op == protocol.OP_BUILTIN {
+            vw = if hdr.flags == 1 {
+                1264i32
+            } else {
+                960i32
+            }
             if !loadBuiltin(&mut doc, pay) {
                 sendResp(protocol.OP_RESP_ERR, b"unknown built-in page")
                 continue
@@ -154,11 +179,19 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 ps.scroll = 0i32
                 engine.InitScript(&mut script)
                 var start = 8usize
-                if hdr.flags == 2 {
+                if hdr.flags == 2 || hdr.flags == 3 {
                     let base = protocol.ReadField(pay, 8, &mut start)
                     if base.is_none() || base.val.len > load.base.len {
                         sendResp(protocol.OP_RESP_ERR, b"invalid page base")
                         continue
+                    }
+                    if hdr.flags == 3 {
+                        let local = protocol.ReadField(pay, start, &mut start)
+                        let session = protocol.ReadField(pay, start, &mut start)
+                        if local.is_none() || session.is_none() || !script.vm.stores[0].Load(local.val) || !script.vm.stores[1].Load(session.val) {
+                            sendResp(protocol.OP_RESP_ERR, b"invalid storage")
+                            continue
+                        }
                     }
                     engine.BeginLoad(&mut load, base.val)
                 } else {
@@ -166,7 +199,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 }
                 load.viewport = vw
                 engine.ParseHtml(&mut doc, pay[start..])
-                if hdr.flags == 1 || hdr.flags == 2 {
+                if hdr.flags == 1 || hdr.flags == 2 || hdr.flags == 3 {
                     let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
                     if size == 0 {
                         rebuild(&mut doc, &mut ax, vw)
@@ -180,6 +213,14 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 sendResp(protocol.OP_RESP_ERR, b"short load payload")
             }
             continue
+        }
+        if hdr.op == protocol.OP_RENDER && pay.len == 4 {
+            let width = protocol.GetI32Le(pay, 0)
+            if width != vw && width >= 200 && width <= 1280 {
+                vw = width
+                load.viewport = vw
+                rebuild(&mut doc, &mut ax, vw)
+            }
         }
         let height = doc.nodes[0].lh
         ps.scroll = clampScroll(ps.scroll, height, vh)
@@ -319,10 +360,16 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_EVAL_SCRIPT {
-            let ok = engine.EvalScript(&mut script, &mut doc, pay)
+            script.steps = 0
+            script.aborted = false
+            let ok = engine.runClassic(&mut script, &mut doc, pay)
             rebuild(&mut doc, &mut ax, vw)
             if ok {
-                sendResp(protocol.OP_RESP_OK, script.console_buf[0..script.console_len])
+                let n = engine.jsRequest(&mut script, &mut doc, tx[..])
+                if n > 0 {
+                    load.pending = tx[0]
+                }
+                sendResp(protocol.OP_RESP_OK, tx[..n])
             } else {
                 sendResp(protocol.OP_RESP_ERR, script.console_buf[0..script.console_len])
             }

@@ -36,10 +36,10 @@ func snapshot(frame: &mut compositor.Framebuffer, controls: bool) -> bool uses /
 
 func paintPage(dl: []u8, page: &mut compositor.Framebuffer, readback: bool) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo {
     if backend == Renderer.Reference {
-        return compositor.RasterizeDisplayList(dl, page, VIEW_W as usize, VIEW_H as usize)
+        return compositor.RasterizeDisplayList(dl, page, compositor.PageWidth(&desk) as usize, VIEW_H as usize)
     }
     compositor.BeginPage()
-    let valid = compositor.RasterizeDisplayList(dl, page, VIEW_W as usize, VIEW_H as usize)
+    let valid = compositor.RasterizeDisplayList(dl, page, compositor.PageWidth(&desk) as usize, VIEW_H as usize)
     let fit = compositor.EndPage()
     guard valid && fit else {
         return false

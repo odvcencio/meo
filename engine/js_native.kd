@@ -24,6 +24,9 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         vm.listenerCount += 1
         return Value.{  }
     }
+    if receiver.kind == JStorage {
+        return storageCall(vm, receiver.n as usize, method, args)
+    }
     if receiver.kind == JElement {
         return domCall(st, doc, receiver.n, method, args)
     }
@@ -51,19 +54,30 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         }
         return Value.{  }
     }
-    if receiver.kind == JPromise && (method == "then" || method == "catch") && first.kind == JFunction {
+    if receiver.kind == JPromise && (method == "then" || method == "catch" || method == "finally") {
         let promise = newPromise(vm)
-        let kind = if method == "then" {
-            ThenJob
-        } else {
-            CatchJob
+        var reaction = JsJob.{ kind: ThenJob, fn: first, promise: promise, depends: receiver }
+        if method == "finally" {
+            reaction.kind = FinallyJob
         }
-        return queueJs(vm, JsJob.{ kind: kind, fn: first, promise: promise, depends: receiver })
+        if method == "catch" {
+            reaction.fn = Value.{  }
+            reaction.onError = first
+        } else if method == "then" && args.len > 1 {
+            reaction.onError = args[1]
+        }
+        return queueJs(vm, reaction)
     }
     if receiver.kind == JNative {
         let api = rawValue(vm, receiver).as_str()
-        if api == "Promise" && method == "all" {
-            return collectPromises(vm, first)
+        if api == "JSON" && method == "stringify" {
+            return stringify(vm, first)
+        }
+        if api == "JSON" && method == "parse" {
+            return parseJsonValue(vm, jsText(vm, first))
+        }
+        if api == "Promise" && (method == "all" || method == "allSettled" || method == "race") {
+            return collectPromises(vm, first, method)
         }
         if api == "Promise" && (method == "resolve" || method == "reject") {
             let promise = newPromise(vm)
@@ -139,6 +153,7 @@ func runClassic(st: &mut ScriptState, doc: &mut Document, source: []u8) -> bool 
     vm.returning = false
     vm.paused = false
     drainJs(st, doc)
+    refreshBindings(st, doc)
     return ok && !st.aborted
 }
 
@@ -155,6 +170,7 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
     var ok = true
     while node >= 0 && !vm.stopped && !st.aborted {
         vm.current = node
+        bindingEvent(st, doc, node, name)
         if name == "click" || name == "submit" {
             let inline = GetAttr(doc, node, if name == "submit" {
                 b"onsubmit"
@@ -215,6 +231,10 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
         }
         node = doc.nodes[node as usize].parent
     }
+    if name == "click" && !vm.stopped {
+        outsideClick(st, doc, target)
+    }
     drainJs(st, doc)
+    refreshBindings(st, doc)
     return ok && !st.aborted
 }

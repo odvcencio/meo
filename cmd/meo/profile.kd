@@ -1,0 +1,165 @@
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.fs as files
+    std.text
+)
+
+struct SiteData {
+    key: [272]u8,
+    length: usize,
+    tab: u32,
+    values: protocol.WebMap,
+}
+
+var sites: [64]SiteData
+
+var profile: str
+
+var profileBytes: [819200]u8
+
+var unsaved: bool
+
+func storeSlot(key: []u8, tab: u32, create: bool) -> usize {
+    var free = sites.len
+    for i in 0..sites.len {
+        let slot = &sites[i]
+        if slot.length == 0 {
+            if free == sites.len {
+                free = i
+            }
+        } else if slot.tab == tab && text.Equal(slot.key[..slot.length], key) {
+            return i
+        }
+    }
+    if !create || free == sites.len {
+        return sites.len
+    }
+    sites[free].length = text.Put(sites[free].key[..], 0, key)
+    sites[free].tab = tab
+    return free
+}
+
+func openProfile() -> bool uses /fs:ro {
+    if profile.len == 0 || fs.mode(profile).err != 0 {
+        return true
+    }
+    let read = files.ReadFileAll(profile, profileBytes[..])
+    if read.err != 0 || read.val < 4 || read.val >= profileBytes.len {
+        return false
+    }
+    let src = profileBytes[..read.val]
+    if !text.Equal(src[..4], b"MEO2") {
+        return false
+    }
+    var pos = 4usize
+    while pos < src.len {
+        let key = protocol.ReadField(src, pos, &mut pos)
+        let data = protocol.ReadField(src, pos, &mut pos)
+        if key.is_none() || data.is_none() || key.val.len == 0 || key.val.len > 272 || storeSlot(key.val, 0, false) != sites.len {
+            return false
+        }
+        var canonical: [272]u8
+        let n = protocol.StorageKey(key.val, canonical[..])
+        if !text.Equal(canonical[..n], key.val) {
+            return false
+        }
+        let i = storeSlot(key.val, 0, true)
+        if i == sites.len || !sites[i].values.Load(data.val) {
+            return false
+        }
+    }
+    return true
+}
+
+func saveProfile() -> bool uses /fs:rw, /rand:ro {
+    if !unsaved || profile.len == 0 {
+        return true
+    }
+    var pos = text.Put(profileBytes[..], 0, b"MEO2")
+    for i in 0..sites.len {
+        let slot = &sites[i]
+        if slot.tab != 0 || slot.length == 0 || slot.values.used == 0 {
+            continue
+        }
+        pos = protocol.PutField(profileBytes[..], pos, slot.key[..slot.length])
+        if pos == 0 {
+            return false
+        }
+        pos = protocol.PutField(profileBytes[..], pos, slot.values.data[..slot.values.used])
+        if pos == 0 {
+            return false
+        }
+    }
+    if files.WriteFileAtomic(profile, profileBytes[..pos]).err != 0 {
+        return false
+    }
+    unsaved = false
+    return true
+}
+
+func stored(url: []u8, tab: u32) -> []u8 {
+    var key: [272]u8
+    let n = protocol.StorageKey(url, key[..])
+    if n == 0 {
+        return b""
+    }
+    let i = storeSlot(key[..n], tab, false)
+    if i == sites.len {
+        return b""
+    }
+    return sites[i].values.data[..sites[i].values.used]
+}
+
+// Derive the namespace from the final URL held by the supervisor. The
+// renderer can update values, never the tab, origin or file name.
+func pullStorage(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:exec {
+    var key: [272]u8
+    let n = protocol.StorageKey(url, key[..])
+    if n == 0 {
+        return true
+    }
+    var buf: [2 * protocol.STORE_BYTES + 8]u8
+    let reply = ipcCall(origin, protocol.OP_STORAGE, 0, b"", buf[..])
+    if reply.is_none() {
+        return false
+    }
+    if reply.val.len == 0 {
+        return true
+    }
+    var pos: usize
+    var updates: [2]protocol.WebMap
+    for j in 0..2 {
+        let data = protocol.ReadField(reply.val, pos, &mut pos)
+        if data.is_none() || !updates[j].Load(data.val) {
+            return false
+        }
+    }
+    if pos != reply.val.len {
+        return false
+    }
+    for j in 0..2 {
+        let tab = if j == 0 {
+            0u32
+        } else {
+            desk.tabs[desk.active].id + 1u32
+        }
+        let i = storeSlot(key[..n], tab, updates[j].used != 0)
+        if i == sites.len {
+            if updates[j].used != 0 {
+                return false
+            }
+            continue
+        }
+        if j == 0 {
+            unsaved = true
+        }
+        sites[i].values = updates[j]
+        if updates[j].used == 0 {
+            sites[i].length = 0
+        }
+    }
+    return true
+}

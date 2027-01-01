@@ -168,3 +168,16 @@ test "table sections share columns and an anchored sidebar leaves room for the a
     assert(offset.is_some() && offset.val > 0 && offset.val == doc.nodes[article as usize].ly)
     assert(FragmentOffset(&doc, b"missing").is_none())
 }
+
+test "spaces follow the source across nested inline boundaries" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<div>one <strong id='prefix'><span>ser</span></strong>ializing <span id='end'>two</span><span id='dot'>.</span></div>")
+    ApplyStyles(&mut doc)
+    let _height = Layout(&mut doc, 640)
+    let prefix = doc.nodes[FindById(&doc, b"prefix") as usize]
+    let suffix = doc.nodes[prefix.next_sibling as usize]
+    let end = doc.nodes[FindById(&doc, b"end") as usize]
+    let dot = doc.nodes[FindById(&doc, b"dot") as usize]
+    assert(suffix.indent == prefix.lx + prefix.lw && prefix.lx > 0)
+    assert(dot.lx == end.lx + end.lw)
+}

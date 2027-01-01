@@ -42,6 +42,10 @@ func formatUint(mut dst: []mut u8, at: usize, v: usize) -> usize {
 }
 
 func GetRequest(url: []u8, parts: &UrlParts, mut req: []mut u8) -> usize {
+    return ResourceRequest(url, parts, 0, req)
+}
+
+func ResourceRequest(url: []u8, parts: &UrlParts, kind: u8, mut req: []mut u8) -> usize {
     guard url.len <= 2048 && parts.host_len <= 253 && req.len >= 4096 else {
         return 0
     }
@@ -74,7 +78,13 @@ func GetRequest(url: []u8, parts: &UrlParts, mut req: []mut u8) -> usize {
         rp = text.Put(req[..], rp, b":")
         rp = formatUint(req[..], rp, parts.port as usize)
     }
-    rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: text/html,text/plain,*/*\r\nConnection: close\r\n")
+    rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: ")
+    if kind == KDB_DATA {
+        rp = text.Put(req[..], rp, b"application/vnd.shimu.kdb1, application/vnd.kuda.kdb, application/octet-stream\r\nX-Requested-With: XMLHttpRequest")
+    } else {
+        rp = text.Put(req[..], rp, b"text/html,text/plain,*/*")
+    }
+    rp = text.Put(req[..], rp, b"\r\nConnection: close\r\n")
     rp = text.Put(req[..], rp, b"\r\n")
     return rp
 }

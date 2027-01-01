@@ -1,0 +1,112 @@
+// A single visitor's in-memory Shimu graph. Changing the route updates
+// the fare, port fee, timetable and stops in one revision.
+pkg meo.examples.board
+
+import (
+    shimu.web.graph
+    shimu.web.kdb
+    std.text
+)
+
+const Page = """
+<!doctype html>
+<html><head><title>Departures · Vịnh Bắc Bộ</title><style>
+body { margin:0; background:#0a2230; color:#e3f2ec; padding:32px }
+header { background:#123a46; padding:20px }
+h1 { color:#f5ddaa; margin:4px }
+p { margin:4px }
+.routes, .details, .prices { display:flex; gap:14px; margin-top:18px }
+button { width:281px; color:#0d2832; background:#8de2ca; padding:13px }
+form[data-shimu-form-state=error] button { background:#ff966f }
+.route { color:#0b2730; background:#f6dcaa; padding:18px; width:420px }
+.stops { background:#133947; padding:18px; width:410px }
+li { background:#19505b; color:#f4f1dc; margin:5px; padding:8px }
+.fare { background:#185368; padding:15px }
+.total { background:#11654d; padding:15px }
+input { width:300px }
+</style></head>
+<body>
+<header><p>VỊNH BẮC BỘ    /    DAY SAILINGS</p><h1>Find a crossing</h1></header>
+<div class="routes">
+<form method="get" data-shimu-managed action="/route/bay"><button>Hạ Long Bay</button></form>
+<form method="get" data-shimu-managed action="/route/island"><button>Cát Bà Island</button></form>
+<form method="get" data-shimu-managed action="/route/lagoon"><button>Lan Hạ Lagoon</button></form>
+</div>
+<div class="details">
+<div class="route"><p>DEPARTURE</p><h2 data-kdb="name">Choose a route</h2><p data-kdb="time">Daily service</p></div>
+<div class="stops"><p>PORTS OF CALL</p><ol data-kdb="stops"></ol></div>
+</div>
+<div class="prices">
+<div class="fare"><p>Fare · USD</p><h2 data-kdb="fare">–</h2></div>
+<div class="fare"><p>Port fee · USD</p><h2 data-kdb="fee">–</h2></div>
+<div class="total"><p>Total · USD</p><h2 data-kdb="total">–</h2></div>
+</div>
+<p>Trip notes</p><input placeholder="Trip notes">
+</body></html>
+"""
+
+struct Board {
+    routes: graph.Graph,
+    subscribers: graph.ScopedHub,
+    empty: [16]u8,
+}
+
+func query(g: &mut graph.Graph, name: []u8, key: []u8, target: []u8, list: bool) -> usize {
+    let source = g.AddSourceKey(key, key, false).val
+    let q = g.AddQueryNode(name, source, key, 0).val
+    let sink = g.AddViewSink(target, target, if list {
+        kdb.KDB_MORPH_LIST
+    } else {
+        kdb.KDB_TEXT
+    }, if list {
+        b"li"
+    } else {
+        b""
+    }, b"", b"").val
+    assert(g.AddEdge(q, sink))
+    return q
+}
+
+func Init(board: &mut Board) {
+    let g = &mut board.routes
+    g.Init()
+    board.subscribers.Init()
+    let fare = query(g, b"fareQuery", b"trip:fare", b"fare", false)
+    let fee = query(g, b"feeQuery", b"trip:fee", b"fee", false)
+    let _name = query(g, b"nameQuery", b"trip:name", b"name", false)
+    let _time = query(g, b"timeQuery", b"trip:time", b"time", false)
+    let _list = query(g, b"stopQuery", b"trip:stops", b"stops", true)
+    let sum = g.AddDerivedNode(b"price", graph.DERIVE_SUM_I64).val
+    let total = g.AddViewSink(b"quote", b"total", kdb.KDB_TEXT, b"", b"", b"").val
+    assert(g.AddEdge(fare, sum) && g.AddEdge(fee, sum) && g.AddEdge(sum, total) && g.Compile())
+}
+
+func Quote(board: &mut Board, path: []u8) -> []u8 {
+    let routes = ["/route/bay", "/route/island", "/route/lagoon"]
+    let names = ["Hạ Long Bay", "Cát Bà Island", "Lan Hạ Lagoon"]
+    let times = ["07:00   /   Pier 2", "09:15   /   Pier 6", "12:45   /   Pier 8"]
+    let ports = ["Tuần Châu\nSửng Sốt", "Bến Bèo\nViệt Hải\nCát Bà", "Đồng Bài\nBa Trái Đào\nLan Hạ"]
+    let fares = ["28", "42", "36"]
+    let fees = ["4", "5", "5"]
+    for i in 0..routes.len {
+        if !text.Equal(path, routes[i].bytes()) {
+            continue
+        }
+        let changes = [graph.NewKvSet(b"trip:name", names[i].bytes()), graph.NewKvSet(b"trip:time", times[i].bytes()), graph.NewKvSet(b"trip:stops", ports[i].bytes()), graph.NewKvSet(b"trip:fare", fares[i].bytes()), graph.NewKvSet(b"trip:fee", fees[i].bytes())]
+        let g = &mut board.routes
+        let diff = graph.PropagateBatchCommitted(g, &mut board.subscribers, changes[..], g.revision + 1)
+        if diff.overflow {
+            return b""
+        }
+        if diff.ops_encoded == 0 {
+            var empty: kdb.Writer
+            if !empty.Init(board.empty[..]) || !empty.SetRevision(g.revision as u32) {
+                return b""
+            }
+            let n = empty.Finish()
+            return board.empty[..n]
+        }
+        return g.last_frame[..diff.frame_bytes]
+    }
+    return b""
+}

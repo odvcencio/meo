@@ -15,6 +15,7 @@ const (
     TimerJob: u8 = 6
     FollowJob: u8 = 7
     CollectJob: u8 = 8
+    ManagedJob: u8 = 9
 )
 
 // An await saves only the unfinished branches of its own invocation.
@@ -45,7 +46,7 @@ func queueJs(vm: &mut Runtime, job: JsJob) -> Value {
         return jsFail(vm)
     }
     vm.jobs[vm.jobCount] = job
-    if job.kind != TimerJob && job.kind != FetchJob && (job.depends.kind != JPromise || readMember(vm, job.depends.n as usize, num(0)).n != 0) {
+    if job.kind != TimerJob && job.kind != FetchJob && job.kind != ManagedJob && (job.depends.kind != JPromise || readMember(vm, job.depends.n as usize, num(0)).n != 0) {
         vm.jobOrder += 1
         vm.jobs[vm.jobCount].order = vm.jobOrder
     }
@@ -265,7 +266,7 @@ func jsRequest(st: &mut ScriptState, doc: &mut Document, mut out: []mut u8) -> u
     }
     for i in 0..vm.jobCount {
         let kind = vm.jobs[i].kind
-        if kind != TimerJob && kind != FetchJob {
+        if kind != TimerJob && kind != FetchJob && kind != ManagedJob {
             continue
         }
         let job = removeJob(vm, i)
@@ -275,7 +276,11 @@ func jsRequest(st: &mut ScriptState, doc: &mut Document, mut out: []mut u8) -> u
             out[1] = job.arg.n as u8
             return 2
         }
-        out[0] = protocol.JS_DATA
+        out[0] = if kind == ManagedJob {
+            protocol.KDB_DATA
+        } else {
+            protocol.JS_DATA
+        }
         return text.Put(out, 1, rawValue(vm, job.arg))
     }
     return 0
@@ -288,6 +293,12 @@ func jsReply(st: &mut ScriptState, doc: &mut Document, data: []u8) {
     vm.failed = false
     if job.kind == TimerJob {
         runJob(st, doc, job)
+    } else if job.kind == ManagedJob {
+        let form = job.key.n
+        if connected(doc, form) {
+            let ok = applyFrame(st, doc, data, form)
+            finishManaged(doc, form, ok)
+        }
     } else if job.kind == FetchJob {
         var response: Value
         if data.len > 0 && data.len <= 32768 {

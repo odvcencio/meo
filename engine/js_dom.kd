@@ -161,6 +161,8 @@ func changeAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove: bool
             } else {
                 doc.attrs[prev as usize].next = entry.next
             }
+            doc.attrs[a as usize].next = doc.freeAttr
+            doc.freeAttr = a
             return true
         }
         prev = a
@@ -173,9 +175,13 @@ func setDisplay(doc: &mut Document, idx: i32, val: []u8) -> bool {
     if val.len != 0 && !text.Equal(val, b"none") && !text.Equal(val, b"block") && !text.Equal(val, b"flex") && !text.Equal(val, b"inline") && !text.Equal(val, b"grid") {
         return false
     }
+    return setStyleProperty(doc, idx, b"display", val)
+}
+
+func setStyleProperty(doc: &mut Document, idx: i32, key: []u8, val: []u8) -> bool {
     var buf: [4096]u8
     let src = GetAttr(doc, idx, b"style") ?? b""
-    if src.len + val.len + 10 > buf.len {
+    if src.len + val.len + key.len + 2 > buf.len {
         return false
     }
     var n: usize
@@ -184,14 +190,15 @@ func setDisplay(doc: &mut Document, idx: i32, val: []u8) -> bool {
         let end = delimiter(src, pos, 59, 59)
         let part = src[pos..end]
         let colon = text.FindByte(part, 58)
-        if colon.is_some() && !protocol.eqAsciiCI(text.TrimAscii(part[..colon.val]), b"display") {
+        if colon.is_some() && !protocol.eqAsciiCI(text.TrimAscii(part[..colon.val]), key) {
             n = text.Put(buf[..], n, part)
             n = text.Put(buf[..], n, b";")
         }
         pos = end + 1
     }
     if val.len > 0 {
-        n = text.Put(buf[..], n, b"display:")
+        n = text.Put(buf[..], n, key)
+        n = text.Put(buf[..], n, b":")
         n = text.Put(buf[..], n, val)
     }
     return SetAttr(doc, idx, b"style", buf[..n])
@@ -256,37 +263,43 @@ func classCall(vm: &mut Runtime, doc: &mut Document, idx: i32, method: str, args
         !has
     }
     ))
-    if has != want {
-        var out: [4096]u8
-        if classes.len + token.len + 1 > out.len {
-            return jsFail(vm)
+    if has != want && !setClassToken(doc, idx, token, want) {
+        return jsFail(vm)
+    }
+    return boolean(want)
+}
+
+func setClassToken(doc: &mut Document, idx: i32, token: []u8, want: bool) -> bool {
+    let classes = GetAttr(doc, idx, b"class") ?? b""
+    var out: [4096]u8
+    if classes.len + token.len + 1 > out.len {
+        return false
+    }
+    var i = skipSpaces(classes, 0)
+    var n: usize
+    while i < classes.len {
+        let start = i
+        while i < classes.len && !isWs(classes[i]) {
+            i += 1
         }
-        var i = skipSpaces(classes, 0)
-        var n: usize
-        while i < classes.len {
-            let start = i
-            while i < classes.len && !isWs(classes[i]) {
-                i += 1
-            }
-            if !text.Equal(classes[start..i], token) {
-                if n > 0 {
-                    n = text.Put(out[..], n, b" ")
-                }
-                n = text.Put(out[..], n, classes[start..i])
-            }
-            i = skipSpaces(classes, i)
-        }
-        if want {
+        if !text.Equal(classes[start..i], token) {
             if n > 0 {
                 n = text.Put(out[..], n, b" ")
             }
-            n = text.Put(out[..], n, token)
+            n = text.Put(out[..], n, classes[start..i])
         }
-        if !changeAttr(doc, idx, "class", out[..n], false) {
-            return jsFail(vm)
-        }
+        i = skipSpaces(classes, i)
     }
-    return boolean(want)
+    if want {
+        if n > 0 {
+            n = text.Put(out[..], n, b" ")
+        }
+        n = text.Put(out[..], n, token)
+    }
+    if !changeAttr(doc, idx, "class", out[..n], false) {
+        return false
+    }
+    return true
 }
 
 func selectorCall(st: &mut ScriptState, doc: &Document, idx: i32, method: str, key: []u8) -> Value {
@@ -424,7 +437,7 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
     }
     let arg = args[0]
     if method == "applyPatch" && idx == 0 && arg.kind == JBuffer {
-        return boolean(applyKdb(doc, rawValue(vm, arg)))
+        return boolean(applyKdb(st, doc, rawValue(vm, arg)))
     }
     if method == "appendChild" || method == "append" {
         if arg.kind != JElement || !attachPassive(doc, idx, arg.n) {

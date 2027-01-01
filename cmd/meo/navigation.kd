@@ -44,7 +44,7 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
         var size: usize
         if kind == protocol.TIMER && sizeIn == 2 && request[1] <= 100 {
             clock.sleep_ms(request[1] as i32)
-        } else if n != 0 && kind >= protocol.STYLE && kind <= protocol.JS_DATA {
+        } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.KDB_DATA) {
             var final: [2048]u8
             var len: usize
             let result = fetchViaNetBroker(broker, policy, url[..n], kind, payload[..262144], final[..], &mut len)
@@ -222,7 +222,7 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
     if reply.val.len == 0 {
         return true
     }
-    if reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER {
+    if reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
         return driveRequests(origin, url[..* urlLen], broker, policy, reply.val)
     }
     if str.starts_with(reply.val.as_str(), "about:") {

@@ -38,7 +38,7 @@ func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlPar
         return none
     }
     var request: [4096]u8
-    let size = protocol.GetRequest(url, parts, request[..])
+    let size = protocol.ResourceRequest(url, parts, resource, request[..])
     guard size > 0 && tls.Write(&mut conn, socket.val, request[..size]).err == 0 else {
         return none
     }

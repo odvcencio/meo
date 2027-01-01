@@ -47,7 +47,7 @@ func resourceKind(doc: &Document, node: i32, viewport: i32) -> u8 {
 }
 
 func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8) {
-    if load.pending == protocol.JS_DATA || load.pending == protocol.TIMER {
+    if load.pending == protocol.JS_DATA || load.pending == protocol.TIMER || load.pending == protocol.KDB_DATA {
         jsReply(st, doc, data)
     } else if load.pending == protocol.JSON_DATA {
         let ok = resumeFetch(st, doc, data)
@@ -89,6 +89,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         st.loading = false
         st.fetchLen = 0
         load.pending = 0
+        cancelManaged(st, doc)
         st.vm.jobCount = 0
         st.vm.waiting = JsJob.{  }
         leaveTurn(&mut st.vm)

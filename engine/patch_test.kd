@@ -1,8 +1,14 @@
 pkg meo.engine
 
-import shimu.web.kdb
+import (
+    meo.protocol
+    shimu.web.kdb
+    shimu.web.island
+)
 
 test "Shimu KDB1 text batches update named and numeric targets in place" {
+    var st: ScriptState
+    InitScript(&mut st)
     var doc: Document
     ParseHtml(&mut doc, b"<output data-kdb='42'>old</output><div data-kdb='status'></div>")
     var buf: [128]u8
@@ -12,13 +18,15 @@ test "Shimu KDB1 text batches update named and numeric targets in place" {
     assert(writer.Text(42, b"<b>saved</b>"))
     let n = writer.Finish()
     let frame = buf[..n]
-    assert(frame[..4].as_str() == "KDB1" && applyKdb(&mut doc, frame))
+    assert(frame[..4].as_str() == "KDB1" && applyKdb(&mut st, &mut doc, frame))
     assert(NodeText(&doc, 2).as_str() == "<b>saved</b>" && NodeText(&doc, 4).as_str() == "Đã lưu")
     let used = doc.pool_len
-    assert(applyKdb(&mut doc, frame) && doc.pool_len == used && doc.node_count == 5)
+    assert(applyKdb(&mut st, &mut doc, frame) && doc.pool_len == used && doc.node_count == 5)
 }
 
 test "a KDB1 frame must be complete and fit the document before any text changes" {
+    var st: ScriptState
+    InitScript(&mut st)
     var doc: Document
     ParseHtml(&mut doc, b"<p data-kdb='1'>old</p><p data-kdb='2'></p>")
     var buf: [128]u8
@@ -26,38 +34,154 @@ test "a KDB1 frame must be complete and fit the document before any text changes
     assert(writer.Init(buf[..]) && writer.Text(1, b"first") && writer.Text(2, b"second"))
     let n = writer.Finish()
     for i in 0..n {
-        assert(!applyKdb(&mut doc, buf[..i]))
+        assert(!applyKdb(&mut st, &mut doc, buf[..i]))
     }
-    assert(!applyKdb(&mut doc, buf[..n + 1]))
+    assert(!applyKdb(&mut st, &mut doc, buf[..n + 1]))
     buf[n - 1] = 255
-    assert(!applyKdb(&mut doc, buf[..n]))
+    assert(!applyKdb(&mut st, &mut doc, buf[..n]))
     buf[n - 1] = 100
     buf[5] = 1
-    assert(!applyKdb(&mut doc, buf[..n]))
+    assert(!applyKdb(&mut st, &mut doc, buf[..n]))
     buf[5] = 0
     doc.pool_len = doc.pool.len - 6
-    assert(!applyKdb(&mut doc, buf[..n]))
+    assert(!applyKdb(&mut st, &mut doc, buf[..n]))
     assert(NodeText(&doc, 2).as_str() == "old" && doc.node_count == 4 && doc.pool_len == doc.pool.len - 6)
 }
 
-test "KDB1 cannot address ordinary IDs, ambiguous targets, controls or nested markup" {
+test "KDB1 cannot address ordinary IDs, ambiguous targets, private controls or executable nodes" {
+    var st: ScriptState
+    InitScript(&mut st)
     var doc: Document
     var buf: [128]u8
     var writer: kdb.Writer
     assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Text(2, b"other"))
     let n = writer.Finish()
-    let pages = ["<p id='2'></p>", "<p data-kdb='2'></p><span data-kdb='02'></span>", "<input type=password data-kdb='2'>", "<div data-kdb='2'><b>inside</b></div>"]
+    let pages = ["<p id='2'></p>", "<p data-kdb='2'></p><span data-kdb='02'></span>", "<input type=password data-kdb='2'>", "<script data-kdb='2'></script>"]
     for page in pages {
         var html: [256]u8
         let src = format(html[..], "<p data-kdb='1'>old</p>{}", page) ?? ""
         ParseHtml(&mut doc, src.bytes())
-        assert(!applyKdb(&mut doc, buf[..n]) && NodeText(&doc, 2).as_str() == "old")
+        assert(!applyKdb(&mut st, &mut doc, buf[..n]) && NodeText(&doc, 2).as_str() == "old")
     }
     ParseHtml(&mut doc, b"<p data-kdb='1'>old</p><p data-kdb='2'></p>")
-    assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Html(2, b"other"))
+    assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Prop(2, b"innerHTML", b"other"))
     let mixed = writer.Finish()
-    assert(!applyKdb(&mut doc, buf[..mixed]) && NodeText(&doc, 2).as_str() == "old")
-    assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Text(1, b"twice"))
-    let duplicate = writer.Finish()
-    assert(!applyKdb(&mut doc, buf[..duplicate]) && NodeText(&doc, 2).as_str() == "old")
+    assert(!applyKdb(&mut st, &mut doc, buf[..mixed]) && NodeText(&doc, 2).as_str() == "old")
+    assert(writer.Init(buf[..]) && writer.Text(1, b"new") && writer.Text(3, b"missing"))
+    let missing = writer.Finish()
+    assert(!applyKdb(&mut st, &mut doc, buf[..missing]) && NodeText(&doc, 2).as_str() == "old")
+}
+
+test "a Shimu island can change a target several times and emit a committed signal" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<div data-kdb='state' id='state' class='base' style='padding:4px'></div><input data-kdb='field'><ul data-kdb='items'><li>was</li></ul><p id='gone' data-kdb='gone'>bye</p>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"document.querySelector('#state').addEventListener('kdb:signal',e=>console.log(e.type,e.detail.k,e.detail.w,e.target.className,document.querySelector('input').value));"))
+    var packet: island.Frame
+    packet.Begin()
+    assert(packet.Push(kdb.KDB_SIGNAL, b"state", b"count", b"3"))
+    assert(packet.SetText(b"state", b"title"))
+    assert(packet.SetAttr(b"state", b"aria-live", b"polite"))
+    assert(packet.SetClass(b"state", b"active", true))
+    assert(packet.Push(kdb.KDB_STYLE, b"state", b"color", b"#123456"))
+    assert(packet.Push(kdb.KDB_PROP, b"field", b"value", b"ready"))
+    assert(packet.Push(kdb.KDB_HTML, b"state", b"", b"<i>literal</i>"))
+    assert(packet.Push(kdb.KDB_APPEND_TEXT, b"state", b"", b"!"))
+    assert(packet.Push(kdb.KDB_REMOVE, b"gone", b"", b""))
+    assert(packet.Push(kdb.KDB_MORPH_LIST, b"items", b"", b"one\ntwo\nthree"))
+    assert(packet.End() > 0 && applyKdb(&mut st, &mut doc, packet.Packet()))
+    assert(st.console_buf[..st.console_len].as_str() == "kdb:signal count 3 base active ready\n")
+    ApplyStyles(&mut doc)
+    assert(doc.nodes[1].fg == 0x123456 && doc.nodes[1].pad == 4)
+    assert((GetAttr(&doc, 1, b"aria-live") ?? b"").as_str() == "polite" && FindById(&doc, b"gone") < 0)
+    assert(runClassic(&mut st, &mut doc, b"console.log(document.querySelectorAll('li').length,document.querySelectorAll('i').length);"))
+    assert(str.contains(st.console_buf[..st.console_len].as_str(), "3 0\n"))
+    var out: [128]u8
+    let n = CollectText(&doc, 1, out[..], 0)
+    assert(out[..n].as_str() == "<i>literal</i>!")
+    let nodes = doc.node_count
+    assert(!applyKdb(&mut st, &mut doc, packet.Packet()))
+    packet.Begin()
+    assert(packet.Push(kdb.KDB_MORPH_LIST, b"items", b"li", b"aaa\nbbb\nccc"))
+    assert(packet.Push(kdb.KDB_ATTR, b"state", b"aria-live", b""))
+    assert(packet.End() > 0)
+    for i in 0..100 {
+        assert(applyKdb(&mut st, &mut doc, packet.Packet()))
+    }
+    assert(doc.node_count == nodes)
+}
+
+test "invalid late operations roll back DOM mutations and signal delivery" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<p data-kdb='1'>before</p><input data-kdb='2' value='public'>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"document.querySelector('p').addEventListener('kdb:signal',()=>console.log('unexpected'));"))
+    var b: [256]u8
+    var w: kdb.Writer
+    assert(w.Init(b[..]) && w.Signal(1, b"test", b"signal") && w.Text(1, b"after") && w.Class(1, b"active", b"1") && w.Attr(2, b"onclick", b"bad"))
+    let n = w.Finish()
+    let used = doc.pool_len
+    assert(!applyKdb(&mut st, &mut doc, b[..n]) && st.console_len == 0)
+    assert(NodeText(&doc, 2).as_str() == "before" && doc.pool_len == used && GetAttr(&doc, 1, b"class").is_none())
+    assert(w.Init(b[..]) && w.Attr(1, b"title", b"ok") && w.PutOp(kdb.KDB_ATTR, 1, 1, b"title", b"") && w.Prop(2, b"disabled", b"true"))
+    let ok = w.Finish()
+    assert(applyKdb(&mut st, &mut doc, b[..ok]) && GetAttr(&doc, 1, b"title").is_none() && doc.nodes[3].disabled)
+}
+
+test "managed forms stay on the page and reject stale frames, invalid data and other origins" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form method='GET' data-shimu-managed action='/api?deck=1'><button>Next</button></form><output data-kdb='1'>old</output>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load: PageLoad
+    let base = b"https://example.org/"
+    BeginLoad(&mut load, base)
+    var out: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
+    var buf: [96]u8
+    var w: kdb.Writer
+    for i in 0..3 {
+        assert(Dispatch(&mut st, &mut doc, 2, true) && Submit(&mut st, &mut doc, 2, false, base, out[..]) == 0)
+        assert((GetAttr(&doc, 1, b"aria-busy") ?? b"").as_str() == "true")
+        let n = jsRequest(&mut st, &mut doc, out[..])
+        assert(n > 1 && out[0] == protocol.KDB_DATA && out[1..n].as_str() == "https://example.org/api?deck=1")
+        load.pending = out[0]
+        assert(w.Init(buf[..]) && w.SetRevision(if i == 0 {
+            2u32
+        } else {
+            1u32
+        }) && w.Text(1, if i == 0 {
+            b"new"
+        } else {
+            b"stale"
+        }))
+        let len = w.Finish()
+        assert(Advance(&mut load, &mut doc, &mut st, buf[..(if i == 2 {
+            5usize
+        } else {
+            len
+        }
+        )], false, out[..]) == 0)
+        assert(NodeText(&doc, 5).as_str() == "new" && GetAttr(&doc, 1, b"aria-busy").is_none())
+        assert((GetAttr(&doc, 1, b"data-shimu-form-state") ?? b"").as_str() == (if i == 2 {
+            "error"
+        } else {
+            "success"
+        }
+        ))
+    }
+    let attrs = doc.attr_count
+    let used = doc.pool_len
+    for i in 0..128 {
+        assert(queueManaged(&mut st, &mut doc, 1, base))
+        let n = jsRequest(&mut st, &mut doc, out[..])
+        assert(n > 1)
+        load.pending = out[0]
+        assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
+    }
+    assert(doc.attr_count == attrs && doc.pool_len == used)
+    assert(SetAttr(&mut doc, 1, b"action", b"https://other.example/"))
+    assert(Submit(&mut st, &mut doc, 2, false, base, out[..]) == 0 && jsRequest(&mut st, &mut doc, out[..]) == 0)
 }

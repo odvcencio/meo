@@ -94,6 +94,9 @@ struct DomNode {
     checked: bool,
     disabled: bool,
     privateInput: bool,
+    morphItem: bool,
+    lastRevision: u32,
+    hasRevision: bool,
     click_count: u32,
 }
 
@@ -110,6 +113,7 @@ struct Document {
     usedPixels: usize,
     node_count: usize,
     attr_count: usize,
+    freeAttr: i32,
     pool_len: usize,
     title_off: u32,
     title_len: u32,
@@ -298,6 +302,7 @@ func NewDocument(doc: &mut Document) {
     doc.backgroundCount = 0
     doc.node_count = 1
     doc.attr_count = 0
+    doc.freeAttr = -1
     doc.pool_len = 0
     doc.title_off = 0u32
     doc.title_len = 0u32
@@ -406,7 +411,26 @@ func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
         }
         a = doc.attrs[a as usize].next
     }
-    if doc.attr_count >= MAX_ATTRS {
+    // A managed form removes aria-busy on completion. Reuse the slot
+    // and its backing bytes on the next submit.
+    let free = if doc.attr_count == 0 {
+        -1i32
+    } else {
+        doc.freeAttr
+    }
+    if free >= 0 {
+        let slot = &mut doc.attrs[free as usize]
+        let old = doc.pool[slot.name_off as usize..(slot.name_off + slot.name_len) as usize]
+        if protocol.eqAsciiCI(old, name) && val.len <= slot.valCapacity as usize {
+            let _end = text.Put(doc.pool[..], slot.val_off as usize, val)
+            slot.val_len = val.len as u32
+            doc.freeAttr = slot.next
+            slot.next = doc.nodes[idx as usize].first_attr
+            doc.nodes[idx as usize].first_attr = free
+            return true
+        }
+    }
+    if doc.attr_count >= MAX_ATTRS && free < 0 {
         return false
     }
     var no: u32
@@ -416,8 +440,13 @@ func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
     if !poolAddLower(doc, name, &mut no, &mut nl) || !poolAdd(doc, val, &mut vo, &mut vl) {
         return false
     }
-    let slot = doc.attr_count as i32
-    doc.attr_count += 1
+    var slot = doc.attr_count as i32
+    if free >= 0 {
+        slot = free
+        doc.freeAttr = doc.attrs[free as usize].next
+    } else {
+        doc.attr_count += 1
+    }
     doc.attrs[slot as usize] = Attr.{ next: doc.nodes[idx as usize].first_attr, name_off: no, name_len: nl, val_off: vo, val_len: vl, valCapacity: vl }
     doc.nodes[idx as usize].first_attr = slot
     return true

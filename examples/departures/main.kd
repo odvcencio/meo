@@ -1,0 +1,53 @@
+// Local, single-visitor server for the reactive departures board.
+pkg main
+
+import (
+    meo.examples.board
+    std.http
+    std.text
+)
+
+var timetable: board.Board
+
+func serve(fd: i32) uses /net:rw {
+    defer net.close(fd)
+    var buf: [8192]u8
+    let req = http.Receive(fd, buf[..], 5000)
+    if req.err != 0 {
+        return
+    }
+    let headers = b"Cache-Control: no-store\r\n"
+    if !req.val.IsGet() {
+        let _method = http.SendPlain(fd, 405, headers, b"GET only")
+        return
+    }
+    if text.Equal(req.val.path, b"/") {
+        board.Init(&mut timetable)
+        let _page = http.SendBytes(fd, 200, b"text/html; charset=utf-8", headers, board.Page.bytes())
+        return
+    }
+    let frame = board.Quote(&mut timetable, req.val.path)
+    if frame.len == 0 {
+        let _missing = http.SendPlain(fd, 404, headers, b"Unknown route")
+        return
+    }
+    let _quote = http.SendBytes(fd, 200, b"application/vnd.shimu.kdb1", headers, frame)
+}
+
+func main() -> i32 uses /net:rw, /io/stdout:wo {
+    let server = net.listen("127.0.0.1:8787")
+    if server.err != 0 {
+        return 1
+    }
+    defer net.close(server.val)
+    board.Init(&mut timetable)
+    println("Departures at http://127.0.0.1:8787/")
+    while true {
+        let fd = net.accept(server.val)
+        if fd.err != 0 {
+            return 1
+        }
+        serve(fd.val)
+    }
+    return 0
+}

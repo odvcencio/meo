@@ -10,6 +10,7 @@ const (
     JSON_DATA: u8 = 4
     JS_DATA: u8 = 5
     TIMER: u8 = 6
+    KDB_DATA: u8 = 7
     RESOURCE_LIMIT: usize = 16
     IMAGE_PIXELS: usize = 32768
     IMAGE_AREA: usize = 1572864

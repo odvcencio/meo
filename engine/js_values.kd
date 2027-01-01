@@ -79,6 +79,9 @@ func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
         return domGet(vm, doc, obj, name)
     }
     if obj.kind == JEvent {
+        if obj.n == 4 && name == "detail" {
+            return Value.{ kind: JObject, n: obj.size as i32 }
+        }
         if name == "target" {
             return element(vm.target)
         }
@@ -89,7 +92,7 @@ func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
             return boolean(vm.prevented)
         }
         if name == "type" {
-            let names = ["input", "click", "submit", "DOMContentLoaded"]
+            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal"]
             return jsString(vm, names[obj.n as usize].bytes())
         }
     }

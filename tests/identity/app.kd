@@ -19,9 +19,15 @@ const page = """
 <p id="status">Waiting</p>
 <div id="options"><div id="kayaks"></div><div id="meals"></div><img src="orchid.jpg" width="32" alt="Orchid"><img src="mint.webp" width="32" alt="Mint"><img src="gold.webp" width="32" alt="Gold"></div>
 <p>Signed in with Factotum</p>
-<div id="notice"></div><div data-kdb="sync"></div><output data-kdb="42"></output>
+<div id="notice"></div><div id="sync" data-kdb="sync"></div><output data-kdb="42"></output>
+<div id="pending" data-kdb="pending">Awaiting payment</div><ul data-kdb="details"></ul><div id="payment"></div>
 <script>
 document.addEventListener("DOMContentLoaded", () => {
+    document.querySelector("#sync").addEventListener("kdb:signal", e => {
+        if (e.detail.k === "payment" && e.target.classList.contains("paid") && !document.querySelector("#pending")) {
+            document.querySelector("#payment").textContent = e.detail.w;
+        }
+    });
     const notice = document.querySelector("#notice");
     document.addEventListener("click", async event => {
         if (!event.target.closest("button#join")) return;
@@ -117,6 +123,9 @@ func sunrise() -> []u8 {
 }
 
 func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
+    if index >= 13 {
+        return boardResponse(index, request, out)
+    }
     let paths = ["/", "/assets/site.css", "/assets/dawn.png", "/orchid.jpg", "/mint.webp", "/gold.webp", "/ui/app.js", "/ui/region.js", "/trip.json", "/ui/kayaks.js", "/ui/meals.js", "/availability.json", "/receipt?format=kdb"]
     let types = ["text/html", "text/css; charset=utf-8", "image/png", "image/jpeg", "image/webp", "image/webp", "text/javascript", "text/javascript", "application/json", "text/javascript", "text/javascript", "application/json", "application/vnd.kuda.kdb"]
     var line: [128]u8
@@ -125,8 +134,17 @@ func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
     var frame: [512]u8
     var patch: kdb.Writer
     assert(patch.Init(frame[..]) && patch.SetRevision(1))
-    assert(patch.Text(kdb.HashID(b"sync"), b"Booking confirmed by Shimu"))
-    assert(patch.Text(42, b"Receipt ready"))
+    let sync = kdb.HashID(b"sync")
+    assert(patch.Signal(sync, b"payment", b"Paid in full"))
+    assert(patch.Text(sync, b"Booking confirmed"))
+    assert(patch.AppendText(sync, b" by Shimu"))
+    assert(patch.Attr(sync, b"aria-live", b"polite"))
+    assert(patch.Class(sync, b"paid", b"1"))
+    assert(patch.Style(sync, b"color", b"#8de2ca"))
+    assert(patch.Html(42, b"Receipt ready"))
+    assert(patch.Prop(42, b"title", b"Receipt"))
+    assert(patch.MorphList(kdb.HashID(b"details"), b"li", b"Berth 7"))
+    assert(patch.Remove(kdb.HashID(b"pending")))
     let length = patch.Finish()
     assert(length > 0 && length <= frame.len)
     let body = match index {
@@ -163,7 +181,7 @@ func control(tree: []u8, label: str) -> str {
     return ""
 }
 
-func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
+func readTree(reader: i32) -> usize uses /proc:exec {
     var n: usize
     while n < output.len {
         let got = proc.cell_pipe_read(reader, output[n..])
@@ -173,6 +191,11 @@ func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
             break
         }
     }
+    return n
+}
+
+func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
+    let n = readTree(reader)
     let field = control(output[..n], "\",\"role\":\"textbox\",\"name\":\"Your name\"")
     let button = control(output[..n], "\",\"role\":\"button\",\"name\":\"Join trip\"")
     let kayaks = control(output[..n], "\",\"role\":\"button\",\"name\":\"Kayaks 0\"")
@@ -182,12 +205,16 @@ func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
     assert(meals.len > 1)
     let refs = [kayaks, meals, kayaks]
     for i in 0..refs.len {
-        var msg: [192]u8
-        let action = format(msg[..], "{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}\n{{\"name\":\"get_page_text\"}}\n", refs[i]) ?? ""
-        assert(action.len > 0 && proc.cell_pipe_write(writer, action.bytes()).err == 0)
+        clickAndRead(writer, refs[i])
     }
     var buffer: [512]u8
     let commands = format(buffer[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"{}\",\"text\":\"Minh\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"get_policy\"}}\n", field, button) ?? ""
     assert(commands.len > 0 && proc.cell_pipe_write(writer, commands.bytes()).err == 0)
     return n
+}
+
+func clickAndRead(writer: i32, button: str) uses /proc:exec {
+    var msg: [192]u8
+    let action = format(msg[..], "{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}\n{{\"name\":\"get_page_text\"}}\n", button) ?? ""
+    assert(action.len > 0 && proc.cell_pipe_write(writer, action.bytes()).err == 0)
 }

@@ -1,0 +1,36 @@
+pkg meo.examples.board
+
+import (
+    shimu.web.kdb
+    std.text
+)
+
+test "reactive trip quotes derive totals and suppress unchanged stops and fares" {
+    var board: Board
+    Init(&mut board)
+    assert(Quote(&mut board, b"/bad").len == 0)
+    let routes = ["/route/bay", "/route/bay", "/route/island", "/route/lagoon"]
+    let totals = ["32", "", "47", "41"]
+    let counts = [6, 0, 6, 5]
+    for i in 0..routes.len {
+        let frame = Quote(&mut board, routes[i].bytes())
+        var r: kdb.Reader
+        assert(r.ParseHeader(frame) && r.has_revision)
+        assert(r.op_count as i32 == counts[i])
+        var found = false
+        var list = false
+        for j in 0..r.op_count as usize {
+            var op: kdb.Op
+            assert(kdb.NextOp(&mut r, &mut op))
+            if op.target_id == kdb.HashID(b"total") {
+                assert(op.op == kdb.KDB_TEXT && text.Equal(kdb.OpVal(frame, &op), totals[i].bytes()))
+                found = true
+            }
+            if op.target_id == kdb.HashID(b"stops") {
+                assert(op.op == kdb.KDB_MORPH_LIST)
+                list = true
+            }
+        }
+        assert(found == (i != 1) && list == (i != 1))
+    }
+}

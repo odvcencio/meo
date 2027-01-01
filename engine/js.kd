@@ -85,6 +85,7 @@ struct Runtime {
     current: i32,
     target: i32,
     prevented: bool,
+    signaling: bool,
     stopped: bool,
     immediate: bool,
     depth: usize,
@@ -113,6 +114,7 @@ func initRuntime(vm: &mut Runtime) {
     vm.objects[1] = JsObject.{  }
     vm.listenerCount = 0
     vm.origin = Value.{  }
+    vm.signaling = false
     vm.prevented = false
     vm.current = 0
     vm.target = 0

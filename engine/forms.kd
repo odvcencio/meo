@@ -75,8 +75,17 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
     if !fireEvent(st, doc, form, "submit") || st.vm.prevented {
         return 0
     }
-    let method = GetAttr(doc, form, b"method") ?? b"get"
+    let managed = GetAttr(doc, form, b"data-shimu-managed").is_some()
+    let method = GetAttr(doc, form, b"method") ?? (if managed {
+        b"post"
+    } else {
+        b"get"
+    }
+    )
     if !protocol.eqAsciiCI(method, b"get") || GetAttr(doc, target, b"formmethod").is_some() || GetAttr(doc, target, b"formaction").is_some() {
+        if managed {
+            finishManaged(doc, form, false)
+        }
         return 0
     }
     let action = text.TrimAscii(GetAttr(doc, form, b"action") ?? b"")
@@ -85,6 +94,12 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
     } else {
         action
     }, out)
+    if managed {
+        if size == 0 || !queueManaged(st, doc, form, out[..size]) {
+            finishManaged(doc, form, false)
+        }
+        return 0
+    }
     if size == 0 {
         return 0
     }
@@ -133,4 +148,41 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
         pos += encoded.val.len
     }
     return pos
+}
+
+// Shimu managed GETs use the action URL as supplied. No form fields,
+// cookies or credentials are copied into the URL or handed to page code.
+func queueManaged(st: &mut ScriptState, doc: &mut Document, form: i32, url: []u8) -> bool {
+    let vm = &mut st.vm
+    if vm.jobCount >= vm.jobs.len || url.len > vm.arena.len - vm.used {
+        return false
+    }
+    if !SetAttr(doc, form, b"data-shimu-form-state", b"pending") || !SetAttr(doc, form, b"aria-busy", b"true") {
+        return false
+    }
+    enterTurn(vm)
+    let ref = jsString(vm, url)
+    let _request = queueJs(vm, JsJob.{ kind: ManagedJob, arg: ref, key: element(form) })
+    return true
+}
+
+func finishManaged(doc: &mut Document, form: i32, ok: bool) {
+    let _busy = changeAttr(doc, form, "aria-busy", b"", true)
+    let _state = SetAttr(doc, form, b"data-shimu-form-state", if ok {
+        b"success"
+    } else {
+        b"error"
+    })
+}
+
+func cancelManaged(st: &ScriptState, doc: &mut Document) {
+    if st.vm.waiting.kind == ManagedJob {
+        finishManaged(doc, st.vm.waiting.key.n, false)
+    }
+    for i in 0..st.vm.jobCount {
+        let job = &st.vm.jobs[i]
+        if job.kind == ManagedJob {
+            finishManaged(doc, job.key.n, false)
+        }
+    }
 }

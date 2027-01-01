@@ -154,9 +154,29 @@ Submit same-origin GET search forms with Enter or a submit button. Mèo includes
 
 The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch` and `Promise.all`. Microtasks run before the next request. The supervisor processes requests serially, including `setTimeout` delays of 0–100 ms. The browser waits for this work before completing the action.
 
-### Update text with Shimu KDB1
+### Run a reactive Shimu app
 
-If your server sends GSXM frames, switch its writer to KDB1 and add `data-kdb` to the target element. The page can keep calling `document.applyPatch(frame)`. Mèo rejects the old frames.
+Start the [departures server](examples/departures/main.kd) from the repository root. In a second terminal, open the board in your local Linux build.
+
+```sh
+"$KUDA_BIN" run examples/departures
+# In the other terminal
+./dist/meo --window --allow-local http://127.0.0.1:8787/
+```
+
+Type a trip note and choose Hạ Long Bay, Cát Bà Island, then Lan Hạ Lagoon. The totals change from $32 to $47 to $41. The note stays in place. This single-visitor demo keeps its [Shimu graph](examples/board/board.kd) in memory and resets it when you open the page. The graph computes the total from the fare and port fee and sends only changed values to Mèo.
+
+Use a managed form to update the page without a script.
+
+```html
+<form method="get" data-shimu-managed action="/route/bay">
+  <button>Hạ Long Bay</button>
+</form>
+```
+
+Mèo requests the same-origin action URL as written. It sends no form fields. Set `method="get"` explicitly. Managed POSTs are unsupported. The form exposes `data-shimu-form-state` as `pending`, `success` or `error`, with `aria-busy` during the request. For versioned responses Mèo ignores revisions at or below the last one applied to that form.
+
+### Send KDB1 frames
 
 Give a target a name, for example `<output data-kdb="status"></output>`. On the server, write a KDB1 frame with [Shimu’s codec](https://github.com/odvcencio/shimu/blob/v0.11.0/web/kdb/kdb.kd).
 
@@ -174,7 +194,21 @@ func receipt(mut out: []mut u8) -> usize {
 
 Serve the frame as `application/vnd.kuda.kdb` or `application/vnd.shimu.kdb1`. Fetch it from the page with `fetch("/receipt?format=kdb").then(r => r.arrayBuffer()).then(frame => document.applyPatch(frame))`.
 
-Mèo accepts 1–64 text operations per frame. Each target must identify one connected, passive element containing only text or no children. Decimal `data-kdb` values use their unsigned 32-bit ID directly. Other names use `kdb.HashID`. Mèo reads optional revision headers and leaves revision ordering to the app. It returns `false` without changing the page for malformed frames, missing or duplicate targets, unsupported operations or insufficient space. See the [travel app](tests/identity/app.kd) for a two-target example.
+Mèo implements the ten operations in Shimu v0.11.0 within the renderer’s DOM and style limits.
+
+| Operation | Effect |
+| --- | --- |
+| `TEXT`, `APPEND_TEXT` | Replace the contents or append a text node. |
+| `HTML` | Display markup literally, following Shimu’s default behavior without a sanitizer. |
+| `ATTR`, `PROP` | Update public attributes and properties such as `title`, `value` and `disabled`. Use attribute flag 1 with an empty value to remove an attribute. |
+| `CLASS`, `STYLE` | Add, remove or toggle one class, or set or clear one supported inline declaration. |
+| `REMOVE` | Detach an element. |
+| `MORPH_LIST` | Render newline-separated text rows using a passive tag, defaulting to `li`. An empty value clears the list. |
+| `SIGNAL` | Deliver `kdb:signal` to the target after commit. Read `detail.id`, `detail.k` and `detail.w`. IDs above 2147483647 arrive as decimal strings. |
+
+Each frame can contain up to 64 operations in 32 KiB. Decimal `data-kdb` values use their unsigned 32-bit ID directly. Other names use `kdb.HashID`. A frame can address the same element repeatedly. Each ID must resolve to exactly one connected, eligible element. Mèo rejects malformed frames, private inputs, executable targets, event attributes, URL writes and updates that exceed the document budget. A rejected frame leaves the targeted content unchanged and emits no signals.
+
+For direct calls, `document.applyPatch(frame)` returns a boolean and leaves revision ordering to the app. The [travel app](tests/identity/app.kd) uses all ten operations in one receipt. Servers using GSXM must switch to KDB1.
 
 ### Try component APIs
 
@@ -273,7 +307,7 @@ The runner checks terminal output, permission defaults, script evaluation and th
 
 A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
-The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates 11 HTTPS requests during startup and two more when the user joins a trip. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independent component counters, the new party size, filtered availability and a Shimu receipt. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates 11 HTTPS requests during startup and two more when the user joins a trip. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independent component counters, the new party size, filtered availability and a Shimu receipt. A second session loads the departures board over mutual TLS and submits three managed forms. The runner checks the computed totals, retained note and three painted rows in `departures.png`. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
 
 ### Verify a physical Linux console
 

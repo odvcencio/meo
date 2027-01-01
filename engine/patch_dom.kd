@@ -1,0 +1,182 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    shimu.web.kdb
+    std.text
+)
+
+func patchTarget(tag: []u8) -> bool {
+    if passiveTag(tag) {
+        return true
+    }
+    let allowed = ["output", "input", "label", "textarea", "section", "article", "aside", "header", "footer", "main", "nav", "h1", "h4", "h5", "h6", "small", "em", "b", "i", "code", "pre", "a", "form", "td", "th", "table", "tbody", "tr", "progress", "meter", "time"]
+    for name in allowed {
+        if text.Equal(tag, name.bytes()) {
+            return true
+        }
+    }
+    return false
+}
+
+func patchName(key: []u8) -> bool {
+    if key.len == 0 || key.len > 128 {
+        return false
+    }
+    for ch in key {
+        if !nameByte(ch) && ch != 45 && !(ch >= 48 && ch <= 57) {
+            return false
+        }
+    }
+    return true
+}
+
+func patchStyle(doc: &mut Document, idx: i32, key: []u8, value: []u8) -> bool {
+    if !patchName(key) {
+        return false
+    }
+    // A single declaration may not insert another rule or initiate a load.
+    for ch in value {
+        if ch < 32 || ch == 59 || ch == 123 || ch == 125 || ch == 92 || ch == 47 || ch == 34 || ch == 39 {
+            return false
+        }
+    }
+    let allowed = ["display", "color", "background-color", "background", "width", "height", "max-width", "min-width", "padding", "margin", "gap", "font-size", "font-weight", "text-align", "border", "border-color", "border-radius", "flex-direction", "align-items", "grid-template-columns", "opacity", "visibility", "transform"]
+    var ok = key.as_str().starts_with("--")
+    for name in allowed {
+        if text.Equal(key, name.bytes()) {
+            ok = true
+        }
+    }
+    if !ok {
+        return false
+    }
+    for i in 0..value.len {
+        if i + 3 <= value.len && protocol.eqAsciiCI(value[i..i + 3], b"url") {
+            return false
+        }
+    }
+    return setStyleProperty(doc, idx, key, value)
+}
+
+func patchClass(doc: &mut Document, idx: i32, key: []u8, value: []u8) -> bool {
+    if key.len == 0 {
+        return false
+    }
+    for ch in key {
+        if ch <= 32 {
+            return false
+        }
+    }
+    let present = hasClass(GetAttr(doc, idx, b"class") ?? b"", key)
+    let want = if text.Equal(value, b"toggle") {
+        !present
+    } else {
+        !text.Equal(value, b"0") && !text.Equal(value, b"-")
+    }
+    return present == want || setClassToken(doc, idx, key, want)
+}
+
+func patchProp(doc: &mut Document, idx: i32, key: str, value: []u8) -> bool {
+    if key == "textContent" || key == "innerText" {
+        return SetNodeText(doc, idx, value)
+    }
+    if key == "className" {
+        return changeAttr(doc, idx, "class", value, false)
+    }
+    if key == "hidden" || key == "checked" || key == "disabled" {
+        return changeAttr(doc, idx, key, b"", value.len == 0 || text.Equal(value, b"false"))
+    }
+    if key == "value" || key == "title" || key == "placeholder" || key == "id" {
+        return changeAttr(doc, idx, key, value, false)
+    }
+    return false
+}
+
+func appendPatchText(doc: &mut Document, idx: i32, value: []u8) -> bool {
+    if value.len == 0 {
+        return true
+    }
+    let child = appendNode(doc, idx, NODE_TEXT)
+    return child > 0 && SetNodeText(doc, child, value)
+}
+
+// Keep generated text rows in their slots when the list refreshes.
+// Never recycle arbitrary page nodes, which may carry handlers or inputs.
+func morphRows(doc: &mut Document, idx: i32, key: []u8, lines: []u8) -> bool {
+    let tag = if key.len == 0 {
+        b"li"
+    } else {
+        key
+    }
+    if !passiveTag(tag) {
+        return false
+    }
+    var child = doc.nodes[idx as usize].first_child
+    var pos: usize
+    while lines.len > 0 && pos <= lines.len {
+        let end = pos + (text.FindByte(lines[pos..], 10) ?? (lines.len - pos))
+        var row = child
+        if row > 0 && doc.nodes[row as usize].morphItem && text.Equal(NodeTag(doc, row), tag) {
+            child = doc.nodes[row as usize].next_sibling
+        } else {
+            while child > 0 {
+                let next = doc.nodes[child as usize].next_sibling
+                if !detachChild(doc, idx, child) {
+                    return false
+                }
+                child = next
+            }
+            row = makePassive(doc, tag)
+            if row <= 0 || !attachPassive(doc, idx, row) {
+                return false
+            }
+            doc.nodes[row as usize].morphItem = true
+        }
+        if !SetNodeText(doc, row, lines[pos..end]) {
+            return false
+        }
+        pos = end + 1
+    }
+    while child > 0 {
+        let next = doc.nodes[child as usize].next_sibling
+        if !detachChild(doc, idx, child) {
+            return false
+        }
+        child = next
+    }
+    return true
+}
+
+func updateTarget(doc: &mut Document, idx: i32, op: &kdb.Op, key: []u8, value: []u8) -> bool {
+    // Match Shimu's no-sanitizer HTML fallback. A server frame cannot
+    // install executable markup, event attributes or network endpoints.
+    if op.op == kdb.KDB_TEXT || op.op == kdb.KDB_HTML {
+        return SetNodeText(doc, idx, value)
+    }
+    if op.op == kdb.KDB_ATTR {
+        return patchName(key) && changeAttr(doc, idx, key.as_str(), value, op.flags == 1)
+    }
+    if op.op == kdb.KDB_PROP {
+        return patchProp(doc, idx, key.as_str(), value)
+    }
+    if op.op == kdb.KDB_CLASS {
+        return patchClass(doc, idx, key, value)
+    }
+    if op.op == kdb.KDB_STYLE {
+        return patchStyle(doc, idx, key, value)
+    }
+    if op.op == kdb.KDB_REMOVE {
+        return detachChild(doc, doc.nodes[idx as usize].parent, idx)
+    }
+    if op.op == kdb.KDB_APPEND_TEXT {
+        return appendPatchText(doc, idx, value)
+    }
+    if op.op == kdb.KDB_SIGNAL {
+        return true
+    }
+    if op.op == kdb.KDB_MORPH_LIST {
+        return morphRows(doc, idx, key, value)
+    }
+    return false
+}

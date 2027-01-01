@@ -1,0 +1,68 @@
+pkg main
+
+import (
+    meo.examples.board
+    std.text
+)
+
+var sailings: board.Board
+
+func boardResponse(index: usize, request: []u8, mut out: []mut u8) -> usize {
+    let routes = ["/departures", "/route/bay", "/route/island", "/route/lagoon"]
+    let path = routes[index - 13]
+    var line: [128]u8
+    let prefix = format(line[..], "GET {} HTTP/1.1\r\nHost: localhost:", path) ?? ""
+    assert(prefix.len > 0 && request.as_str().starts_with(prefix))
+    assert(!str.contains(request.as_str(), "Minh"))
+    var mime = "text/html; charset=utf-8"
+    var body = board.Page.bytes()
+    if index == 13 {
+        board.Init(&mut sailings)
+    } else {
+        assert(str.contains(request.as_str(), "Accept: application/vnd.shimu.kdb1"))
+        assert(str.contains(request.as_str(), "X-Requested-With: XMLHttpRequest"))
+        mime = "application/vnd.shimu.kdb1"
+        body = board.Quote(&mut sailings, path.bytes())
+        assert(body.len > 0)
+    }
+    let head = format(out, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n", mime, body.len) ?? ""
+    assert(head.len > 0 && head.len + body.len <= out.len)
+    return text.Put(out, head.len, body)
+}
+
+func choose(reader: i32, writer: i32) -> usize uses /proc:exec {
+    let n = readTree(reader)
+    let field = control(output[..n], "\",\"role\":\"textbox\",\"name\":\"Trip notes\"")
+    let bay = control(output[..n], "\",\"role\":\"button\",\"name\":\"Hạ Long Bay\"")
+    let island = control(output[..n], "\",\"role\":\"button\",\"name\":\"Cát Bà Island\"")
+    let lagoon = control(output[..n], "\",\"role\":\"button\",\"name\":\"Lan Hạ Lagoon\"")
+    assert(field.len > 1 && bay.len > 1 && island.len > 1 && lagoon.len > 1)
+    var buf: [192]u8
+    let note = format(buf[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"{}\",\"text\":\"Minh\"}}}}\n", field) ?? ""
+    assert(note.len > 0 && proc.cell_pipe_write(writer, note.bytes()).err == 0)
+    let buttons = [bay, island, lagoon]
+    for button in buttons {
+        clickAndRead(writer, button)
+    }
+    assert(proc.cell_pipe_write(writer, b"{\"name\":\"get_a11y_tree\"}\n").err == 0)
+    return n
+}
+
+func checkDepartures(result: str) {
+    assert(str.contains(result, "Sửng Sốt") && str.contains(result, "Total · USD\\n## 32\\n"))
+    assert(str.contains(result, "Việt Hải") && str.contains(result, "Total · USD\\n## 47\\n"))
+    assert(str.contains(result, "Ba Trái Đào") && str.contains(result, "Total · USD\\n## 41\\n"))
+    assert(str.contains(result, "12:45") && str.contains(result, "\"value\":\"Minh\""))
+}
+
+func routeResponses() uses /net:rw, /clock:ro, /rand:ro {
+    for i in 14..17 {
+        site(i)
+    }
+}
+
+func routeSignatures() uses /net:rw, /clock:ro {
+    for i in 0..3 {
+        signOnce()
+    }
+}

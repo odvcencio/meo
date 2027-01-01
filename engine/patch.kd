@@ -5,8 +5,7 @@ import (
     std.text
 )
 
-// Shimu's browser client treats decimal data-kdb values as wire IDs
-// and hashes all other names over their UTF-8 bytes.
+// Shimu hashes UTF-8 names but writes decimal data-kdb values directly.
 func patchId(name: []u8) -> ?u32 {
     if name.len == 0 {
         return none
@@ -23,34 +22,49 @@ func patchId(name: []u8) -> ?u32 {
     return some(id.val as u32)
 }
 
-// Only text leaves are patchable. Validate the entire frame and reserve
-// enough room for every replacement before committing the first write.
-func applyKdb(doc: &mut Document, frame: []u8) -> bool {
+struct PatchBatch {
+    ops: [64]kdb.Op,
+    targets: [64]i32,
+    count: usize,
+    textOnly: bool,
+    revision: u32,
+    versioned: bool,
+}
+
+// Resolve the frame against one snapshot. Multiple operations can address
+// the same element. Two elements with the same wire ID are ambiguous.
+func readPatch(doc: &Document, frame: []u8, batch: &mut PatchBatch) -> bool {
     var reader: kdb.Reader
-    var ops: [64]kdb.Op
-    var targets: [64]i32
-    guard reader.ParseHeader(frame) && (reader.flags == 0 || reader.flags == kdb.KDB_FLAG_REVISION) else {
+    guard frame.len <= 32768 && reader.ParseHeader(frame) && (reader.flags == 0 || reader.flags == kdb.KDB_FLAG_REVISION) else {
         return false
     }
-    let count = reader.op_count as usize
-    if count == 0 || count > ops.len {
+    batch.versioned = reader.has_revision
+    batch.revision = reader.revision
+    batch.count = reader.op_count as usize
+    if batch.count > batch.ops.len {
         return false
     }
-    for i in 0..count {
-        guard kdb.NextOp(&mut reader, &mut ops[i]) && ops[i].op == kdb.KDB_TEXT && ops[i].flags == 0 && ops[i].key_len == 0 && text.ValidUTF8(kdb.OpVal(frame, &ops[i])) else {
+    batch.textOnly = true
+    for i in 0..batch.count {
+        let op = &mut batch.ops[i]
+        guard kdb.NextOp(&mut reader, op) && text.ValidUTF8(kdb.OpKey(frame, op)) && text.ValidUTF8(kdb.OpVal(frame, op)) else {
             return false
         }
-        for j in 0..i {
-            if ops[j].target_id == ops[i].target_id {
+        if op.flags != 0 && !(op.op == kdb.KDB_ATTR && op.flags == 1 && op.val_len == 0) {
+            return false
+        }
+        if op.op == kdb.KDB_TEXT || op.op == kdb.KDB_HTML || op.op == kdb.KDB_APPEND_TEXT || op.op == kdb.KDB_REMOVE {
+            if op.key_len != 0 || (op.op == kdb.KDB_REMOVE && op.val_len != 0) {
                 return false
             }
+        }
+        if op.op != kdb.KDB_TEXT {
+            batch.textOnly = false
         }
     }
     if reader.pos != frame.len {
         return false
     }
-    var nodes = doc.nodes.len - doc.node_count
-    var bytes = doc.pool.len - doc.pool_len
     var found: usize
     for i in 1..doc.node_count {
         let el = &doc.nodes[i]
@@ -66,46 +80,188 @@ func applyKdb(doc: &mut Document, frame: []u8) -> bool {
         if id.is_none() {
             continue
         }
-        for j in 0..count {
-            if ops[j].target_id != id.val {
+        for j in 0..batch.count {
+            if batch.ops[j].target_id != id.val {
                 continue
             }
             let tag = NodeTag(doc, idx)
-            if targets[j] != 0 || el.privateInput || (!passiveTag(tag) && !text.Equal(tag, b"output")) {
+            if batch.targets[j] != 0 || el.privateInput || !patchTarget(tag) {
                 return false
             }
-            let child = el.first_child
-            var needed = ops[j].val_len
-            if child < 0 {
-                if nodes == 0 {
-                    return false
-                }
-                nodes -= 1
-            } else {
-                let leaf = &doc.nodes[child as usize]
-                if el.last_child != child || leaf.kind != NODE_TEXT {
-                    return false
-                }
-                if needed <= leaf.textCapacity as usize {
-                    needed = 0
-                }
-            }
-            if needed > bytes {
-                return false
-            }
-            bytes -= needed
-            targets[j] = idx
+            batch.targets[j] = idx
             found += 1
-            break
         }
     }
-    if found != count {
+    return found == batch.count
+}
+
+// Most reactive frames only replace text. Validate capacity first, then
+// write in place. Repeated writes to a target use the mixed batch path.
+func simpleText(doc: &Document, batch: &PatchBatch) -> bool {
+    if !batch.textOnly {
         return false
     }
-    for i in 0..count {
-        if !SetNodeText(doc, targets[i], kdb.OpVal(frame, &ops[i])) {
+    var nodes = doc.nodes.len - doc.node_count
+    var bytes = doc.pool.len - doc.pool_len
+    for i in 0..batch.count {
+        let idx = batch.targets[i]
+        for j in 0..i {
+            if batch.targets[j] == idx {
+                return false
+            }
+        }
+        let el = &doc.nodes[idx as usize]
+        let child = el.first_child
+        var needed = batch.ops[i].val_len
+        if child < 0 {
+            if nodes == 0 {
+                return false
+            }
+            nodes -= 1
+        } else {
+            let leaf = &doc.nodes[child as usize]
+            if el.last_child != child || leaf.kind != NODE_TEXT {
+                return false
+            }
+            if needed <= leaf.textCapacity as usize {
+                needed = 0
+            }
+        }
+        if needed > bytes {
+            return false
+        }
+        bytes -= needed
+    }
+    return true
+}
+
+// The origin cell processes one frame at a time. Stage only the live DOM
+// arrays. Images, stylesheets, script state and display data stay in place.
+var patchStage: Document
+
+func copyDom(dst: &mut Document, src: &Document) {
+    dst.node_count = src.node_count
+    dst.attr_count = src.attr_count
+    dst.freeAttr = src.freeAttr
+    dst.pool_len = src.pool_len
+    dst.styleVersion = src.styleVersion
+    for i in 0..src.node_count {
+        dst.nodes[i] = src.nodes[i]
+    }
+    for i in 0..src.attr_count {
+        dst.attrs[i] = src.attrs[i]
+    }
+    let _size = text.Put(dst.pool[..], 0, src.pool[..src.pool_len])
+}
+
+func applyKdb(st: &mut ScriptState, doc: &mut Document, frame: []u8) -> bool {
+    return applyFrame(st, doc, frame, 0)
+}
+
+func applyFrame(st: &mut ScriptState, doc: &mut Document, frame: []u8, form: i32) -> bool {
+    var batch: PatchBatch
+    if st.vm.signaling || !readPatch(doc, frame, &mut batch) {
+        return false
+    }
+    if form > 0 && batch.versioned {
+        let node = &doc.nodes[form as usize]
+        if node.hasRevision && batch.revision <= node.lastRevision {
+            return true
+        }
+    }
+    if !commitBatch(st, doc, frame, &batch) {
+        return false
+    }
+    if form > 0 && batch.versioned {
+        doc.nodes[form as usize].hasRevision = true
+        doc.nodes[form as usize].lastRevision = batch.revision
+    }
+    return true
+}
+
+func commitBatch(st: &mut ScriptState, doc: &mut Document, frame: []u8, batch: &PatchBatch) -> bool {
+    if simpleText(doc, batch) {
+        for i in 0..batch.count {
+            if !SetNodeText(doc, batch.targets[i], kdb.OpVal(frame, &batch.ops[i])) {
+                return false
+            }
+        }
+        return true
+    }
+    copyDom(&mut patchStage, doc)
+    for i in 0..batch.count {
+        let idx = batch.targets[i]
+        let op = &batch.ops[i]
+        if patchStage.nodes[idx as usize].kind != NODE_ELEM || !connected(&patchStage, idx) {
+            return false
+        }
+        if !updateTarget(&mut patchStage, idx, op, kdb.OpKey(frame, op), kdb.OpVal(frame, op)) {
             return false
         }
     }
+    copyDom(doc, &patchStage)
+    // Listeners can observe the whole committed state. Invalid frames
+    // cannot leak a signal or leave a partial DOM mutation.
+    for i in 0..batch.count {
+        let op = &batch.ops[i]
+        if op.op == kdb.KDB_SIGNAL {
+            patchSignal(st, doc, batch.targets[i], op.target_id, kdb.OpKey(frame, op), kdb.OpVal(frame, op))
+        }
+    }
     return true
+}
+
+// Shimu dispatches a non-bubbling CustomEvent on each signal target.
+func patchSignal(st: &mut ScriptState, doc: &mut Document, idx: i32, id: u32, key: []u8, value: []u8) {
+    let vm = &mut st.vm
+    let target = vm.target
+    let current = vm.current
+    let stopped = vm.stopped
+    let immediate = vm.immediate
+    let prevented = vm.prevented
+    vm.target = idx
+    vm.current = idx
+    vm.signaling = true
+    vm.stopped = false
+    vm.immediate = false
+    vm.prevented = false
+    let count = vm.listenerCount
+    var detail: Value
+    for i in 0..count {
+        let h = vm.listeners[i]
+        if vm.immediate || st.aborted {
+            break
+        }
+        if h.node != idx || !text.Equal(rawValue(vm, h.event), b"kdb:signal") {
+            continue
+        }
+        if detail.kind == JUndefined {
+            detail = allocObject(vm, JObject, 0)
+            let k = jsString(vm, key)
+            let w = jsString(vm, value)
+            var number = num(id as i32)
+            if id > 2147483647u32 {
+                var digits: [16]u8
+                number = jsString(vm, text.FormatU64(id as u64, digits[..]) ?? b"")
+            }
+            let fields = ["id", "k", "w", "key", "value"]
+            let values = [number, k, w, k, w]
+            for j in 0..fields.len {
+                let name = jsString(vm, fields[j].bytes())
+                putMember(vm, detail.n as usize, name, values[j])
+            }
+            if vm.failed {
+                break
+            }
+        }
+        let args = [Value.{ kind: JEvent, n: 4, size: detail.n as usize }]
+        let _result = invokeJs(st, doc, h.callback, args[..], element(idx))
+        vm.failed = false
+    }
+    vm.target = target
+    vm.current = current
+    vm.signaling = false
+    vm.stopped = stopped
+    vm.immediate = immediate
+    vm.prevented = prevented
 }

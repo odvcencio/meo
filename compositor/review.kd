@@ -16,6 +16,9 @@ func ReadyToApply(r: &Review) -> bool {
         return false
     }
     let t = &r.trials[r.selected]
+    if t.invalidField != 0 {
+        return false
+    }
     if t.urlLen != 0 && agent.AddressLine(t.url[..t.urlLen], agent.DestinationWidth) == 0 {
         return false
     }
@@ -86,7 +89,7 @@ func reviewClick(b: &mut Browser) -> u8 {
         return STAY
     }
     for i in 0..r.count {
-        if i != r.selected && (r.advancing || r.trials[r.selected].redirect != 0) {
+        if i != r.selected && (r.advancing || r.trials[r.selected].redirect != 0 || r.trials[i].invalidField != 0) {
             continue
         }
         if over(b, 48, 226 + 118 * i as i32, 338, 104) {
@@ -198,8 +201,12 @@ func choice(f: &mut Framebuffer, b: &Browser, i: usize) {
         0usize
     }
     ]
-    caption(f, 68, y + 45, 296, INK, if t.pageStart == t.count && t.pages > 0 {
+    caption(f, 68, y + 45, 296, INK, if t.invalidField > 0 {
+        b"Needs a correction"
+    } else if t.pageStart == t.count && t.pages > 0 {
         t.page[..t.pageLen]
+    } else if t.post.size > 0 && first.length > 0 {
+        first.target[..first.length]
     } else if first.size != 0 {
         first.value[..first.size]
     } else {
@@ -277,6 +284,10 @@ func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
     }
     Label(f, 440, 331, 245, 5, true, MUTED, count.bytes())
     Label(f, 703, 331, 480, 5, true, MINT, b"Values to send")
+    if t.presetRow > start && t.presetRow <= end {
+        let marker = format(buf[..], "Public default in field {}", t.presetRow) ?? ""
+        Label(f, 955, 331, 239, 6, true, LILAC, marker.bytes())
+    }
     for i in start..end {
         let item = &post.fields[i]
         let y = 370 + (i - start) as i32 * 40
@@ -339,12 +350,12 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         b"The site received a POST. This redirect will send a GET without the form body. Stopping cannot undo the POST."
     } else if t.redirect != 0 {
         b"The site requested a new address. Check the destination before contacting it."
+    } else if submit && r.approvedPosts > 0 {
+        b"This sends another POST. Check the destination and every field. Discarding the trial cannot undo earlier submissions."
     } else if submit && r.advancing {
         b"This sends a real POST. The response opens in the trial. Discarding the trial cannot undo the submission."
     } else if submit && t.crossOrigin {
         b"Check the recipient and every field. The form will leave the page's origin when you send it."
-    } else if submit && r.approvedPosts > 0 {
-        b"Earlier POSTs cannot be undone. Check the destination and every field before sending this form."
     } else if submit {
         b"Nothing has been sent. Check the destination and every field before sending once."
     } else if r.advancing {
@@ -413,7 +424,10 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
             INK
         }, action.bytes())
         Label(f, 652, y, 540, 5, false, MUTED, step.target[..step.length])
-        if step.op == protocol.OP_ACT_TYPE || step.op == protocol.OP_ACT_SELECT {
+        if step.blocked != 0 {
+            let blocked = format(buf[..], "Field e{}    /    {}    /    Nothing sent", step.field, protocol.ValidityMessage(step.blocked)) ?? ""
+            Label(f, 460, y + 22, 700, 5, false, AMBER, blocked.bytes())
+        } else if step.op == protocol.OP_ACT_TYPE || step.op == protocol.OP_ACT_SELECT {
             Label(f, 460, y + 22, 700, 5, false, MINT, if step.size == 0 {
                 b"(clear field)"
             } else {

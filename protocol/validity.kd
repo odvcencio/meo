@@ -1,0 +1,48 @@
+pkg meo.protocol
+
+// Renderer replies carry a reason code and an element reference. A site
+// cannot insert text, values or markup into a trusted validation result.
+const (
+    MissingValue: u8 = 1
+    TooShort: u8 = 2
+    TooLong: u8 = 3
+    BadInput: u8 = 4
+    BelowMinimum: u8 = 5
+    AboveMaximum: u8 = 6
+    StepMismatch: u8 = 7
+    PatternMismatch: u8 = 8
+    TypeMismatch: u8 = 9
+    CustomError: u8 = 10
+)
+
+func ValidityName(code: u8) -> str {
+    return match code {
+        MissingValue => "valueMissing",
+        TooShort => "tooShort",
+        TooLong => "tooLong",
+        BadInput => "badInput",
+        BelowMinimum => "rangeUnderflow",
+        AboveMaximum => "rangeOverflow",
+        StepMismatch => "stepMismatch",
+        PatternMismatch => "patternMismatch",
+        TypeMismatch => "typeMismatch",
+        CustomError => "customError",
+        _ => "",
+    }
+}
+
+func ValidityMessage(code: u8) -> str {
+    return match code {
+        MissingValue => "Complete this required field",
+        TooShort => "Enter a longer value",
+        TooLong => "Enter a shorter value",
+        BadInput => "Check the number or date",
+        BelowMinimum => "Value is below the minimum",
+        AboveMaximum => "Value is above the maximum",
+        StepMismatch => "Use an allowed increment",
+        PatternMismatch => "Use the requested format",
+        TypeMismatch => "Check the address format",
+        CustomError => "The site flagged this field",
+        _ => "",
+    }
+}

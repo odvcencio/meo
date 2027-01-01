@@ -201,7 +201,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
     if obj.kind == JObject && obj.n == 1 && key.kind == JString {
         let name = rawValue(vm, key).as_str()
         if name != "this" && name != "true" && name != "false" && name != "null" {
-            let global = jsName(vm, 1, key)
+            let global = pageName(vm, doc, 1, key)
             if global.kind != JUndefined {
                 return global
             }
@@ -338,7 +338,13 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return num(0)
         }
         if name == "bubbles" || name == "cancelable" {
-            return boolean(obj.n != 5 && obj.n < 8)
+            return boolean((obj.n != 5 && obj.n < 8) || (name == "cancelable" && obj.n == 11))
+        }
+        if name == "submitter" && obj.n == 2 {
+            if vm.submitter > 0 {
+                return element(vm.submitter)
+            }
+            return Value.{ kind: JNull }
         }
         if obj.n == 4 && name == "detail" {
             return Value.{ kind: JObject, n: obj.size as i32 }
@@ -359,7 +365,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return boolean(vm.prevented)
         }
         if name == "type" {
-            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal", "blur", "keyup", "change", "focus", "readystatechange", "load"]
+            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal", "blur", "keyup", "change", "focus", "readystatechange", "load", "invalid"]
             return jsString(vm, names[obj.n as usize].bytes())
         }
     }

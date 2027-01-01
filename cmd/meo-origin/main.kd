@@ -140,6 +140,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     var vw: i32 = 960i32
     var vh: i32 = 640i32
     var tx: [524288]u8
+    var preset: protocol.FormDefault
     while true {
         let nRes = cell.ReadFrameStdio(rx[..], rx.len)
         if nRes.err != 0 {
@@ -164,6 +165,16 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
         if hdr.op == protocol.OP_METRICS && pay.len == protocol.advances.len {
             let _copied = text.Put(protocol.advances[..], 0, pay)
             sendResp(protocol.OP_RESP_OK, b"ok")
+            continue
+        }
+        if hdr.op == protocol.OP_FORM_DEFAULT {
+            let item = protocol.ParseDefault(pay)
+            if item.is_none() {
+                sendResp(protocol.OP_RESP_ERR, b"bad form default")
+                continue
+            }
+            preset = item.val
+            sendResp(protocol.OP_RESP_OK, b"")
             continue
         }
         if hdr.op == protocol.OP_STORAGE {
@@ -265,7 +276,8 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                     sendResp(protocol.OP_RESP_ERR, b"document too large")
                     continue
                 }
-                engine.ParseHtml(&mut doc, pay[start..])
+                engine.ParseWithDefault(&mut doc, pay[start..], preset)
+                preset = protocol.FormDefault.{  }
                 if hdr.flags == 1 || hdr.flags == 2 || hdr.flags == 3 || hdr.flags == 4 {
                     let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
                     if size == 0 {
@@ -492,6 +504,20 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             }
             if activate && !builtin && ok {
                 let n = engine.SubmitInput(&mut script, &mut doc, target, hdr.op == protocol.OP_KEY, hdr.flags == 1, load.base[..load.baseLen], tx[..protocol.FORM_REQUEST])
+                if doc.invalidField > 0 {
+                    focus(&mut doc, doc.invalidField)
+                    rebuild(&mut doc, &mut ax, vw)
+                    ps.scroll = clampScroll(doc.nodes[doc.invalidField as usize].ly - vh / 3, doc.nodes[0].lh, vh)
+                    if hdr.flags == 1 {
+                        tx[0] = protocol.FORM_INVALID
+                        tx[1] = doc.invalidReason
+                        protocol.PutU32Le(tx[..], 2, doc.invalidField as u32)
+                        sendResp(protocol.OP_RESP_OK, tx[..6])
+                    } else {
+                        sendResp(protocol.OP_RESP_OK, b"")
+                    }
+                    continue
+                }
                 if n > 0 {
                     if tx[0] == protocol.KDB_POST {
                         load.pending = protocol.KDB_POST

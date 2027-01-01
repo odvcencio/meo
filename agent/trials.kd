@@ -16,12 +16,17 @@ struct Step {
     byValue: bool,
     target: [128]u8,
     length: usize,
+    blocked: u8,
+    field: u32,
 }
 
 struct Trial {
     id: u32,
     count: usize,
-    steps: [12]Step,
+    steps: [32]Step,
+    invalidField: u32,
+    invalidReason: u8,
+    presetRow: usize,
     ticks: usize,
     page: [2048]u8,
     pageLen: usize,
@@ -71,6 +76,7 @@ func ReviewText(s: []u8, width: i32) -> bool {
 }
 
 func parseStep(raw: []u8, previous: u8, s: &mut Step) -> bool {
+    *s = Step.{  }
     if !validObject(raw) || json.FindFieldValue(raw, b"arguments").is_some() || json.FindFieldValue(raw, b"if_tab").is_some() {
         return false
     }
@@ -142,7 +148,7 @@ func AppendSteps(raw: []u8, t: &mut Trial) -> bool {
         if entry.val.len == 0 {
             return t.count > start
         }
-        if t.count == t.steps.len || !parseStep(entry.val, prev, &mut t.steps[t.count]) {
+        if t.count == t.steps.len || t.count - start >= 12 || !parseStep(entry.val, prev, &mut t.steps[t.count]) {
             return false
         }
         prev = t.steps[t.count].op

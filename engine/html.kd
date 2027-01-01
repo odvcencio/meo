@@ -104,6 +104,10 @@ struct DomNode {
     codeEditor: bool,
     caret: usize,
     focused: bool,
+    validationOff: u32,
+    validationLen: u32,
+    editedValue: bool,
+    stepBase: f64,
     checked: bool,
     // Zero follows the initial HTML, -1 explicitly clears the selection.
     chosen: i32,
@@ -144,6 +148,10 @@ struct Document {
     sheetBytes: usize,
     styleVersion: usize,
     edit: FieldEdit,
+    invalidField: i32,
+    invalidReason: u8,
+    preset: protocol.FormDefault,
+    presetField: i32,
     backgrounds: [32]Backdrop,
     backgroundCount: usize,
     grids: [64]Grid,
@@ -369,6 +377,10 @@ func NewDocument(doc: &mut Document) {
     doc.areaCount = 0
     doc.node_count = 1
     doc.edit.target = 0
+    doc.invalidField = 0
+    doc.invalidReason = 0
+    doc.preset = protocol.FormDefault.{  }
+    doc.presetField = 0
     doc.attr_count = 0
     doc.freeAttr = -1
     doc.pool_len = 0
@@ -671,7 +683,12 @@ func FindById(doc: &Document, id: []u8) -> i32 {
 }
 
 func ParseHtml(doc: &mut Document, html: []u8) {
+    ParseWithDefault(doc, html, protocol.FormDefault.{  })
+}
+
+func ParseWithDefault(doc: &mut Document, html: []u8, preset: protocol.FormDefault) {
     NewDocument(doc)
+    doc.preset = preset
     var cur: i32
     var depth: usize
     var i: usize
@@ -850,7 +867,20 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                 }
             }
             if input && hasValue {
+                // Compare before the private value is erased. Retain only
+                // the index of a match, never the page's hidden value.
+                if preset.size != 0 && doc.nodes[el as usize].privateInput && protocol.eqAsciiCI(GetAttr(doc, el, b"type") ?? b"", b"hidden") && text.Equal(GetAttr(doc, el, b"name") ?? b"", preset.key()) {
+                    if doc.presetField == 0 && GetAttr(doc, el, b"disabled").is_none() && GetAttr(doc, el, b"autocomplete").is_none() && text.Equal(delayed[..valueLen], preset.value()) {
+                        doc.presetField = el
+                    } else {
+                        doc.presetField = -1
+                    }
+                }
                 let _initial = SetAttr(doc, el, b"value", delayed[..valueLen])
+                let kind = GetAttr(doc, el, b"type") ?? b""
+                if !doc.nodes[el as usize].privateInput && rangeInput(kind) {
+                    doc.nodes[el as usize].stepBase = fieldNumber(kind, delayed[..valueLen]) ?? 0.0
+                }
                 for k in 0..valueLen {
                     delayed[k] = 0
                 }

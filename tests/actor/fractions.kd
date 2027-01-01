@@ -1,0 +1,81 @@
+pkg main
+
+import (
+    std.cell
+    std.text
+)
+
+func newControl(trial: u32, role: str, label: str) -> u32 uses /io/stdin:ro, /io/stdout:wo {
+    var buf: [192]u8
+    return uniqueMatch(format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"role\":\"{}\",\"name\":\"{}\"}}", trial, role, label) ?? "")
+}
+
+// Use the answer from the first response on the next page. Reacquire
+// every reference because a navigation replaces the document.
+func addTenth(trial: u32, answer: []u8) uses /io/stdin:ro, /io/stdout:wo {
+    let marker = b"Input this result"
+    let pos = text.Find(answer, marker)
+    assert(pos.is_some())
+    let value = text.TrimAscii(answer[pos.val + marker.len..])
+    assert(value.len >= 3 && value[..3].as_str() == "2/5")
+    let first = value[0] - 48
+    let second = value[2] - 48
+    let a = newControl(trial, "textbox", "numerator 1")
+    let b = newControl(trial, "textbox", "denominator 1")
+    let c = newControl(trial, "textbox", "numerator 2")
+    let d = newControl(trial, "textbox", "denominator 2")
+    let op = newControl(trial, "combobox", "Operator")
+    let button = newControl(trial, "button", "Calculate")
+    var buf: [768]u8
+    let edit = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"1\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"10\"}},{{\"name\":\"select_option\",\"ref\":\"e{}\",\"label\":\"+\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", trial, a, first, b, second, c, d, op, button) ?? ""
+    let preview = call("try_actions", edit)
+    assert(str.contains(preview, "\"steps\":16") && str.contains(preview, "\"posts_sent\":1") && str.contains(preview, "\"fields\":6,\"method\":\"POST\",\"sent\":false"))
+    requestPage(latest(preview), false)
+}
+
+func fractionTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
+    let a = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"numerator 1\"}")
+    let b = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"denominator 1\"}")
+    let c = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"numerator 2\"}")
+    let d = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"denominator 2\"}")
+    let op = uniqueMatch("{\"if_tab\":0,\"role\":\"combobox\",\"name\":\"Operator\"}")
+    let button = uniqueMatch("{\"if_tab\":0,\"role\":\"button\",\"name\":\"Calculate\"}")
+    var buf: [768]u8
+    let info = call("get_form", format(buf[..], "{{\"if_tab\":0,\"ref\":\"e{}\"}}", a) ?? "")
+    assert(str.contains(info, "\"method\":\"POST\"") && str.contains(info, "\"required\":true") && str.contains(info, "\"maxlength\":\"8\""))
+    let bad = format(buf[..], "{{\"if_tab\":0,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", a, button, button) ?? ""
+    let first = call("try_actions", bad)
+    assert(str.contains(first, "\"steps\":2") && str.contains(first, "\"posts_sent\":0") && str.contains(first, format(buf[..], "\"blocked_submission\":{{\"ref\":\"e{}\",\"reason\":\"valueMissing\"}}", a) ?? ""))
+    let id = latest(first)
+    let overflow = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"123456789\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", id, a, button) ?? ""
+    let next = call("try_actions", overflow)
+    assert(str.contains(next, "\"reason\":\"tooLong\"") && str.contains(next, "\"posts_sent\":0"))
+    let repair = latest(next)
+    let blocked = call("get_form", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"ref\":\"e{}\"}}", repair, a) ?? "")
+    assert(str.contains(blocked, "\"error\":\"tooLong\"") && !str.contains(blocked, "123456789"))
+    let edit = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"2\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"3\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"3\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"5\"}},{{\"name\":\"select_option\",\"ref\":\"e{}\",\"label\":\"×\"}}]}}", repair, a, b, c, d, op) ?? ""
+    let fixed = latest(call("try_actions", edit))
+    let valid = call("get_form", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"ref\":\"e{}\"}}", fixed, a) ?? "")
+    assert(!str.contains(valid, "\"error\""))
+    let send = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", fixed, button) ?? ""
+    let preview = call("try_actions", send)
+    assert(str.contains(preview, "\"steps\":10") && !str.contains(preview, "blocked_submission") && str.contains(preview, "\"fields\":6,\"method\":\"POST\",\"sent\":false"))
+    requestPage(latest(preview), false)
+    let result = waitForReview()
+    assert(str.contains(result, "\"posts_sent\":1") && str.contains(result, "\"pages\":2"))
+    let arrived = latest(result)
+    let page = call("get_page_text", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"limit\":850}}", arrived) ?? "")
+    addTenth(arrived, page.bytes())
+    let sum = waitForReview()
+    assert(str.contains(sum, "\"posts_sent\":2") && str.contains(sum, "\"pages\":3"))
+    let last = latest(sum)
+    let finalPage = call("get_page_text", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"limit\":850}}", last) ?? "")
+    assert(str.contains(finalPage, "Input this result   1/2"))
+    requestPage(last, true)
+    let applied = waitForReview()
+    assert(str.contains(applied, "\"status\":\"applied\"") && str.contains(applied, "\"approved_posts\":2"))
+    let live = call("get_page_text", "{\"if_tab\":0,\"limit\":850}")
+    assert(str.contains(live, "Input this result   1/2"))
+    assert(cell.WriteFrameStdio(b"done", 4).err == 0)
+    return 0
+}

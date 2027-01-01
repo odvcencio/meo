@@ -47,6 +47,22 @@ func datasetKey(name: str, mut out: []mut u8) -> usize {
     return n
 }
 
+// Legacy event handlers often address public form controls by ID.
+// Never displace a declared binding, even one set to undefined.
+func pageName(vm: &mut Runtime, doc: &Document, scope: usize, key: Value) -> Value {
+    let value = jsName(vm, scope, key)
+    if value.kind == JUndefined && vm.target > 0 && key.kind == JString && scopeFor(vm, scope, key) == 0 {
+        let name = rawValue(vm, key)
+        if name.len > 0 && name.as_str() != "undefined" {
+            let idx = FindById(doc, name)
+            if idx > 0 && connected(doc, idx) && !doc.nodes[idx as usize].privateInput && (formInput(doc, idx, true) || submitButton(doc, idx) || selectControl(doc, idx) || text.Equal(NodeTag(doc, idx), b"form")) {
+                return element(idx)
+            }
+        }
+    }
+    return value
+}
+
 func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     let idx = obj.n
     let node = &doc.nodes[idx as usize]
@@ -319,6 +335,39 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
             optionText(doc, idx)
         })
     }
+    if idx > 0 && node.kind == NODE_ELEM && !node.privateInput {
+        if key == "form" {
+            return element(formOwner(doc, idx))
+        }
+        if key == "checkValidity" || key == "reportValidity" || key == "setCustomValidity" {
+            return makeNative(vm, key.bytes())
+        }
+        if key == "willValidate" {
+            return boolean(willValidate(doc, idx))
+        }
+        if key == "required" {
+            return boolean(GetAttr(doc, idx, b"required").is_some())
+        }
+        if key == "min" || key == "max" || key == "step" || key == "pattern" {
+            return jsString(vm, GetAttr(doc, idx, key.bytes()) ?? b"")
+        }
+        if key == "validationMessage" || key == "validity" {
+            let failure = fieldFailure(doc, idx)
+            if key == "validationMessage" {
+                if failure == protocol.CustomError {
+                    return jsString(vm, doc.pool[node.validationOff as usize..(node.validationOff + node.validationLen) as usize])
+                }
+                return jsString(vm, protocol.ValidityMessage(failure).bytes())
+            }
+            let flags = allocObject(vm, JObject, 0)
+            putMember(vm, flags.n as usize, jsString(vm, b"valid"), boolean(failure == 0))
+            for i in 1..11 {
+                let prop = jsString(vm, protocol.ValidityName(i as u8).bytes())
+                putMember(vm, flags.n as usize, prop, boolean(failure == i as u8))
+            }
+            return flags
+        }
+    }
     if key == "checked" {
         return boolean(node.checked)
     }
@@ -343,6 +392,9 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
 }
 
 func attrWritable(name: str) -> bool {
+    if name == "required" || name == "min" || name == "max" || name == "step" || name == "pattern" || name == "minlength" || name == "maxlength" {
+        return true
+    }
     return name == "v-cloak" || name == "alt" || name == "width" || name == "height" || name == "lang" || name == "dir" || name == "for" || name == "autocomplete" || name == "spellcheck" || name == "role" || name == "tabindex" || name == "tabIndex" || name == "type" || name == "rel" || name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "selected" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
 }
 
@@ -384,6 +436,9 @@ func changeScriptAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove
         }
     } else if !attrWritable(name) && !(name == "target" && text.Equal(tag, b"a")) && !(name == "name" && doc.nodes[idx as usize].inertResource) {
         return false
+    }
+    if name == "value" {
+        doc.nodes[idx as usize].editedValue = false
     }
     if name == "disabled" {
         doc.nodes[idx as usize].disabled = !remove
@@ -703,7 +758,7 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
             return
         }
         ok = changeAttr(doc, obj.n, name, b"", !truth(value))
-    } else if name == "hidden" || name == "checked" || name == "disabled" {
+    } else if name == "hidden" || name == "checked" || name == "disabled" || name == "required" {
         if name == "checked" && truth(value) && toggleKind(doc, obj.n) == Radio {
             let peer = radioPeer(doc, obj.n)
             if peer > 0 {
@@ -1013,6 +1068,43 @@ func clientRect(vm: &mut Runtime, doc: &mut Document, idx: i32) -> Value {
 
 func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, args: []Value) -> Value {
     let vm = &mut st.vm
+    if idx > 0 && !doc.nodes[idx as usize].privateInput {
+        if method == "setCustomValidity" && args.len > 0 {
+            let message = jsText(vm, args[0])
+            var off: u32
+            var size: u32
+            if !poolAdd(doc, message, &mut off, &mut size) {
+                return jsFail(vm)
+            }
+            doc.nodes[idx as usize].validationOff = off
+            doc.nodes[idx as usize].validationLen = size
+            return Value.{  }
+        }
+        if method == "checkValidity" || method == "reportValidity" {
+            var invalid: i32
+            if text.Equal(NodeTag(doc, idx), b"form") {
+                invalid = formFailure(doc, idx).field
+            } else if fieldFailure(doc, idx) != 0 {
+                invalid = idx
+            }
+            if invalid != 0 {
+                // Nested checks must not undo preventDefault on the
+                // enclosing click or submit event.
+                let prevented = vm.prevented
+                let stopped = vm.stopped
+                let immediate = vm.immediate
+                let target = vm.target
+                let current = vm.current
+                let _event = fireEvent(st, doc, invalid, "invalid")
+                vm.prevented = prevented
+                vm.stopped = stopped
+                vm.immediate = immediate
+                vm.target = target
+                vm.current = current
+            }
+            return boolean(invalid == 0)
+        }
+    }
     if idx != 0 && doc.nodes[idx as usize].kind == NODE_DOC && method.starts_with("create") {
         return domCall(st, doc, 0, method, args)
     }

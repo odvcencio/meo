@@ -19,7 +19,11 @@ func run(name: str, args: []str, input: []u8, want: str) -> bool uses /proc:exec
         format(buf[..], "./{}", name) ?? ""
     }
     var n: usize
-    let status = proc.run(bin, args, input, output[..], &mut n, 90000)
+    let status = proc.run(bin, args, input, output[..], &mut n, if name == "journey" {
+        180000
+    } else {
+        90000
+    })
     if status.err != 0 || status.val != 0 || !str.contains(output[..n].as_str(), want) {
         // Preserve the last completed checkpoint without dumping agent replies.
         if name == "journey" && n > 0 && n <= output.len {
@@ -189,7 +193,14 @@ func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
 func reviewJourney(mode: str) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var args = ["--window", "--headless", "--review", "--desktop-web", "--allow-origin", "www.wikipedia.org", "--allow-origin", "en.wikipedia.org", "--allow-origin", "html.duckduckgo.com", "--allow-origin", "www.sqlite.org", "https://www.wikipedia.org/", "", "", "", ""]
     var base = 13usize
-    if mode == "--forecast" {
+    if mode == "--fractions" {
+        args[5] = "www.calculatorsoup.com"
+        args[6] = "--review-default"
+        args[7] = "https://www.calculatorsoup.com/calculators/math/fractions.php"
+        args[8] = "action=solve"
+        args[9] = args[7]
+        base = 10
+    } else if mode == "--forecast" {
         args[5] = "www.spc.noaa.gov"
         args[7] = "forecast.weather.gov"
         args[8] = "https://www.spc.noaa.gov/"
@@ -214,11 +225,15 @@ func reviewJourney(mode: str) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo, 
     }
     if mode == "--forecast" {
         previewForecast(args[base..base + extra])
+    } else if mode == "--fractions" {
+        checkInvalid(args[base..base + extra])
     }
     if !run("journey", args[..base + extra], b"", "MEO_JOURNEY_OK") {
         return 1
     }
-    if mode == "--forecast" {
+    if mode == "--fractions" {
+        println("MEO_FRACTIONS_OK")
+    } else if mode == "--forecast" {
         println("MEO_FORECAST_OK")
     } else if mode == "--redirects" {
         println("MEO_REDIRECTS_OK")
@@ -436,10 +451,10 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--web" {
             return web()
         }
-        if os.argv(1) == "--review" || os.argv(1) == "--redirects" || os.argv(1) == "--forecast" {
+        if os.argv(1) == "--review" || os.argv(1) == "--redirects" || os.argv(1) == "--forecast" || os.argv(1) == "--fractions" {
             return reviewJourney(os.argv(1))
         }
-        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--redirects|--forecast|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--redirects|--forecast|--fractions|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

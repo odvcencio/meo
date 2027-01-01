@@ -1,0 +1,135 @@
+pkg meo.engine
+
+import meo.protocol
+
+test "only an exact launcher constant on a self POST can accompany public fields" {
+    var doc: Document
+    let allowed = protocol.ParseDefault(b"mode=estimate")
+    assert(allowed.is_some() && protocol.ParseDefault(b"").is_none() && protocol.ParseDefault(b"mode=one&other=two").is_none())
+    assert(protocol.ParseDefault(b"name=").is_none() && protocol.ParseDefault(b"a=b=c").is_none())
+    let html = b"<form method=post><input name=qty value=2><input type=hidden name=mode value=estimate id=m><input name=token type=hidden value=omit><button id=b>Go</button></form>"
+    ParseWithDefault(&mut doc, html, allowed.val)
+    ApplyStyles(&mut doc)
+    let base = b"https://shop.example/quote"
+    let button = FindById(&doc, b"b")
+    let hidden = FindById(&doc, b"m")
+    assert(!str.contains(doc.pool[..doc.pool_len].as_str(), "estimate") && !str.contains(doc.pool[..doc.pool_len].as_str(), "omit"))
+    assert(GetAttr(&doc, hidden, b"value").is_none() && !replaceField(&mut doc, hidden, b"changed"))
+    var out: [1024]u8
+    var st: ScriptState
+    InitScript(&mut st)
+    let n = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    var offset: usize
+    assert(n > 0 && protocol.ReadField(out[..n], 1, &mut offset).is_some())
+    assert(out[offset + 1..n].as_str() == "qty=2&mode=estimate")
+    let direct = Submit(&mut st, &mut doc, button, false, base, out[..])
+    assert(!str.contains(out[..direct].as_str(), "estimate"))
+    assert(SetAttr(&mut doc, button, b"formaction", b"/elsewhere"))
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
+    ParseWithDefault(&mut doc, html, protocol.ParseDefault(b"mode=other").val)
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
+    ParseWithDefault(&mut doc, b"<form method=post><input type=hidden name=mode value=estimate><input type=hidden name=mode value=estimate><button id=b>Go</button></form>", allowed.val)
+    assert(doc.presetField < 0)
+    ParseHtml(&mut doc, html)
+    let normal = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    assert(normal > 0 && !str.contains(out[..normal].as_str(), "estimate"))
+}
+
+test "a submit listener may disable its button but cancellation survives nested validation" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form method=post><input name=q value=public><input name=go type=submit id=send value=Send></form>")
+    ApplyStyles(&mut doc)
+    var st: ScriptState
+    InitScript(&mut st)
+    let button = FindById(&doc, b"send")
+    assert(runClassic(&mut st, &mut doc, b"document.addEventListener('submit',e=>{if(e.submitter===send && send.form===e.target)send.disabled=true;});"))
+    var out: [1024]u8
+    let base = b"https://shop.example/"
+    let n = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    assert(n > 0 && doc.nodes[button as usize].disabled && str.contains(out[..n].as_str(), "q=public") && !str.contains(out[..n].as_str(), "go=Send"))
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
+    assert(runClassic(&mut st, &mut doc, b"document.querySelector('#send').disabled=false;document.querySelector('form').addEventListener('submit',e=>{e.preventDefault();const q=document.querySelector('input');q.setCustomValidity('bad');q.reportValidity();});"))
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
+}
+
+test "a blocked submission identifies the public control, keeps prior edits and retries before submit handlers" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<input form=f required id=zip name=zip pattern='[0-9]{5}'><form id=f method=post action='/estimate'><input type=password required><input type=hidden required><input disabled required><input readonly required><input id=n type=number name=qty min=1 max=5 step=2 required><button id=b>Go</button><button id=save formnovalidate>Save</button></form>")
+    ApplyStyles(&mut doc)
+    var st: ScriptState
+    InitScript(&mut st)
+    let button = FindById(&doc, b"b")
+    let zip = FindById(&doc, b"zip")
+    let qty = FindById(&doc, b"n")
+    let base = b"https://shop.example/"
+    var out: [4096]u8
+    assert(runClassic(&mut st, &mut doc, b"document.querySelector('form').addEventListener('submit',()=>document.querySelector('#b').title='sent');document.querySelector('#zip').addEventListener('invalid',e=>document.querySelector('#zip').title=e.type);"))
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
+    assert(doc.invalidField == zip && doc.invalidReason == protocol.MissingValue)
+    assert((GetAttr(&doc, zip, b"title") ?? b"").as_str() == "invalid" && GetAttr(&doc, button, b"title").is_none())
+    assert(replaceField(&mut doc, zip, b"100010") && fieldFailure(&doc, zip) == protocol.PatternMismatch)
+    assert(replaceField(&mut doc, zip, b"10001") && fieldFailure(&doc, zip) == 0)
+    assert(replaceField(&mut doc, qty, b"2"))
+    assert(SubmitInput(&mut st, &mut doc, qty, true, true, base, out[..]) == 0)
+    assert(doc.invalidField == qty && doc.invalidReason == protocol.StepMismatch)
+    assert(replaceField(&mut doc, qty, b"0") && fieldFailure(&doc, qty) == protocol.BelowMinimum)
+    assert(replaceField(&mut doc, qty, b"6") && fieldFailure(&doc, qty) == protocol.AboveMaximum)
+    assert(replaceField(&mut doc, qty, b"3") && fieldFailure(&doc, qty) == 0)
+    let n = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    assert(doc.invalidField == 0 && n > 0 && str.contains(out[..n].as_str(), "zip=10001&qty=3"))
+    assert((GetAttr(&doc, button, b"title") ?? b"").as_str() == "sent")
+    assert(replaceField(&mut doc, zip, b""))
+    assert(SubmitInput(&mut st, &mut doc, FindById(&doc, b"save"), false, true, base, out[..]) > 0)
+}
+
+test "validation uses civil dates, fractional steps, overnight ranges and UTF-16 lengths" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<input type=number value=0.5 id=x>")
+    ApplyStyles(&mut doc)
+    let x = FindById(&doc, b"x")
+    assert(replaceField(&mut doc, x, b"2.5") && fieldFailure(&doc, x) == 0)
+    assert(replaceField(&mut doc, x, b"2") && fieldFailure(&doc, x) == protocol.StepMismatch)
+    ParseHtml(&mut doc, b"<form><input type=date min='2028-02-28' step=2 id=date><input type=time min='21:00' max='06:00' id=time><input type=number step=.1 id=num><textarea minlength=2 maxlength=3 id=t></textarea><input type=email multiple id=m></form>")
+    ApplyStyles(&mut doc)
+    let date = FindById(&doc, b"date")
+    let time = FindById(&doc, b"time")
+    let number = FindById(&doc, b"num")
+    let area = FindById(&doc, b"t")
+    let email = FindById(&doc, b"m")
+    assert(replaceField(&mut doc, date, b"2027-02-29") && fieldFailure(&doc, date) == protocol.BadInput)
+    assert(replaceField(&mut doc, date, b"2028-02-29") && fieldFailure(&doc, date) == protocol.StepMismatch)
+    assert(replaceField(&mut doc, date, b"2028-03-01") && fieldFailure(&doc, date) == 0)
+    assert(replaceField(&mut doc, time, b"01:15") && fieldFailure(&doc, time) == 0)
+    assert(replaceField(&mut doc, time, b"11:15") && fieldFailure(&doc, time) != 0)
+    assert(replaceField(&mut doc, number, b"0.3") && fieldFailure(&doc, number) == 0)
+    assert(replaceField(&mut doc, number, b"3e") && fieldFailure(&doc, number) == protocol.BadInput)
+    assert(fieldNumber(b"week", b"2020-W53").is_some() && fieldNumber(b"week", b"2021-W53").is_none())
+    assert(fieldNumber(b"datetime-local", b"2028-02-29T23:59:12.125").is_some() && fieldNumber(b"month", b"2028-13").is_none())
+    assert(replaceField(&mut doc, area, b"a") && fieldFailure(&doc, area) == protocol.TooShort)
+    assert(replaceField(&mut doc, area, b"🐈") && fieldFailure(&doc, area) == 0)
+    assert(replaceField(&mut doc, area, b"🐈🐈") && fieldFailure(&doc, area) == protocol.TooLong)
+    assert(replaceField(&mut doc, email, b"a@example.org, b") && fieldFailure(&doc, email) == protocol.TypeMismatch)
+    assert(replaceField(&mut doc, email, b"a@example.org, b@example.org") && fieldFailure(&doc, email) == 0)
+}
+
+test "custom validation stays in the page and inspection returns only bounded reasons and constraints" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form id=f><input id=c name=code maxlength=8 value=opaque required><select required><option value='ok'>One</option></select><input type=radio required name=r><input type=radio checked name=r><button>Go</button></form>")
+    ApplyStyles(&mut doc)
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const c=document.querySelector('#c');c.setCustomValidity('site detail');if(c.willValidate && c.validity.customError && !c.validity.valid && !document.querySelector('#f').reportValidity())c.setAttribute('data-seen',c.validationMessage);"))
+    let field = FindById(&doc, b"c")
+    assert((GetAttr(&doc, field, b"data-seen") ?? b"").as_str() == "site detail")
+    var graph: AXGraph
+    BuildAXGraph(&doc, &mut graph)
+    var query: [8]u8
+    var out: [4096]u8
+    protocol.PutU32Le(query[..], 0, field as u32)
+    let n = inspectForm(&doc, &graph, b"https://shop.example/", query[..], out[..])
+    let info = out[..n].as_str()
+    assert(str.contains(info, "\"error\":\"customError\"") && str.contains(info, "\"maxlength\":\"8\""))
+    assert(!str.contains(info, "opaque") && !str.contains(info, "site detail"))
+    assert(runClassic(&mut st, &mut doc, b"c.setCustomValidity('');if(document.querySelector('form').checkValidity() && c.validity.valid)c.title='fixed';"))
+    assert((GetAttr(&doc, field, b"title") ?? b"").as_str() == "fixed")
+}

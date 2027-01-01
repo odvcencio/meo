@@ -200,6 +200,10 @@ func rxBranch(p: &mut RxProgram, depth: usize) -> usize {
 }
 
 func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result: &mut RxState) -> bool {
+    return rxSearch(some(st), p, src, start, result)
+}
+
+func rxSearch(st: ?&mut ScriptState, p: &RxProgram, src: []u8, start: usize, result: &mut RxState) -> bool {
     var pending: [128]RxState
     var fuel = 65536usize
     var offset = start
@@ -208,7 +212,7 @@ func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result
         state.marks[0] = (offset + 1) as u32
         var count: usize
         while state.pc != 0 {
-            if fuel == 0 || (fuel % 16 == 0 && !tick(st)) {
+            if fuel == 0 || (fuel % 16 == 0 && st.is_some() && !tick(st.val)) {
                 return false
             }
             fuel -= 1
@@ -282,7 +286,7 @@ func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result
                 return true
             }
         }
-        if offset == src.len {
+        if offset == src.len || st.is_none() {
             break
         }
         let _cp = stringPoint(src, &mut offset)

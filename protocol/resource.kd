@@ -22,6 +22,7 @@ const (
     ANONYMOUS_GET: u8 = 16
     REVIEW_GET: u8 = 17
     REVIEW_POST: u8 = 18
+    FORM_INVALID: u8 = 19
     CORS_BYTES: usize = 262144
     PAIR_BYTES: usize = 4105
     FORM_BYTES: usize = 8192

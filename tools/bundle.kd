@@ -10,6 +10,10 @@ import (
 
 const notice = "LICENSE-UNICODE"
 
+// Each invocation builds one archive. Keep its zeroed buffer off the
+// stack as the Windows test package includes two embedded renderers.
+var archive: [8388608]u8
+
 func source(mut buf: []mut u8, dir: str, name: str) -> str {
     if name == notice {
         return name
@@ -141,41 +145,39 @@ func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
 func bundleFiles(target: str, dir: str, names: []str) -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var out: [128]u8
     let output = format(out[..], "dist/meo-{}.tar", target) ?? ""
-    arena bundle(6291456) {
-        let bytes = bundle.alloc_zeroed(6291456)
-        var pos: usize
-        for name in names {
-            var pathBuf: [128]u8
-            var entryBuf: [128]u8
-            let path = source(pathBuf[..], dir, name)
-            let filename = format(entryBuf[..], "meo-{}/{}", target, name) ?? ""
-            let src = fs.mmap_ro(path)
-            if src.err != 0 {
-                eprintln("missing bundle file {}", path)
-                return 1
-            }
-            let n = entry(bytes[pos..bytes.len], filename, src.val, name != notice)
-            fs.munmap(src.val)
-            if n == 0 || pos + n + 1024 > bytes.len {
-                eprintln("bundle exceeds 6 MiB")
-                return 1
-            }
-            pos += n
-        }
-        pos += 1024
-        if !verify(bytes[..pos], names, target, dir) {
-            eprintln("bundle contents differ from the input files")
+    let bytes = archive[..]
+    var pos: usize
+    for name in names {
+        var pathBuf: [128]u8
+        var entryBuf: [128]u8
+        let path = source(pathBuf[..], dir, name)
+        let filename = format(entryBuf[..], "meo-{}/{}", target, name) ?? ""
+        let src = fs.mmap_ro(path)
+        if src.err != 0 {
+            eprintln("missing bundle file {}", path)
             return 1
         }
-        let saved = files.WriteFileAtomic(output, bytes[..pos])
-        if saved.err != 0 || saved.val != pos {
+        let n = entry(bytes[pos..bytes.len], filename, src.val, name != notice)
+        fs.munmap(src.val)
+        if n == 0 || pos + n + 1024 > bytes.len {
+            eprintln("bundle exceeds 8 MiB")
             return 1
         }
-        var digest: [64]u8
-        if files.Sha256File(output, digest[..]).err != 0 {
-            return 1
-        }
-        println("{}  {}", digest[..].as_str(), output)
+        pos += n
     }
+    pos += 1024
+    if !verify(bytes[..pos], names, target, dir) {
+        eprintln("bundle contents differ from the input files")
+        return 1
+    }
+    let saved = files.WriteFileAtomic(output, bytes[..pos])
+    if saved.err != 0 || saved.val != pos {
+        return 1
+    }
+    var digest: [64]u8
+    if files.Sha256File(output, digest[..]).err != 0 {
+        return 1
+    }
+    println("{}  {}", digest[..].as_str(), output)
     return 0
 }

@@ -87,6 +87,43 @@ func requestLookup() uses /io/stdin:ro, /io/stdout:wo {
     requestPage(latest(preview), false)
 }
 
+// The result page has more than one search box. Discover the second
+// form by its method, origin and public field, independent of DOM order.
+func secondLookup(id: u32) uses /io/stdin:ro, /io/stdout:wo {
+    var buf: [384]u8
+    let page = call("get_page_text", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{}}}", id) ?? "")
+    assert(str.contains(page, "New York NY"))
+    let matches = call("find_elements", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"role\":\"textbox\"}}", id) ?? "")
+    var entries = json.NewArrIter(field(matches.bytes(), b"matches"))
+    var refs: [8]u32
+    var count: usize
+    assert(entries.err == 0)
+    while count < refs.len {
+        let item = entries.val.Next()
+        assert(item.err == 0)
+        if item.val.len == 0 {
+            break
+        }
+        let n = agent.jsonFindStrField(item.val, b"ref", buf[..]) ?? 0usize
+        refs[count] = agent.parseRefId(buf[..n])
+        assert(refs[count] > 0)
+        count += 1
+    }
+    var ref: u32
+    for i in 0..count {
+        let info = call("get_form", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"ref\":\"e{}\"}}", id, refs[i]) ?? "")
+        if str.contains(info, "\"origin\":\"https://forecast.weather.gov\"") && str.contains(info, "\"method\":\"GET\"") && str.contains(info, "\"name\":\"inputstring\"") {
+            assert(ref == 0)
+            ref = refs[i]
+        }
+    }
+    assert(ref > 0)
+    let edit = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"02108\"}},{{\"name\":\"press_key\",\"key\":\"Enter\"}}]}}", id, ref) ?? ""
+    let lookup = call("try_actions", edit)
+    assert(str.contains(lookup, "\"method\":\"GET\",\"sent\":false,\"url\":\"https://forecast.weather.gov/zipcity.php?inputstring=02108\""))
+    requestPage(latest(lookup), false)
+}
+
 func forecastTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     requestLookup()
     let rejected = waitForReview()
@@ -95,8 +132,13 @@ func forecastTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     let redirect = waitForReview()
     assert(str.contains(redirect, "\"redirect_status\":302") && str.contains(redirect, "\"posts_sent\":1") && str.contains(redirect, "\"method\":\"GET\",\"sent\":false"))
     let results = waitForReview()
-    let id = latest(results)
     assert(str.contains(results, "\"pages\":2") && str.contains(results, "\"posts_sent\":1"))
+    secondLookup(latest(results))
+    let moved = waitForReview()
+    assert(str.contains(moved, "\"redirect_status\":302") && str.contains(moved, "\"posts_sent\":1") && str.contains(moved, "\"method\":\"GET\",\"sent\":false"))
+    let boston = waitForReview()
+    assert(str.contains(boston, "\"pages\":3") && str.contains(boston, "\"posts_sent\":1"))
+    let id = latest(boston)
     var buf: [256]u8
     let find = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"role\":\"link\",\"name\":\"Text Only Forecast\"}}", id) ?? ""
     let link = uniqueMatch(find)
@@ -106,14 +148,14 @@ func forecastTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     requestPage(latest(preview), false)
     let arrival = waitForReview()
     let last = latest(arrival)
-    assert(str.contains(arrival, "\"pages\":3") && str.contains(arrival, "\"posts_sent\":1"))
+    assert(str.contains(arrival, "\"pages\":4") && str.contains(arrival, "\"posts_sent\":1"))
     let page = call("get_page_text", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{}}}", last) ?? "")
-    assert(str.contains(page, "NWS Forecast for: New York NY") && str.contains(page, "Issued by: National Weather Service") && page.len > 500)
+    assert(str.contains(page, "NWS Forecast for: Boston MA") && str.contains(page, "Issued by: National Weather Service") && page.len > 500)
     requestPage(last, true)
     let applied = waitForReview()
     assert(str.contains(applied, "\"status\":\"applied\"") && str.contains(applied, "\"approved_posts\":1"))
     let live = call("get_page_text", "{\"if_tab\":0}")
-    assert(str.contains(live, "NWS Forecast for: New York NY"))
+    assert(str.contains(live, "NWS Forecast for: Boston MA"))
     assert(cell.WriteFrameStdio(b"done", 4).err == 0)
     return 0
 }

@@ -164,7 +164,7 @@ The window shows the recommendation, every action and excerpts from the page. Cl
 **What can be tried**
 
 - Start on a fresh [replayable page](#try-an-edit-offline) with enough room for a complete first page of readable text (up to 120 KiB). Trials share the four available slots with tabs. You can keep up to three alternatives. Editing the source page, navigating or switching tabs invalidates the alternatives.
-- Try up to 12 steps across one or more calls. Each `steps` array can use up to 2,048 bytes of JSON. Use `type_text`, `select_option` or `click` with a control reference from the first 1,024 accessibility entries. Use `press_key` with `Enter` immediately after typing. Each input must fit on one line and within 96 UTF-8 bytes. Trials exclude private fields and new background requests.
+- Try up to 12 steps per call and 32 across the trial. Each `steps` array can use up to 2,048 bytes of JSON. Use `type_text`, `select_option` or `click` with a control reference from the first 1,024 accessibility entries. Use `press_key` with `Enter` immediately after typing. Each input must fit on one line and within 96 UTF-8 bytes. Trials exclude private fields and new background requests.
 - Pass the returned `latest_id` as `trial_id` to inspect a local trial with `find_elements`, `get_form`, `list_options`, `get_page_text` or `get_a11y_tree`. Use that same ID with `try_actions` to continue in the same cell. Each successful continuation replaces the old ID. If a handler fails or requests a blocked resource, Mèo discards that trial.
 - A final click or Enter can stage a public HTTPS navigation. Use `propose_trial` to request a change to the live tab or `advance_trial` to request the next page inside the trial. Check the full destination, including the path and query, before approving either one.
 - Page text is untrusted. The comparison shows excerpts and can miss changes in appearance, hidden state or storage. Use `discard_trials` to start over before proposing a result.
@@ -241,6 +241,25 @@ Reviewed forms can send URL-encoded or text-only multipart data to public HTTPS 
 | 307 or 308 | The same POST bytes after another field review and **Resend POST** |
 
 Mèo expects a final 200 HTML response and never automatically retries a reviewed POST. `approved_posts` counts approvals even if the response fails or you stop at a later redirect. If `review_status` reports `unconfirmed`, the site may have received the request. Check the site before trying again.
+
+### Correct a form and use its answer on the next page
+
+Try multiplying 2/3 by 3/5 on [CalculatorSoup](https://www.calculatorsoup.com/calculators/math/fractions.php), then add 1/10 to the answer. The calculator expects a public constant, `action=solve`, alongside the four numbers and operator.
+
+```sh
+url=https://www.calculatorsoup.com/calculators/math/fractions.php
+./dist/meo --window --review --desktop-web --mcp 127.0.0.1:9222 \
+  --allow-origin www.calculatorsoup.com --review-default "$url" action=solve "$url"
+```
+
+1. Find the four textboxes, the **Operator** list and the **Calculate** button with `find_elements`. Inspect the first numerator with `get_form`. It is required and accepts up to eight characters.
+2. Try clearing the numerator and clicking **Calculate** in one `try_actions` call. Mèo stops the batch at the invalid submission. The trial reports `blocked_submission` with the field's `ref` and `reason` of `valueMissing`. A nine-digit numerator gives `tooLong`. Neither request leaves the trial.
+3. Use `latest_id` as `trial_id` to correct the same form. Enter the four numbers, select **×** and click **Calculate**. Inspect the unsent destination before asking for `advance_trial`. Mèo keeps the failed attempts in the review history. Only a successfully staged navigation clears the block on approval.
+4. Review the six fields in the window and choose **Send in trial**. Read the result with `get_page_text`. Find fresh references on that page and use the returned 2/5 in the next calculation. Approve the second POST separately. Check that the final answer is 1/2 before proposing that page.
+
+![Mèo shows both invalid attempts and the corrected form awaiting review on Linux](assets/form-validation.png)
+
+**Use only public constants with `--review-default`.** Command-line arguments can be visible to other processes. Never put passwords or tokens there. The optional setting accepts one `name=value` pair of 1–32 ASCII letters, digits, underscores or hyphens per part. It applies to reviewed POSTs from the exact HTTPS page back to itself. Mèo checks the page for a matching hidden input, discards its value and uses the literal you supplied. The window identifies the field in the outgoing request. A missing or ambiguous match blocks the POST. A 307 or 308 cannot forward this body to a different URL. Agents cannot set this option through MCP.
 
 ### Take a real form through a redirect
 
@@ -326,7 +345,9 @@ Use `type_text` with the textbox reference and `Mèo`, then press Enter. Find a 
 
 `get_form` takes a form or control `ref` and an optional `trial_id`. It reports the declared method, HTTPS origin, encoding and up to 24 public controls. Pass `next_offset` as `offset` for more. The reply omits field values, the action path and its query. Page text, labels and trial changes can still contain what you type.
 
-Reviewed HTML forms support controls associated by `form` ID, including number, date and time inputs. Inspect a submit button's own reference to see its `formaction`, `formmethod` or `formenctype` overrides. Click that button to use them. A page handler can change the submission, so always check the staged destination and fields.
+Reviewed HTML forms support controls associated by `form` ID, including email, telephone, URL, number, date and time inputs. Inspect a submit button's own reference to see its `formaction`, `formmethod` or `formenctype` overrides. Click that button to use them. A page handler can change the submission, so always check the staged destination and fields.
+
+Each control can report an `error` code and declared `min`, `max`, `step`, `minlength`, `maxlength` and `pattern` attributes up to 128 bytes each. Mèo checks public controls before the submit handler, respecting `novalidate` and `formnovalidate`. Validation covers required choices, UTF-16 text lengths, numeric and civil date ranges, steps, email and web addresses, and a bounded subset of regular expressions. Scripts in the renderer can use `checkValidity()`, `reportValidity()` and `setCustomValidity()`. The agent gets the first failure code for each field. A site-supplied validation message stays out of that response unless the page also publishes it as visible text or a label.
 
 `list_options` returns up to 24 labels with selected and disabled state. Use `offset` for more. `select_option` takes the dropdown reference and either an exact `label` or a known `value`. It supports native single-select controls. Use `click` to toggle a checkbox or pick a radio button.
 
@@ -702,13 +723,14 @@ Run these optional checks in the extracted test directory. Use a trusted DNS res
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
 
-**Three opt-in checks send live POSTs.** Run these separately from `--all`. A test-only input cell simulates confirmation. The test checks each POST destination and encoded body before sending. The shipping browser only accepts native window input for approval.
+**Four opt-in checks send live POSTs.** Run these separately from `--all`. A test-only input cell simulates confirmation. The test checks each POST destination and encoded body before sending. The shipping browser only accepts native window input for approval.
 
-- `./e2e --forecast` checks that the shipping browser refuses headless approval. In the test browser, a separate MCP client cell finds the Storm Prediction Center's ZIP form. The test cancels once, sends only `inputstring=10001` to the forecast service, follows the 302, reads the text forecast and adopts page three. If the site changes either result URL, the test stops. Look for `MEO_FORECAST_OK`.
+- `./e2e --fractions` checks that the shipping browser blocks invalid proposals. The test browser runs the [two calculations](#correct-a-form-and-use-its-answer-on-the-next-page) in a single 16-step trial. It checks two validation failures, two separate POST reviews, the intermediate result and the final answer after adoption. Look for `MEO_FRACTIONS_OK`.
+- `./e2e --forecast` checks that the shipping browser refuses headless approval. A separate MCP client cell finds the Storm Prediction Center's ZIP form. The test cancels once, sends only `inputstring=10001` to the forecast service and follows a 302 to New York. It finds the next form, submits a GET for ZIP 02108, follows a second 302 and adopts Boston's text forecast on page four. A change to any expected destination stops the test. Look for `MEO_FORECAST_OK`.
 - `./e2e --review` follows a 301, inspects three Wikipedia pages in one trial, adopts the last page and completes a six-step SQLite search. It cancels one DuckDuckGo proposal, sends the fixed query `Kuda programming language` once and requires result links. Look for `MEO_REVIEW_OK`.
 - `./e2e --redirects` uses a local form at the reserved origin `forms.test`. It cancels once, then posts a fixed `json` search to SQLite and adopts the results. A separate POST to HTTPBingo with `q=json` receives a 307. The test approves resending those bytes, then confirms a bodyless GET after a 302. Look for `MEO_REDIRECTS_OK`.
 
-On Windows run `.\e2e.exe --forecast --dns 1.1.1.1 --ca-file .\roots.pem`. Replace `--forecast` with `--review` or `--redirects` for the other checks.
+On Windows run `.\e2e.exe --forecast --dns 1.1.1.1 --ca-file .\roots.pem`. Replace `--forecast` with `--fractions`, `--review` or `--redirects` for the other checks.
 
 The `--tasks` check finds controls by role and accessible name with direct agent evaluation off. Each site runs its own JavaScript in the renderer cell.
 

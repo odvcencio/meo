@@ -12,6 +12,10 @@ import (
 
 var postOrigin: str
 
+var defaultPage: str
+
+var publicDefault: protocol.FormDefault
+
 const (
     MAX_IPC: usize = 524288
     VIEW_H: i32 = 640i32
@@ -77,6 +81,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --vue-preview             Enable the native Vue editor and load the pinned Vue runtime from jsDelivr")
             println("  --allow-cors FROM TO      Permit anonymous JSON GETs and simple POSTs between these HTTPS origins")
             println("  --allow-post-origin URL   Permit agent form submissions to this HTTPS origin")
+            println("  --review-default URL K=V  Match one public constant for a reviewed POST back to this exact page")
             println("  --allow-mutate            Permit agent input, scrolling and tab controls")
             println("  --script-stats            Show renderer script counts after navigation")
             println("  --allow-script            Permit agent script evaluation")
@@ -191,6 +196,16 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             if !protocol.ClientOrigin(postOrigin.bytes(), postOrigin.bytes()) {
                 return 2
             }
+        } else if a == "--review-default" && i + 2 < os.argc() {
+            let page = os.argv(i + 1)
+            let pair = protocol.ParseDefault(os.argv(i + 2).bytes())
+            var parts: protocol.UrlParts
+            if defaultPage.len != 0 || pair.is_none() || !page.starts_with("https://") || !protocol.ParseUrl(page.bytes(), &mut parts) || str.contains(page, "#") {
+                return 2
+            }
+            defaultPage = page
+            publicDefault = pair.val
+            i += 2
         } else if a == "--review" {
             desk.review.enabled = true
             desk.review.status = "idle"
@@ -215,6 +230,10 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             url = a
         }
         i += 1
+    }
+    if defaultPage.len > 0 && !desk.review.enabled {
+        eprintln("meo: --review-default requires --review")
+        return 2
     }
     if desk.review.enabled {
         // Flag order never grants the agent an alternative live input path.

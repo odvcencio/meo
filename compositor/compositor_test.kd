@@ -86,6 +86,21 @@ test "a destination that no longer fits cannot be approved" {
     assert(!ReadyToApply(&b.review) && reviewClick(&mut b) != APPROVE)
 }
 
+test "an invalid alternate cannot be selected or approved" {
+    var b: Browser
+    b.review.pending = true
+    b.review.count = 2
+    b.review.trials[1].invalidField = 12
+    b.mx = 125
+    b.my = 365
+    assert(reviewClick(&mut b) == REDRAW && b.review.selected == 0)
+    b.review.selected = 1
+    b.review.confirming = true
+    b.mx = 890
+    b.my = 675
+    assert(!ReadyToApply(&b.review) && reviewClick(&mut b) != APPROVE)
+}
+
 test "native POST approval requires seeing the last step and last field" {
     var b: Browser
     b.review.pending = true

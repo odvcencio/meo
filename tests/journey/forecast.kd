@@ -12,7 +12,11 @@ const forecastSource = "https://www.spc.noaa.gov/"
 
 const forecastMap = "https://forecast.weather.gov/MapClick.php?CityName=New+York&state=NY&site=OKX&lat=40.7198&lon=-73.993"
 
-const forecastText = "https://forecast.weather.gov/MapClick.php?lat=40.7198&lon=-73.993&unit=0&lg=english&FcstType=text&TextType=1"
+const forecastLookup = "https://forecast.weather.gov/zipcity.php?inputstring=02108"
+
+const bostonMap = "https://forecast.weather.gov/MapClick.php?CityName=Boston&state=MA&site=BOX&lat=42.3583&lon=-71.0603"
+
+const forecastText = "https://forecast.weather.gov/MapClick.php?lat=42.3583&lon=-71.0603&unit=0&lg=english&FcstType=text&TextType=1"
 
 var taskClient: cell.CellHandle
 
@@ -24,12 +28,18 @@ func runClient(origin: &mut cell.CellHandle, first: bool, last: bool) uses /fact
     policy.allow_origins[0] = "www.spc.noaa.gov"
     policy.allow_origins[1] = "forecast.weather.gov"
     policy.allow_origin_count = 2
+    if fractionWeb {
+        policy.allow_origins[0] = "www.calculatorsoup.com"
+        policy.allow_origin_count = 1
+    }
     var broker: cell.CellHandle
     var url: [2048]u8
     var length = text.Put(url[..], 0, compositor.Current(&desk))
     var dirty = false
     var msg: [1024]u8
-    msg[0] = if first {
+    msg[0] = if first && fractionWeb {
+        65u8
+    } else if first {
         64u8
     } else {
         1u8
@@ -50,22 +60,56 @@ func runClient(origin: &mut cell.CellHandle, first: bool, last: bool) uses /fact
     assert(false, "too many calls between reviews")
 }
 
-// Pin every synthetic approval to this one read-only lookup and its two
-// known result URLs. Any change at the site stops the test before sending.
+// Pin each synthetic approval to a known read-only lookup or result URL.
 func checkDestination() {
     let r = &desk.review
     assert(compositor.ReadyToApply(r) && r.count == 1 && r.selected == 0)
     let t = &r.trials[0]
     let url = t.url[..t.urlLen].as_str()
+    if fractionWeb {
+        assert(t.page[..t.pageLen].as_str() == fractions && t.redirect == 0 && t.posts == r.approvedPosts)
+        if r.advancing {
+            assert(fixedSearch(t) && t.presetRow == 6)
+        } else {
+            assert(t.urlLen == 0 && t.pages == 2 && t.posts == 2 && t.count == 16)
+        }
+        return
+    }
     if t.post.size != 0 {
         assert(r.advancing && r.approvedPosts == 0 && fixedSearch(t))
     } else if t.redirect != 0 {
-        assert(r.advancing && t.redirect == 302 && t.posts == 1 && url == forecastMap)
+        assert(r.advancing && t.redirect == 302 && t.posts == 1 && ((t.pages == 0 && url == forecastMap) || (t.pages == 1 && url == bostonMap)))
+    } else if r.advancing && t.pages == 1 {
+        assert(t.page[..t.pageLen].as_str() == forecastMap && t.posts == 1 && url == forecastLookup)
     } else if r.advancing {
-        assert(t.page[..t.pageLen].as_str() == forecastMap && t.posts == 1 && url == forecastText)
+        assert(t.page[..t.pageLen].as_str() == bostonMap && t.pages == 2 && t.posts == 1 && url == forecastText)
     } else {
-        assert(t.urlLen == 0 && t.pages == 2 && t.posts == 1 && t.page[..t.pageLen].as_str() == forecastText)
+        assert(t.urlLen == 0 && t.pages == 3 && t.posts == 1 && t.page[..t.pageLen].as_str() == forecastText)
     }
+}
+
+func fractionStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo, /fs:ro, /proc:exec {
+    let r = &desk.review
+    let t = &r.trials[0]
+    println("Fractions {} review={} approved_posts={}", name, r.status, r.approvedPosts)
+    assert(desk.count == 1 && desk.active == 0 && compositor.Current(&desk).as_str() == fractions)
+    if name == "fields" {
+        checkDestination()
+    } else {
+        if name == "adopt" || name == "add" {
+            assert(r.status == "exploring" && t.posts == t.pages && t.urlLen == 0 && matchesInitial(origin))
+        } else if name == "result" {
+            assert(r.status == "applied" && r.approvedPosts == 2)
+        }
+        runClient(origin, name == "calculate", name == "result")
+        if name == "result" {
+            complete = true
+            println("PASS MCP client repaired two validation errors, used 2/5 in a second form and adopted 1/2 after two separate POST approvals")
+        } else {
+            assert(r.pending && !r.confirming && r.advancing == (name != "adopt"))
+        }
+    }
+    frame()
 }
 
 func forecastStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /io/stdout:wo, /fs:ro, /proc:exec {
@@ -78,7 +122,7 @@ func forecastStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /
         assert(r.status == "applied" && r.approvedPosts == 1 && url == forecastText)
         runClient(origin, false, true)
         frame()
-        println("PASS MCP client read New York forecast on page 3 after one POST and a bodyless 302 follow-up")
+        println("PASS MCP client read New York, submitted the next form and adopted Boston on page 4 after one POST and two 302 redirects")
         complete = true
         return
     }
@@ -91,9 +135,9 @@ func forecastStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /
     } else {
         if name == "retry" {
             assert(r.status == "rejected" && r.count == 0 && r.approvedPosts == 0)
-        } else if name == "location" {
+        } else if name == "location" || name == "again" {
             assert(r.status == "redirect" && !r.confirming && t.redirect == 302 && t.post.size == 0 && t.posts == 1)
-        } else if name == "follow" || name == "adopt" {
+        } else if name == "follow" || name == "text-link" || name == "adopt" {
             assert(r.status == "exploring" && t.posts == 1 && t.urlLen == 0 && matchesInitial(origin))
         }
         runClient(origin, name == "request", false)

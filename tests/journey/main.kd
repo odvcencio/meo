@@ -23,6 +23,10 @@ var redirectWeb: bool
 
 var forecastWeb: bool
 
+var fractionWeb: bool
+
+const fractions = "https://www.calculatorsoup.com/calculators/math/fractions.php"
+
 const postTarget = "https://httpbingo.org/redirect-to?url=/redirect-to%3Furl%3D/html&status_code=307"
 
 var complete: bool
@@ -132,6 +136,12 @@ func fixedSearch(t: &agent.Trial) -> bool {
         return false
     }
     let body = t.post.wire[1..t.post.size].as_str()
+    if fractionWeb {
+        if t.page[..t.pageLen].as_str() != fractions || t.crossOrigin || t.redirect != 0 || url != fractions || t.pages != t.posts {
+            return false
+        }
+        return (t.posts == 0 && t.count == 10 && body == "n_1=2&d_1=3&operator=multiply&n_2=3&d_2=5&action=solve") || (t.posts == 1 && t.count == 16 && body == "n_1=2&d_1=5&operator=add&n_2=1&d_2=10&action=solve")
+    }
     if forecastWeb {
         return t.page[..t.pageLen].as_str() == forecastSource && t.crossOrigin && t.redirect == 0 && t.posts == 0 && url == "https://forecast.weather.gov/zipcity.php" && body == "inputstring=10001"
     }
@@ -458,7 +468,9 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
         releaseInput = false
         return compositor.WindowAction(&mut desk, ev)
     }
-    let base = if forecastWeb {
+    let base = if fractionWeb {
+        248usize
+    } else if forecastWeb {
         240usize
     } else if redirectWeb {
         224usize
@@ -476,8 +488,12 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     assert(read.err == 0 && read.val > 0)
     step += 1
     let name = buf[..read.val].as_str()
-    if forecastWeb && name != "continue" && name != "confirm" && name != "escape" {
-        forecastStep(origin, name)
+    if (forecastWeb || fractionWeb) && name != "continue" && name != "confirm" && name != "escape" {
+        if fractionWeb {
+            fractionStep(origin, name)
+        } else {
+            forecastStep(origin, name)
+        }
         return if complete {
             compositor.QUIT
         } else {
@@ -526,7 +542,7 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     } else if name == "continue" {
         click(ev, 1100, 675)
     } else if name == "confirm" {
-        if forecastWeb {
+        if forecastWeb || fractionWeb {
             checkDestination()
         }
         if desk.review.pending && desk.review.trials[desk.review.selected].post.size != 0 {
@@ -575,6 +591,7 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     reviewWeb = os.argc() > 4 && os.argv(3) == "--review" && os.argv(4) == "--desktop-web"
     redirectWeb = reviewWeb && os.argv(6) == "forms.test"
     forecastWeb = reviewWeb && os.argv(6) == "www.spc.noaa.gov"
+    fractionWeb = reviewWeb && os.argv(6) == "www.calculatorsoup.com"
     guard (os.argc() == 4 && os.argv(3) == "--review" || online || reviewWeb) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
         eprintln("usage: journey --window --headless --review")
         return 2
@@ -591,7 +608,7 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     assert(child.err == 0)
     actor = child.val
     defer cell.Close(&mut actor)
-    if forecastWeb {
+    if forecastWeb || fractionWeb {
         let client = if portable() {
             cell.SpawnPinned(cfg, @embed_bytes("actor"))
         } else {
@@ -607,8 +624,11 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     let reviewed = ["other-site.png", "moved.png", "next-page.png", "english.png", "last-steps.png", "submission.png", "receipt.png"]
     let redirects = ["cross-fields.png", "remote-results.png", "redirected.png", "resend.png", "body-dropped.png", "after-redirect.png"]
     let sites = ["iana.png", "root.png", "news.png", "thread.png", "collapsed.png", "search.png", "results.png"]
-    let forecast = ["forecast-source.png", "forecast-fields.png", "forecast-redirect.png", "forecast-link.png", "forecast-review.png", "forecast-result.png"]
-    let names = if forecastWeb {
+    let forecast = ["forecast-source.png", "forecast-fields.png", "forecast-redirect.png", "forecast-second.png", "forecast-boston.png", "forecast-link.png", "forecast-review.png", "forecast-result.png"]
+    let calculation = ["fractions-repair.png", "fractions-fields.png", "fractions-add.png", "fractions-second.png", "fractions-review.png", "fractions-result.png"]
+    let names = if fractionWeb {
+        calculation[..]
+    } else if forecastWeb {
         forecast[..]
     } else if redirectWeb {
         redirects[..]

@@ -31,7 +31,11 @@ func editValue(doc: &mut Document, idx: i32, value: []u8) -> bool {
         }
         doc.edit.target = idx
     }
-    return SetAttr(doc, idx, b"value", value)
+    if !SetAttr(doc, idx, b"value", value) {
+        return false
+    }
+    doc.nodes[idx as usize].editedValue = true
+    return true
 }
 
 func replaceField(doc: &mut Document, idx: i32, value: []u8) -> bool {

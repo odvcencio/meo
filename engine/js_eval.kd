@@ -803,7 +803,7 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
         return node.token
     }
     if node.op == Variable {
-        return jsName(vm, scope, node.token)
+        return pageName(vm, doc, scope, node.token)
     }
     if node.op == Lambda || node.op == AsyncLambda {
         return functionValue(vm, index, scope)

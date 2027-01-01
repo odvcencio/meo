@@ -1198,6 +1198,8 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                     9i32
                 } else if name == "load" {
                     10i32
+                } else if name == "invalid" {
+                    11i32
                 } else {
                     0i32
                 }
@@ -1222,7 +1224,7 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                 }
             }
         }
-        if name == "blur" || name == "focus" {
+        if name == "blur" || name == "focus" || name == "invalid" {
             break
         }
         node = doc.nodes[node as usize].parent

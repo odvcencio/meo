@@ -58,6 +58,14 @@ func (r: &FormRoute) owns(doc: &Document, idx: i32) -> bool {
     return formOwner(doc, idx) == r.form
 }
 
+func associatedId(doc: &Document, form: i32) -> []u8 {
+    let id = GetAttr(doc, form, b"id") ?? b""
+    if id.len > 0 && FindById(doc, id) == form {
+        return id
+    }
+    return b""
+}
+
 func formRoute(doc: &Document, form: i32, target: i32, review: bool) -> ?FormRoute {
     let managed = GetAttr(doc, form, b"data-shimu-managed").is_some()
     let reviewed = review && !managed
@@ -69,10 +77,7 @@ func formRoute(doc: &Document, form: i32, target: i32, review: bool) -> ?FormRou
     }
     var route = FormRoute.{ form: form, managed: managed, reviewed: reviewed }
     if reviewed {
-        let id = GetAttr(doc, form, b"id") ?? b""
-        if id.len > 0 && FindById(doc, id) == form {
-            route.associated = id
-        }
+        route.associated = associatedId(doc, form)
     }
     let verb = method ?? (GetAttr(doc, form, b"method") ?? (if managed {
         b"post"
@@ -120,7 +125,7 @@ func formInput(doc: &Document, idx: i32, reviewed: bool) -> bool {
     if protocol.eqAsciiCI(kind, b"text") || protocol.eqAsciiCI(kind, b"search") {
         return true
     }
-    return reviewed && (protocol.eqAsciiCI(kind, b"number") || protocol.eqAsciiCI(kind, b"date") || protocol.eqAsciiCI(kind, b"time") || protocol.eqAsciiCI(kind, b"datetime-local") || protocol.eqAsciiCI(kind, b"month") || protocol.eqAsciiCI(kind, b"week"))
+    return reviewed && (protocol.eqAsciiCI(kind, b"number") || protocol.eqAsciiCI(kind, b"date") || protocol.eqAsciiCI(kind, b"time") || protocol.eqAsciiCI(kind, b"datetime-local") || protocol.eqAsciiCI(kind, b"month") || protocol.eqAsciiCI(kind, b"week") || protocol.eqAsciiCI(kind, b"email") || protocol.eqAsciiCI(kind, b"url") || protocol.eqAsciiCI(kind, b"tel"))
 }
 
 // Inspection and reviewed serialization use the same control set. A field
@@ -151,6 +156,8 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
 }
 
 func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, review: bool, base: []u8, mut out: []mut u8) -> usize {
+    doc.invalidField = 0
+    doc.invalidReason = 0
     if st.vm.prevented || target <= 0 || base.len == 0 || doc.nodes[target as usize].disabled {
         return 0
     }
@@ -161,11 +168,30 @@ func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: b
     if form < 0 || !connected(doc, form) || (GetAttr(doc, target, b"form").is_some() && (!review || GetAttr(doc, form, b"data-shimu-managed").is_some())) {
         return 0
     }
-    if !fireEvent(st, doc, form, "submit") || st.vm.prevented {
+    if !skipValidation(doc, form, target) {
+        let invalid = formFailure(doc, form)
+        if invalid.field != 0 {
+            let _event = fireEvent(st, doc, invalid.field, "invalid")
+            doc.invalidField = invalid.field
+            doc.invalidReason = invalid.code
+            return 0
+        }
+    }
+    let button = submitButton(doc, target) && publicControl(doc, target)
+    if button {
+        st.vm.submitter = target
+    }
+    let delivered = fireEvent(st, doc, form, "submit")
+    st.vm.submitter = 0
+    if !delivered || st.vm.prevented {
         return 0
     }
     let route = formRoute(doc, form, target, review)
-    if route.is_none() || !route.val.owns(doc, target) || !connected(doc, form) || doc.nodes[target as usize].disabled {
+    // Disabling the submitter in a submit handler prevents a second
+    // click. Omit the disabled field from this request, keep the review.
+    let disabled = doc.nodes[target as usize].disabled
+    let busy = review && button && disabled && GetAttr(doc, form, b"data-shimu-managed").is_none() && connected(doc, target) && formOwner(doc, target) == form && submitButton(doc, target)
+    if route.is_none() || !connected(doc, form) || (!busy && (!route.val.owns(doc, target) || disabled)) {
         if GetAttr(doc, form, b"data-shimu-managed").is_some() {
             finishManaged(doc, form, false)
         }
@@ -181,6 +207,9 @@ func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: b
         return 1
     }
     if route.val.post {
+        if route.val.reviewed && doc.preset.size != 0 && (!text.Equal(base, url[..size]) || doc.presetField <= 0 || !connected(doc, doc.presetField) || formOwner(doc, doc.presetField) != form) {
+            return 0
+        }
         let sent = if size > 0 {
             encodePost(st, doc, &route.val, target, url[..size], out)
         } else {
@@ -255,16 +284,23 @@ func encodeFields(doc: &Document, route: &FormRoute, target: i32, mut out: []mut
     for i in 1..doc.node_count {
         let idx = i as i32
         let node = &doc.nodes[i]
-        if node.kind != NODE_ELEM || node.disabled || node.privateInput {
+        let preset = route.reviewed && route.post && idx == doc.presetField
+        if node.kind != NODE_ELEM || (!preset && (node.disabled || node.privateInput)) {
             continue
         }
-        let key = GetAttr(doc, idx, b"name") ?? b""
-        if key.len == 0 || !route.owns(doc, idx) {
+        let key = if preset {
+            doc.preset.key()
+        } else {
+            GetAttr(doc, idx, b"name") ?? b""
+        }
+        if key.len == 0 || (!preset && !route.owns(doc, idx)) {
             continue
         }
         var value: []u8 = b""
         var area: [2049]u8
-        if text.Equal(NodeTag(doc, idx), b"textarea") {
+        if preset {
+            value = doc.preset.value()
+        } else if text.Equal(NodeTag(doc, idx), b"textarea") {
             let size = CollectText(doc, idx, area[..], 0)
             if size == area.len {
                 return 0

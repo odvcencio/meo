@@ -1,0 +1,345 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.math
+    std.text
+    std.time
+)
+
+struct FormFailure {
+    field: i32,
+    code: u8,
+}
+
+func skipValidation(doc: &Document, form: i32, target: i32) -> bool {
+    return GetAttr(doc, form, b"novalidate").is_some() || (submitButton(doc, target) && GetAttr(doc, target, b"formnovalidate").is_some())
+}
+
+func willValidate(doc: &Document, idx: i32) -> bool {
+    return publicControl(doc, idx) && !submitButton(doc, idx) && GetAttr(doc, idx, b"readonly").is_none()
+}
+
+func formFailure(doc: &Document, form: i32) -> FormFailure {
+    let owner = FormRoute.{ form: form, reviewed: true, associated: associatedId(doc, form) }
+    for i in 1..doc.node_count {
+        let idx = i as i32
+        if doc.nodes[i].kind != NODE_ELEM || !owner.owns(doc, idx) {
+            continue
+        }
+        let code = fieldFailure(doc, idx)
+        if code != 0 {
+            return FormFailure.{ field: idx, code: code }
+        }
+    }
+    return FormFailure.{  }
+}
+
+func fieldFailure(doc: &Document, idx: i32) -> u8 {
+    if !willValidate(doc, idx) {
+        return 0
+    }
+    let node = &doc.nodes[idx as usize]
+    if node.validationLen > 0 {
+        return protocol.CustomError
+    }
+    let required = GetAttr(doc, idx, b"required").is_some()
+    let toggle = toggleKind(doc, idx)
+    if toggle != 0 {
+        if required && !node.checked && (toggle != Radio || radioPeer(doc, idx) < 0) {
+            return protocol.MissingValue
+        }
+        return 0
+    }
+    if selectControl(doc, idx) {
+        if required && (selectValue(doc, idx) ?? b"").len == 0 {
+            return protocol.MissingValue
+        }
+        return 0
+    }
+    var area: [2049]u8
+    var value = GetAttr(doc, idx, b"value") ?? b""
+    let textarea = text.Equal(NodeTag(doc, idx), b"textarea")
+    if textarea && GetAttr(doc, idx, b"value").is_none() {
+        let n = CollectText(doc, idx, area[..], 0)
+        value = area[..n]
+    }
+    if value.len == 0 {
+        return if required {
+            protocol.MissingValue
+        } else {
+            0u8
+        }
+    }
+    let kind = GetAttr(doc, idx, b"type") ?? b"text"
+    if !textarea && rangeInput(kind) {
+        return rangeFailure(doc, idx, kind, value)
+    }
+    if node.editedValue {
+        let length = stringUnits(value)
+        let lo = unsignedField(GetAttr(doc, idx, b"minlength") ?? b"")
+        let hi = unsignedField(GetAttr(doc, idx, b"maxlength") ?? b"")
+        if lo.is_some() && length < lo.val {
+            return protocol.TooShort
+        }
+        if hi.is_some() && length > hi.val {
+            return protocol.TooLong
+        }
+    }
+    if !textarea {
+        if protocol.eqAsciiCI(kind, b"email") && !emailList(value, GetAttr(doc, idx, b"multiple").is_some()) {
+            return protocol.TypeMismatch
+        }
+        if protocol.eqAsciiCI(kind, b"url") {
+            var parts: protocol.UrlParts
+            if !protocol.ParseUrl(value, &mut parts) || parts.host_len == 0 {
+                return protocol.TypeMismatch
+            }
+        }
+        let pattern = GetAttr(doc, idx, b"pattern")
+        if pattern.is_some() && !matchesPattern(pattern.val, value) {
+            return protocol.PatternMismatch
+        }
+    }
+    return 0
+}
+
+func emailList(data: []u8, multiple: bool) -> bool {
+    var start: usize
+    while start < data.len {
+        let end = start + (text.FindByte(data[start..], 44) ?? (data.len - start))
+        let email = text.TrimAscii(data[start..end])
+        let at = text.FindByte(email, 64) ?? 0usize
+        if at == 0 || at + 1 >= email.len {
+            return false
+        }
+        var part: usize
+        for i in 0..email.len {
+            let c = protocol.asciiLower(email[i])
+            if i == at {
+                continue
+            }
+            let alnum = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            if i < at {
+                if !alnum && text.FindByte(b".!#$%&'*+/=?^_{|}~-`", c).is_none() {
+                    return false
+                }
+            } else if c == 46 {
+                if part == 0 || email[i - 1] == 45 {
+                    return false
+                }
+                part = 0
+            } else {
+                if !alnum && (c != 45 || part == 0) {
+                    return false
+                }
+                part += 1
+                if part > 63 {
+                    return false
+                }
+            }
+        }
+        if part == 0 || email[email.len - 1] == 45 {
+            return false
+        }
+        if end == data.len {
+            return true
+        }
+        if !multiple {
+            return false
+        }
+        start = end + 1
+    }
+    return false
+}
+
+func unsignedField(raw: []u8) -> ?usize {
+    let n = text.ScanU64(raw, 2147483647)
+    if !n.ok || n.consumed != raw.len {
+        return none
+    }
+    return some(n.val as usize)
+}
+
+// Use the renderer's bounded matcher with whole-field anchors. Expand
+// fixed counts on single atoms for common postal and product codes.
+func matchesPattern(pattern: []u8, value: []u8) -> bool {
+    if pattern.len > 480 {
+        return true
+    }
+    var scratch: [512]u8
+    var n = text.Put(scratch[..], 0, b"^(?:")
+    var pos: usize
+    while pos < pattern.len {
+        let start = pos
+        if pattern[pos] == 91 || pattern[pos] == 92 {
+            let _sample = atomMatches(pattern, &mut pos, 0, 0)
+            if pos <= start || pos > pattern.len {
+                return true
+            }
+        } else {
+            pos = protocol.ClusterEnd(pattern, pos)
+        }
+        let atom = pattern[start..pos]
+        var count = 1usize
+        if pos < pattern.len && pattern[pos] == 123 && pattern[start] != 41 {
+            let end = pos + (text.FindByte(pattern[pos..], 125) ?? (pattern.len - pos))
+            if end >= pattern.len {
+                return true
+            }
+            count = unsignedField(pattern[pos + 1..end]) ?? 193usize
+            if count > 192 {
+                return true
+            }
+            pos = end + 1
+        }
+        if n + atom.len * count + 2 > scratch.len {
+            return true
+        }
+        for i in 0..count {
+            n = text.Put(scratch[..], n, atom)
+        }
+    }
+    n = text.Put(scratch[..], n, b")$")
+    var p = RxProgram.{ pattern: scratch[..n] }
+    let _entry = rxBranch(&mut p, 0)
+    var state: RxState
+    return p.bad || p.pos != n || rxSearch(none, &p, value, 0, &mut state)
+}
+
+func rangeInput(kind: []u8) -> bool {
+    return protocol.eqAsciiCI(kind, b"number") || protocol.eqAsciiCI(kind, b"date") || protocol.eqAsciiCI(kind, b"month") || protocol.eqAsciiCI(kind, b"time") || protocol.eqAsciiCI(kind, b"datetime-local") || protocol.eqAsciiCI(kind, b"week")
+}
+
+func decimalField(raw: []u8) -> ?f64 {
+    if raw.len == 0 || raw[0] == 43 || raw[raw.len - 1] == 46 || decimalEnd(raw) != raw.len {
+        return none
+    }
+    let n = text.ParseFloat(raw)
+    if n.err != 0 || !math.IsFiniteF64(n.val) {
+        return none
+    }
+    return some(n.val)
+}
+
+// Dates are counted in days, months and ISO weeks in their own units.
+// Local civil times have no dependency on a host clock or timezone.
+func clockField(raw: []u8) -> ?f64 {
+    if raw.len < 5 || raw[2] != 58 || (raw.len != 5 && (raw.len < 8 || raw[5] != 58)) {
+        return none
+    }
+    let hour = unsignedField(raw[..2]) ?? 24usize
+    let minute = unsignedField(raw[3..5]) ?? 60usize
+    if hour > 23 || minute > 59 {
+        return none
+    }
+    var seconds = 0.0
+    if raw.len > 5 {
+        if raw.len > 8 && (raw.len > 12 || raw[8] != 46 || unsignedField(raw[9..]).is_none()) {
+            return none
+        }
+        if (unsignedField(raw[6..8]) ?? 60usize) >= 60 {
+            return none
+        }
+        seconds = decimalField(raw[6..]) ?? 60.0
+        if seconds >= 60.0 {
+            return none
+        }
+    }
+    return some((hour * 3600 + minute * 60) as f64 + seconds)
+}
+
+func firstWeek(year: i64) -> i64 {
+    let jan4 = time.DaysFromCivil(time.CivilDate.{ year: year, month: 1, day: 4 })
+    return jan4 - ((jan4 + 3) % 7 + 7) % 7
+}
+
+func fieldNumber(kind: []u8, raw: []u8) -> ?f64 {
+    if protocol.eqAsciiCI(kind, b"number") {
+        return decimalField(raw)
+    }
+    if protocol.eqAsciiCI(kind, b"time") {
+        return clockField(raw)
+    }
+    if raw.len < 7 || raw[4] != 45 {
+        return none
+    }
+    let year = (unsignedField(raw[..4]) ?? 0usize) as i64
+    if year == 0 {
+        return none
+    }
+    if protocol.eqAsciiCI(kind, b"month") {
+        let m = unsignedField(raw[5..]) ?? 0usize
+        if raw.len != 7 || m == 0 || m > 12 {
+            return none
+        }
+        return some(((year - 1970) * 12 + m as i64 - 1) as f64)
+    }
+    if protocol.eqAsciiCI(kind, b"week") {
+        let week = unsignedField(raw[6..]) ?? 0usize
+        if raw.len != 8 || raw[5] != 87 || week < 1 || week > 53 {
+            return none
+        }
+        let monday = firstWeek(year) + (week as i64 - 1) * 7
+        if monday >= firstWeek(year + 1) {
+            return none
+        }
+        return some(((monday + 3) / 7) as f64)
+    }
+    if raw.len < 10 {
+        return none
+    }
+    let d = time.ParseDate(raw[..10])
+    if d.err != 0 {
+        return none
+    }
+    let days = time.DaysFromCivil(d.val)
+    if protocol.eqAsciiCI(kind, b"date") && raw.len == 10 {
+        return some(days as f64)
+    }
+    if protocol.eqAsciiCI(kind, b"datetime-local") && raw.len > 11 && (raw[10] == 84 || raw[10] == 32) {
+        let clock = clockField(raw[11..])
+        if clock.is_some() {
+            return some(days as f64 * 86400.0 + clock.val)
+        }
+    }
+    return none
+}
+
+func rangeFailure(doc: &Document, idx: i32, kind: []u8, value: []u8) -> u8 {
+    let number = fieldNumber(kind, value)
+    if number.is_none() {
+        return protocol.BadInput
+    }
+    let lo = fieldNumber(kind, GetAttr(doc, idx, b"min") ?? b"")
+    let hi = fieldNumber(kind, GetAttr(doc, idx, b"max") ?? b"")
+    let cyclic = protocol.eqAsciiCI(kind, b"time") && lo.is_some() && hi.is_some() && lo.val > hi.val
+    let below = lo.is_some() && number.val < lo.val
+    let above = hi.is_some() && number.val > hi.val
+    if below && (!cyclic || above) {
+        return protocol.BelowMinimum
+    }
+    if above && !cyclic {
+        return protocol.AboveMaximum
+    }
+    let raw = GetAttr(doc, idx, b"step") ?? b""
+    if protocol.eqAsciiCI(raw, b"any") {
+        return 0
+    }
+    var step = decimalField(raw) ?? 0.0
+    if step <= 0.0 {
+        step = if protocol.eqAsciiCI(kind, b"time") || protocol.eqAsciiCI(kind, b"datetime-local") {
+            60.0
+        } else {
+            1.0
+        }
+    }
+    // The step base follows the initial content attribute even when
+    // repeated edits reuse its original pool storage.
+    let units = (number.val - (lo ?? doc.nodes[idx as usize].stepBase)) / step
+    let delta = units - math.RoundF64(units)
+    if !math.IsFiniteF64(units) || delta > 0.0000001 || delta < -0.0000001 {
+        return protocol.StepMismatch
+    }
+    return 0
+}

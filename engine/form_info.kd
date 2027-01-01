@@ -59,6 +59,9 @@ func inspectForm(doc: &Document, graph: &AXGraph, base: []u8, query: []u8, mut o
     } else {
         b",\"encoding\":\"application/x-www-form-urlencoded\""
     })
+    if skipValidation(doc, form, target) {
+        p = text.Put(out, p, b",\"novalidate\":true")
+    }
     p = text.Put(out, p, b",\"controls\":[")
     let offset = protocol.GetU32Le(query, 4)
     var seen: u32
@@ -113,6 +116,32 @@ func inspectForm(doc: &Document, graph: &AXGraph, base: []u8, query: []u8, mut o
         }
         if submitButton(doc, idx) {
             p = text.Put(out, p, b",\"submitter\":true")
+            if GetAttr(doc, idx, b"formnovalidate").is_some() {
+                p = text.Put(out, p, b",\"formnovalidate\":true")
+            }
+        } else if willValidate(doc, idx) {
+            let issue = fieldFailure(doc, idx)
+            if issue != 0 {
+                p = text.Put(out, p, b",\"error\":\"")
+                p = text.Put(out, p, protocol.ValidityName(issue).bytes())
+                p = text.Put(out, p, b"\"")
+            }
+            let constraints = ["min", "max", "step", "minlength", "maxlength", "pattern"]
+            for j in 0..constraints.len {
+                let attr = constraints[j].bytes()
+                let val = GetAttr(doc, idx, attr)
+                if val.is_none() || val.val.len > 128 {
+                    continue
+                }
+                if p + 128 + val.val.len * 6 > out.len {
+                    return 0
+                }
+                p = text.Put(out, p, b",\"")
+                p = text.Put(out, p, attr)
+                p = text.Put(out, p, b"\":\"")
+                p = protocol.AppendJsonEscaped(out, p, val.val)
+                p = text.Put(out, p, b"\"")
+            }
         }
         p = text.Put(out, p, b"}")
     }

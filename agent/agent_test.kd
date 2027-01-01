@@ -59,6 +59,10 @@ test "trial plans allow bounded visible input without granting a live capability
     assert(ParseSteps(sequence, &mut t) && AppendSteps(sequence, &mut t) && t.count == 10)
     assert(AppendSteps(b"[{\"name\":\"type_text\",\"ref\":\"e1\",\"text\":\"Kuda\"}]", &mut t))
     assert(AppendSteps(b"[{\"name\":\"press_key\",\"key\":\"Enter\"}]", &mut t) && t.count == 12)
+    for i in 0..4 {
+        assert(AppendSteps(sequence, &mut t))
+    }
+    assert(t.count == 32)
     assert(!AppendSteps(sequence, &mut t))
     assert(ParseToolCall(&p, b"{\"name\":\"find_elements\",\"arguments\":{\"trial_id\":3}}", &mut a, &mut msg) == MCP_OK && a.trial == 3)
     assert(ParseToolCall(&p, b"{\"name\":\"get_page_text\",\"trial_id\":0}", &mut a, &mut msg) == MCP_ERR_BAD_REQ)

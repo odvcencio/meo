@@ -470,20 +470,20 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 }
             }
             if !builtin && (activate || selectionChanged || hdr.op == protocol.OP_ACT_TYPE || (hdr.op == protocol.OP_KEY && pay[0] != 9)) {
-                ok = engine.Dispatch(&mut script, &mut doc, target, activate) && ok
+                ok = engine.DispatchInput(&mut script, &mut doc, target, activate, hdr.flags == 1) && ok
                 if hdr.op == protocol.OP_KEY && pay[0] == 13 {
                     engine.fieldEvent(&mut script, &mut doc, target, "keyup")
                 }
             }
             // A router may prevent the link default and assign location.href.
-            // Return only a same-origin GET for the supervisor to check again.
+            // Review mode also permits an unsent cross-origin destination.
             if activate && !builtin && ok && script.vm.locationChange.kind == engine.JString {
                 let url = engine.rawValue(&script.vm, script.vm.locationChange)
                 sendResp(protocol.OP_RESP_OK, url)
                 continue
             }
             if activate && !builtin && ok {
-                let n = engine.Submit(&mut script, &mut doc, target, hdr.op == protocol.OP_KEY, load.base[..load.baseLen], tx[..protocol.FORM_REQUEST])
+                let n = engine.SubmitInput(&mut script, &mut doc, target, hdr.op == protocol.OP_KEY, hdr.flags == 1, load.base[..load.baseLen], tx[..protocol.FORM_REQUEST])
                 if n > 0 {
                     if tx[0] == protocol.KDB_POST {
                         load.pending = protocol.KDB_POST

@@ -16,6 +16,8 @@ var step: usize
 
 var online: bool
 
+var reviewWeb: bool
+
 var complete: bool
 
 var releaseInput: bool
@@ -48,15 +50,19 @@ func click(ev: &mut window.WindowEvent, x: i32, y: i32) {
     ev.buttons = 1
 }
 
-func target(role: str, label: str) -> usize {
-    for i in 0..desk.lens.count {
-        let item = &desk.lens.items[i]
+func targetIn(lens: &protocol.Lens, role: str, label: str) -> usize {
+    for i in 0..lens.count {
+        let item = &lens.items[i]
         if item.role.as_str() == role && item.label.as_str() == label {
             return i
         }
     }
     assert(false)
     return 0
+}
+
+func target(role: str, label: str) -> usize {
+    return targetIn(&desk.lens, role, label)
 }
 
 func control(ev: &mut window.WindowEvent, role: str, label: str) {
@@ -74,15 +80,60 @@ func requestTrial(origin: &mut cell.CellHandle, call: str) -> str uses /fs:ro, /
     let policy = protocol.DefaultPolicy()
     assert(agent.ParseToolCall(&policy, call.bytes(), &mut a, &mut error) == agent.MCP_OK)
     var dirty = false
-    let n = trialTool(&a, origin, answer[..], &mut dirty)
+    let n = trialTool(&a, &policy, origin, answer[..], &mut dirty)
     let reply = answer[..n].as_str()
     assert(reply.starts_with("{\"ok\":true,"), "trial failed {}", reply)
     return reply
 }
 
+func trialRef(role: str, label: str) -> u32 uses /proc:exec {
+    let slot = trialIndex(desk.review.nextId)
+    assert(slot < desk.review.count)
+    let data = ipcCall(&mut trialCells[slot], protocol.OP_PAGE_INFO, 0, b"", trialInfo[..])
+    assert(data.is_some() && protocol.DecodeLens(data.val, &mut trialLens))
+    return trialLens.items[targetIn(&trialLens, role, label)].id
+}
+
 func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec {
     var buf: [320]u8
-    if name == "try-signals" {
+    if name == "try-english" {
+        var link: u32
+        for i in 0..desk.lens.count {
+            let item = &desk.lens.items[i]
+            if item.role.as_str() == "link" && item.label.as_str().starts_with("English ") {
+                link = item.id
+                break
+            }
+        }
+        assert(link != 0)
+        let call = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", link) ?? ""
+        let preview = requestTrial(origin, call)
+        assert(str.contains(preview, "\"cross_origin\":true,\"method\":\"GET\",\"sent\":false,\"url\":\"https://en.wikipedia.org/\""))
+    } else if name == "try-docs" {
+        let search = desk.lens.items[target("link", "Search")].id
+        let show = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", search) ?? ""
+        assert(str.contains(requestTrial(origin, show), "Search Documentation"))
+        let select = trialRef("combobox", "")
+        let field = trialRef("textbox", "")
+        let enter = format(buf[..], "{{\"name\":\"try_actions\",\"trial_id\":{},\"steps\":[{{\"name\":\"select_option\",\"ref\":\"e{}\",\"label\":\"Search Documentation\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"json\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", desk.review.nextId, select, field, search) ?? ""
+        assert(str.contains(requestTrial(origin, enter), "\"status\":\"identical\""))
+        let reopen = format(buf[..], "{{\"name\":\"try_actions\",\"trial_id\":{},\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", desk.review.nextId, search) ?? ""
+        assert(str.contains(requestTrial(origin, reopen), "json"))
+        let go = trialRef("button", "Go")
+        let submit = format(buf[..], "{{\"name\":\"try_actions\",\"trial_id\":{},\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", desk.review.nextId, go) ?? ""
+        let preview = requestTrial(origin, submit)
+        assert(str.contains(preview, "\"steps\":6") && str.contains(preview, "\"sent\":false,\"url\":\"https://www.sqlite.org/search?s=d&q=json\""))
+    } else if name == "try-search" {
+        assert(compositor.Current(&desk).as_str() == "https://html.duckduckgo.com/html/")
+        let field = desk.lens.items[target("textbox", "")].id
+        let button = desk.lens.items[target("button", "Search")].id
+        let typeCall = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"Kuda programming language\"}}]}}", field) ?? ""
+        assert(str.contains(requestTrial(origin, typeCall), "Kuda programming language"))
+        let clickCall = format(buf[..], "{{\"name\":\"try_actions\",\"trial_id\":{},\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", desk.review.nextId, button) ?? ""
+        let preview = requestTrial(origin, clickCall)
+        assert(str.contains(preview, "\"method\":\"POST\",\"sent\":false,\"url\":\"https://html.duckduckgo.com/html/\""))
+        assert(!str.contains(preview, "Kuda programming language"))
+    } else if name == "try-signals" {
         let field = desk.lens.items[target("textbox", "Call sign")].id
         let send = desk.lens.items[target("button", "Send signal")].id
         let values = ["Orbit", "Mèo"]
@@ -114,7 +165,42 @@ func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec {
 func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
     let url = compositor.Current(&desk).as_str()
     let page = desk.reader[..desk.readerLen].as_str()
-    if name == "home" {
+    if name == "other-site" {
+        assert(desk.review.pending && url == "https://www.wikipedia.org/")
+        frame()
+    } else if name == "english" {
+        assert(desk.review.status == "applied" && url.starts_with("https://en.wikipedia.org/") && str.contains(page, "Wikipedia"))
+        frame()
+    } else if name == "last-steps" {
+        assert(desk.review.pending && desk.review.firstStep == 4 && !desk.review.confirming && !str.contains(page, "Search Documentation"))
+        frame()
+    } else if name == "docs-result" {
+        assert(desk.review.status == "applied" && url == "https://www.sqlite.org/search?s=d&q=json" && str.contains(page, "json1.html"))
+    } else if name == "unsent" || name == "check-search" {
+        assert(compositor.ReadyToApply(&desk.review) && !str.contains(page, "Kuda programming language"))
+        let t = &desk.review.trials[desk.review.selected]
+        assert(t.url[..t.urlLen].as_str() == "https://html.duckduckgo.com/html/")
+        if name == "unsent" {
+            frame()
+        } else {
+            // The synthetic actor may only submit this particular public search.
+            assert(t.post.size > 1 && t.post.wire[0] == 0 && t.post.wire[1..t.post.size].as_str() == "q=Kuda%20programming%20language&b=")
+        }
+    } else if name == "cancelled" {
+        assert(desk.review.status == "rejected" && desk.review.count == 0 && !str.contains(page, "Kuda programming language"))
+    } else if name == "search-result" {
+        assert(desk.review.status == "applied", "search status {}", desk.review.status)
+        var results: usize
+        for i in 0..desk.lens.count {
+            let item = &desk.lens.items[i]
+            if item.role.as_str() == "link" && item.label.len >= 14 {
+                results += 1
+            }
+        }
+        assert(str.contains(page, "Kuda programming language") && results >= 5)
+        frame()
+        complete = true
+    } else if name == "home" {
         assert(desk.count == 1 && url == "about:meo" && str.contains(page, "Listening for a signal"))
     } else if name == "review" {
         assert(desk.review.pending && desk.review.selected == 1 && desk.review.count == 2 && str.contains(page, "Listening for a signal"))
@@ -245,7 +331,9 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
         releaseInput = false
         return compositor.WindowAction(&mut desk, ev)
     }
-    let base = if online {
+    let base = if reviewWeb {
+        192usize
+    } else if online {
         128usize
     } else {
         0usize
@@ -257,7 +345,7 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     assert(read.err == 0 && read.val > 0)
     step += 1
     let name = buf[..read.val].as_str()
-    if name == "try-signals" || name == "try-link" || name == "try-collapse" {
+    if name == "try-signals" || name == "try-link" || name == "try-collapse" || name == "try-search" || name == "try-english" || name == "try-docs" {
         propose(origin, name)
         return compositor.REDRAW
     }
@@ -335,7 +423,8 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
 
 func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     online = os.argc() > 3 && os.argv(3) == "--desktop-web"
-    guard (os.argc() == 4 && os.argv(3) == "--review" || online) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
+    reviewWeb = os.argc() > 4 && os.argv(3) == "--review" && os.argv(4) == "--desktop-web"
+    guard (os.argc() == 4 && os.argv(3) == "--review" || online || reviewWeb) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
         eprintln("usage: journey --window --headless --review")
         return 2
     }
@@ -354,8 +443,11 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     let rc = browser()
     assert(rc == 0 && complete)
     let local = ["review.png", "signal.png", "guide.png", "mars.png"]
+    let reviewed = ["other-site.png", "english.png", "last-steps.png", "submission.png", "receipt.png"]
     let sites = ["iana.png", "root.png", "news.png", "thread.png", "collapsed.png", "search.png", "results.png"]
-    let names = if online {
+    let names = if reviewWeb {
+        reviewed[..]
+    } else if online {
         sites[..]
     } else {
         local[..]

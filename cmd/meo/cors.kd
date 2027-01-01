@@ -24,6 +24,9 @@ func corsRead(broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, pa
     if url.is_none() || offset >= packet.len || packet.len - offset > 2049 {
         return 0
     }
+    if desk.review.enabled && (packet[offset] & 3u8) != 0 {
+        return 0
+    }
     // An explicit pair can grant a data-only exception to a navigation allowlist.
     if protocol.corsAllowed(corsSource.bytes(), corsTarget.bytes(), page, url.val) {
         return anonymousRead(broker, corsSource.bytes(), url.val, protocol.CORS_DATA, packet[offset..], body)

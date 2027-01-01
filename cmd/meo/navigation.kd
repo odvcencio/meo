@@ -441,13 +441,29 @@ func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, ori
     if !blockOffline() && allowed && action.is_some() && next < packet.len && packet.len - next <= protocol.FORM_BYTES + 1 {
         n = protocol.ResourceUrl(base, action.val, target[..])
     }
+    return submitForm(managed, target[..n], if n == 0 {
+        b""
+    } else {
+        packet[next..]
+    }, policy, origin, broker, url, urlLen)
+}
+
+// Reviewed forms arrive here as the frozen destination and body. No
+// rendering, event dispatch or field serialization precedes this POST.
+func submitForm(managed: bool, target: []u8, data: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    let base = url[..* urlLen]
     let body = resourceBody[..protocol.DOCUMENT_BYTES]
     var final: [2048]u8
     var length: usize
     var size: usize
-    if n != 0 {
-        let response = fetchViaNetBroker(broker, policy, target[..n], packet[0], packet[next..], body[..], final[..], &mut length)
-        if response.is_some() && text.Equal(final[..length], target[..n]) {
+    if target.len != 0 {
+        let kind = if managed {
+            protocol.KDB_POST
+        } else {
+            protocol.PAGE_POST
+        }
+        let response = fetchViaNetBroker(broker, policy, target, kind, data, body[..], final[..], &mut length)
+        if response.is_some() && text.Equal(final[..length], target) {
             size = response.val.len
         }
     }
@@ -456,11 +472,11 @@ func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, ori
         let reply = ipcCall(origin, protocol.OP_RESOURCE, 0, body[..size], request[..])
         return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base) && size > 0
     }
-    if size == 0 || !loadHtml(origin, body[..size], target[..n], broker, policy, false) {
+    if size == 0 || !loadHtml(origin, body[..size], target, broker, policy, false) {
         return false
     }
-    * urlLen = text.Put(url[..], 0, target[..n])
-    compositor.Visit(&mut desk, url[..n])
+    * urlLen = text.Put(url[..], 0, target)
+    compositor.Visit(&mut desk, url[..* urlLen])
     resetPanel()
     return true
 }

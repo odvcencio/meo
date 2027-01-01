@@ -122,13 +122,19 @@ func listen(st: &mut ScriptState, s: &mut Scanner, target: i32) -> bool {
 }
 
 func Dispatch(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool) -> bool {
+    return DispatchInput(st, doc, node, click, false)
+}
+
+func DispatchInput(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool, review: bool) -> bool {
     st.steps = 0
     st.vm.measurements = 0
     st.aborted = false
     st.vm.locationChange = Value.{  }
     st.vm.userActivation = click
+    st.vm.reviewNavigation = review && click
     defer {
         st.vm.userActivation = false
+        st.vm.reviewNavigation = false
     }
     collectFrames(&mut st.vm)
     let kind = toggleKind(doc, node)

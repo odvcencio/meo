@@ -184,6 +184,7 @@ struct Runtime {
     origin: Value,
     locationChange: Value,
     userActivation: bool,
+    reviewNavigation: bool,
     current: i32,
     target: i32,
     prevented: bool,

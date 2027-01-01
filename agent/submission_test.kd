@@ -1,0 +1,71 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "reviewed GET resolves relative links and checks public cross-origin destinations" {
+    var p = protocol.DefaultPolicy()
+    p.allow_local = true
+    // The test cell uses the wide bitmap fallback. Keep accepted destinations
+    // short enough to display even without system fonts.
+    let base = b"https://a.test/docs/page"
+    var t: Trial
+    assert(ReviewDestination(&mut t, &p, base, b"../help?q=1") && !t.crossOrigin)
+    assert(t.url[..t.urlLen].as_str() == "https://a.test/help?q=1")
+    assert(ReviewDestination(&mut t, &p, base, b"//b.test/docs") && t.crossOrigin)
+    assert(t.url[..t.urlLen].as_str() == "https://b.test/docs")
+    assert(ReviewDestination(&mut t, &p, base, b"https://a.test:8443/") && t.crossOrigin)
+    let blocked = ["", "#local", "http://b.test/", "https://localhost/", "https://127.0.0.1/", "https://name@b.test/", "javascript:void(0)", "https://b.test/a\\b", "\x06\x10", "\x0bdata"]
+    for ref in blocked {
+        assert(!ReviewDestination(&mut t, &p, base, ref.bytes()))
+    }
+    p.allow_origins[0] = "a.test"
+    p.allow_origin_count = 1
+    assert(!ReviewDestination(&mut t, &p, base, b"//b.test/docs"))
+}
+
+test "POST review pins the original serialized bytes and only accepts same-origin actions" {
+    let policy = protocol.DefaultPolicy()
+    let base = b"https://a.test/form"
+    var buf: [512]u8
+    buf[0] = protocol.PAGE_POST
+    let body = b"\x00q=M%C3%A8o%20%26%20Tokyo&x=2&x="
+    let offset = protocol.PutField(buf[..], 1, b"https://a.test/submit")
+    let n = text.Put(buf[..], offset, body)
+    var t: Trial
+    assert(ReviewDestination(&mut t, &policy, base, buf[..n]))
+    assert(t.post.count == 3 && t.post.size == body.len)
+    assert(t.post.fields[0].value[..t.post.fields[0].valueLen].as_str() == "Mèo & Tokyo")
+    assert(t.post.fields[1].name[..1].as_str() == "x" && t.post.fields[2].valueLen == 0)
+    buf[n - 1] = 0
+    assert(text.Equal(t.post.wire[..t.post.size], body))
+    assert(!AppendSteps(b"[{\"name\":\"click\",\"ref\":\"e1\"}]", &mut t))
+    let wrong = ["https://b.test/", "https://a.test:9000/", "/form#x"]
+    for dest in wrong {
+        let start = protocol.PutField(buf[..], 1, dest.bytes())
+        let end = text.Put(buf[..], start, body)
+        assert(!ReviewDestination(&mut t, &policy, base, buf[..end]))
+    }
+    assert(!ReviewDestination(&mut t, &policy, base, buf[..3]))
+    buf[0] = protocol.KDB_POST
+    assert(!ReviewDestination(&mut t, &policy, base, buf[..n]))
+}
+
+test "POST field display rejects ambiguous encodings and incomplete fields" {
+    var post: Submission
+    let invalid = ["", "\x02k=v", "\x00k=v&", "\x00=v", "\x00k", "\x00k=%zz", "\x00k=%00", "\x00k=a%0Ab", "\x00k=%E2%80%AE", "\x00k=a&k=%FF", "\x00k=1&k=2&k=3&k=4&k=5&k=6&k=7&k=8&k=9&k=a&k=b&k=c&k=d&k=e&k=f&k=g&k=h"]
+    for body in invalid {
+        assert(!ReviewBody(&mut post, body.bytes()) && post.size == 0)
+    }
+    var data: [512]u8
+    data[0] = 1
+    let wire = format(data[1..], "--{}\r\nContent-Disposition: form-data; name=\"topic\"\r\n\r\nMèo\r\n--{}--\r\n", protocol.FORM_BOUNDARY, protocol.FORM_BOUNDARY) ?? ""
+    assert(ReviewBody(&mut post, data[..1 + wire.len]))
+    assert(post.count == 1 && post.fields[0].name[..5].as_str() == "topic" && post.fields[0].value[..4].as_str() == "Mèo")
+    assert(!ReviewBody(&mut post, data[..wire.len]))
+    assert(!ReviewBody(&mut post, data[..wire.len + 2]))
+    let file = format(data[1..], "--{}\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"x\"\r\n\r\nx\r\n--{}--\r\n", protocol.FORM_BOUNDARY, protocol.FORM_BOUNDARY) ?? ""
+    assert(!ReviewBody(&mut post, data[..1 + file.len]))
+}

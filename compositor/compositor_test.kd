@@ -55,6 +55,33 @@ test "native review requires two distinct clicks and changing a trial disarms ap
     assert(WindowAction(&mut b, &ev) == REJECT)
 }
 
+test "native POST approval requires seeing the last step and last field" {
+    var b: Browser
+    b.review.pending = true
+    b.review.count = 1
+    b.review.trials[0].count = 9
+    b.review.trials[0].post.size = 250
+    b.review.trials[0].post.count = 14
+    b.mx = 1100
+    b.my = 673
+    assert(reviewClick(&mut b) == REDRAW && b.review.firstStep == 4 && !b.review.confirming)
+    assert(reviewClick(&mut b) == REDRAW && b.review.firstStep == 8 && !b.review.confirming)
+    assert(reviewClick(&mut b) == REDRAW && b.review.confirming && !ReadyToApply(&b.review))
+    b.mx = 900
+    assert(reviewClick(&mut b) != APPROVE)
+    b.mx = 1100
+    assert(reviewClick(&mut b) == REDRAW && b.review.firstField == 6 && !ReadyToApply(&b.review))
+    assert(reviewClick(&mut b) == REDRAW && b.review.firstField == 12 && ReadyToApply(&b.review))
+    b.mx = 665
+    assert(reviewClick(&mut b) == REDRAW && !ReadyToApply(&b.review))
+    b.mx = 1100
+    assert(reviewClick(&mut b) == REDRAW && ReadyToApply(&b.review))
+    b.mx = 900
+    assert(reviewClick(&mut b) == APPROVE)
+    b.mx = 1100
+    assert(reviewClick(&mut b) == REDRAW && !ReadyToApply(&b.review) && b.review.firstField == 0)
+}
+
 test "bidirectional order preserves embedded digits and combining marks" {
     assert(visualOrder(b"ASCII shortcut") == 0)
     let s = "אב 12 ג".bytes()

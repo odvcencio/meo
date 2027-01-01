@@ -1,13 +1,18 @@
 pkg main
 
 import (
+    meo.compositor
     std.cell
     std.window
 )
 
 // The shipping executable reads only native window events.
 func nextAction(ev: &mut window.WindowEvent, _origin: &mut cell.CellHandle) -> u8 uses /window:rw {
-    return pollDesktop(ev)
+    let action = pollDesktop(ev)
+    if action == compositor.APPROVE && !desk.review.nativeWindow {
+        return compositor.STAY
+    }
+    return action
 }
 
 func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {

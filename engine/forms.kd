@@ -37,6 +37,10 @@ func searchInput(doc: &Document, idx: i32) -> bool {
 // Only expose public search controls to history and the address bar.
 // The supervisor applies the navigation policy to the resolved URL.
 func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, base: []u8, mut out: []mut u8) -> usize {
+    return SubmitInput(st, doc, target, enter, false, base, out)
+}
+
+func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, review: bool, base: []u8, mut out: []mut u8) -> usize {
     if st.vm.prevented || target <= 0 || base.len == 0 || doc.nodes[target as usize].disabled {
         return 0
     }
@@ -66,11 +70,22 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
     }
     let action = text.TrimAscii(GetAttr(doc, form, b"action") ?? b"")
     var url: [2048]u8
-    let size = protocol.ResourceUrl(base, if action.len == 0 {
+    let ref = if action.len == 0 {
         base
     } else {
         action
-    }, url[..])
+    }
+    // A reviewed GET may name another site. The supervisor holds it
+    // offline. Subresources, managed forms and POST remain same-origin.
+    let size = if review && !post && !managed {
+        protocol.ResolveRedirect(base, ref, url[..])
+    } else {
+        protocol.ResourceUrl(base, ref, url[..])
+    }
+    if review && size == 0 && out.len > 0 {
+        out[0] = 0
+        return 1
+    }
     if post {
         let sent = if size > 0 {
             encodePost(st, doc, form, target, managed, url[..size], out)

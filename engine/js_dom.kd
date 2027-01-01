@@ -533,7 +533,11 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
     if obj.kind == JNative && rawValue(vm, obj).as_str() == "location" && key.kind == JString && rawValue(vm, key).as_str() == "href" {
         if vm.userActivation && value.kind == JString {
             var url: [2048]u8
-            let length = protocol.ResourceUrl(rawValue(vm, vm.origin), rawValue(vm, value), url[..])
+            let length = if vm.reviewNavigation {
+                protocol.ResolveRedirect(rawValue(vm, vm.origin), rawValue(vm, value), url[..])
+            } else {
+                protocol.ResourceUrl(rawValue(vm, vm.origin), rawValue(vm, value), url[..])
+            }
             if length == 0 {
                 vm.failed = true
                 return

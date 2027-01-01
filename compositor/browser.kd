@@ -64,6 +64,8 @@ struct Review {
     nativeWindow: bool,
     pending: bool,
     confirming: bool,
+    firstStep: usize,
+    firstField: usize,
     source: u32,
     nextId: u32,
     selected: usize,

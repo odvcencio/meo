@@ -103,9 +103,22 @@ func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
         assert(str.contains(ask(b, call), unsent))
         assert(str.contains(ask(b, "{\"name\":\"discard_trials\"}\n"), "\"trials\":[]"))
         expectDenied(b, "{\"name\":\"propose_trial\",\"arguments\":{\"id\":1}}\n", "unknown trial")
-        assert(str.contains(ask(b, call), unsent))
+        let typeCall = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"serde\"}}]}}}}\n", id) ?? ""
+        assert(str.contains(ask(b, typeCall), "\"latest_id\":2"))
+        let lookup = "{\"name\":\"find_elements\",\"arguments\":{\"trial_id\":2,\"role\":\"textbox\",\"name\":\"find crate\"}}\n"
+        assert(str.contains(ask(b, lookup), "\"focused\":true"))
+        assert(str.contains(ask(b, "{\"name\":\"get_a11y_tree\",\"arguments\":{\"trial_id\":2}}\n"), "Find crate"))
+        assert(str.contains(ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"trial_id\":2}}\n"), "serde"))
+        let finish = "{\"name\":\"try_actions\",\"arguments\":{\"trial_id\":2,\"steps\":[{\"name\":\"press_key\",\"key\":\"Enter\"}]}}\n"
+        let preview = ask(b, finish)
+        assert(str.contains(preview, unsent) && str.contains(preview, "\"latest_id\":3"))
+        expectDenied(b, lookup, "unknown or completed trial")
+        expectDenied(b, finish, "unknown or completed trial")
+        expectDenied(b, "{\"name\":\"propose_trial\",\"arguments\":{\"id\":2}}\n", "unknown trial")
+        expectDenied(b, "{\"name\":\"get_page_text\",\"arguments\":{\"trial_id\":3}}\n", "unknown or completed trial")
         assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "\"url\":\"https://docs.rs/\""))
-        println("PASS docs.rs unsent search preview and stale trial rejection")
+        recommend = 3
+        println("PASS docs.rs inspected a local trial, continued with Enter and refused stale or terminal IDs")
     } else {
         let input = taskRef(b, "textbox", "Start typing or paste")
         let texts = ["Bringing ideas to life, one page at a time.", "Explore Mèo", "Mèo 東京 hello."]
@@ -118,6 +131,12 @@ func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
                 expectDenied(b, call, "no trial slots")
             }
         }
+        let edit = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"trial_id\":1,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"Revised\"}}]}}}}\n", input) ?? ""
+        let revised = ask(b, edit)
+        assert(str.contains(revised, "\"latest_id\":4") && str.contains(revised, "Revised") && !str.contains(revised, texts[0]))
+        expectDenied(b, "{\"name\":\"try_actions\",\"arguments\":{\"trial_id\":4,\"steps\":[{\"name\":\"click\",\"ref\":\"e16384\"}]}}\n", "trial discarded")
+        let remaining = ask(b, "{\"name\":\"review_status\"}\n")
+        assert(str.contains(remaining, "\"latest_id\":3") && str.contains(remaining, texts[1]) && str.contains(remaining, texts[2]) && !str.contains(remaining, "Revised"))
         println("PASS Character Count Online kept three independent Unicode results")
     }
     let call = format(buf[..], "{{\"name\":\"propose_trial\",\"arguments\":{{\"id\":{}}}}}\n", recommend) ?? ""

@@ -21,9 +21,12 @@ struct Step {
 struct Trial {
     id: u32,
     count: usize,
-    steps: [4]Step,
+    steps: [12]Step,
+    ticks: usize,
     url: [2048]u8,
     urlLen: usize,
+    crossOrigin: bool,
+    post: Submission,
     samples: [8]Change,
     shown: usize,
     more: bool,
@@ -106,19 +109,27 @@ func parseStep(raw: []u8, previous: u8, s: &mut Step) -> bool {
 }
 
 func ParseSteps(raw: []u8, t: &mut Trial) -> bool {
+    *t = Trial.{  }
+    return AppendSteps(raw, t)
+}
+
+func AppendSteps(raw: []u8, t: &mut Trial) -> bool {
     var entries = json.NewArrIter(raw)
-    if entries.err != 0 {
+    if entries.err != 0 || t.urlLen > 0 {
         return false
     }
-    * t = Trial.{  }
+    let start = t.count
     var prev: u8
+    if start != 0 {
+        prev = t.steps[start - 1].op
+    }
     while true {
         let entry = entries.val.Next()
         if entry.err != 0 {
             return false
         }
         if entry.val.len == 0 {
-            return t.count > 0
+            return t.count > start
         }
         if t.count == t.steps.len || !parseStep(entry.val, prev, &mut t.steps[t.count]) {
             return false

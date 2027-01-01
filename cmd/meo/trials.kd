@@ -8,8 +8,8 @@ import (
     std.text
 )
 
-// No trial has a tab ID. Its handle is inaccessible to MCP, 9P and ordinary
-// tab switching. The only operations on it after staging are adopt or close.
+// Trials have versioned IDs outside the ordinary tab namespace. A local
+// renderer can be queried and continued, but never routed to a broker.
 struct Snapshot {
     bytes: [protocol.READ_PAGE_BYTES + 4]u8,
     size: usize,
@@ -86,34 +86,43 @@ func nameTarget(h: &mut cell.CellHandle, step: &mut agent.Step) -> bool uses /pr
     return false
 }
 
-// A final navigation is a preview of the exact unsent URL. Do not send a
-// form body or interpret a resource frame as a link.
-func previewGet(t: &mut agent.Trial, ref: []u8) -> bool {
-    let base = compositor.Current(&desk)
-    if ref.len == 0 || ref[0] <= 32 || !base.as_str().starts_with("https://") {
-        return false
-    }
-    let n = protocol.ResourceUrl(base, ref, t.url[..])
-    for c in t.url[..n] {
-        if c <= 32 || c > 126 || c == 92 {
-            return false
+func trialIndex(id: u32) -> usize {
+    for i in 0..desk.review.count {
+        if desk.review.trials[i].id == id {
+            return i
         }
     }
-    let policy = protocol.DefaultPolicy()
-    if n == 0 || protocol.CheckNavigation(&policy, t.url[..n]).err != 0 || !agent.ReviewText(t.url[..n], 760) {
-        return false
+    return desk.review.count
+}
+
+// A failing handler may already have edited its DOM. Never keep that
+// renderer under an older, previously observed ID.
+func dropTrial(index: usize) uses /proc:exec {
+    let r = &mut desk.review
+    release(&mut trialCells[index])
+    if index == r.count {
+        return
     }
-    t.urlLen = n
-    return true
+    r.count -= 1
+    if index != r.count {
+        trialCells[index] = trialCells[r.count]
+        trialCells[r.count].owned = false
+        r.trials[index] = r.trials[r.count]
+        outcomes[index] = outcomes[r.count]
+    }
+    r.trials[r.count] = agent.Trial.{  }
+    outcomes[r.count].size = 0
+    if r.count == 0 {
+        r.status = "invalidated"
+    }
 }
 
 // This path has no broker, clock, profile or Factotum handle. Only the
 // recorded startup and local timers can deliver data to the candidate.
-func runTrial(h: &mut cell.CellHandle, t: &mut agent.Trial) -> bool uses /proc:exec {
+func runTrial(h: &mut cell.CellHandle, t: &mut agent.Trial, start: usize, policy: &protocol.PolicyEnvelope) -> bool uses /proc:exec {
     var input: [128]u8
     var output: [protocol.FORM_REQUEST]u8
-    var ticks: usize
-    for i in 0..t.count {
+    for i in start..t.count {
         let s = &mut t.steps[i]
         if s.op == protocol.OP_KEY {
             s.ref = t.steps[i - 1].ref
@@ -123,31 +132,44 @@ func runTrial(h: &mut cell.CellHandle, t: &mut agent.Trial) -> bool uses /proc:e
         }
         let n = agent.StepPayload(s, input[..])
         var reply = ipcCall(h, s.op, 1u8, input[..n], output[..])
-        while reply.is_some() && reply.val.len == 2 && reply.val[0] == protocol.TIMER && reply.val[1] <= 100 && ticks < protocol.TIMER_LIMIT {
-            ticks += 1
+        while reply.is_some() && reply.val.len == 2 && reply.val[0] == protocol.TIMER && reply.val[1] <= 100 && t.ticks < protocol.TIMER_LIMIT {
+            t.ticks += 1
             reply = ipcCall(h, protocol.OP_RESOURCE, 0, b"", output[..])
         }
         if reply.is_none() {
             return false
         }
         if reply.val.len > 0 {
-            return i + 1 == t.count && (s.op == protocol.OP_ACT_CLICK || s.op == protocol.OP_KEY) && previewGet(t, reply.val)
+            guard i + 1 == t.count && (s.op == protocol.OP_ACT_CLICK || s.op == protocol.OP_KEY) else {
+                return false
+            }
+            return agent.ReviewDestination(t, policy, compositor.Current(&desk), reply.val)
         }
     }
     return true
 }
 
-func stageTrial(origin: &mut cell.CellHandle, steps: []u8) -> str uses /fs:ro, /proc:exec {
+func stageTrial(origin: &mut cell.CellHandle, a: &agent.ToolAction, policy: &protocol.PolicyEnvelope) -> str uses /fs:ro, /proc:exec {
     let r = &mut desk.review
-    if r.count == r.trials.len || desk.count + r.count >= desk.tabs.len || r.nextId >= 999999999u32 {
+    let fresh = a.trial == 0
+    if (fresh && (r.count == r.trials.len || desk.count + r.count >= desk.tabs.len)) || r.nextId >= 999999999u32 {
         return "no trial slots available"
     }
-    let idx = r.count
+    let idx = trialIndex(a.trial)
     var t: agent.Trial
-    if !agent.ParseSteps(steps, &mut t) {
-        return "invalid steps or input too long to review"
+    if !fresh {
+        guard idx < r.count && trialCells[idx].owned && r.trials[idx].urlLen == 0 else {
+            return "unknown or completed trial"
+        }
+        t = r.trials[idx]
+        t.shown = 0
+        t.more = false
     }
-    if idx == 0 {
+    let start = t.count
+    if !agent.AppendSteps(a.arg_buf[..a.arg_len], &mut t) {
+        return "invalid steps or review limit exceeded"
+    }
+    if r.count == 0 {
         r.source = desk.tabs[desk.active].id
         compositor.WriteAddress(&mut originalAddress, compositor.Current(&desk))
         if !sourceReady() || !snapshotText(origin, &mut initial) {
@@ -158,19 +180,20 @@ func stageTrial(origin: &mut cell.CellHandle, steps: []u8) -> str uses /fs:ro, /
         return "source page changed"
     }
     let h = &mut trialCells[idx]
-    if !freshRenderer(true, h) {
+    if fresh && !freshRenderer(true, h) {
         return "could not reproduce initial page"
     }
-    if !matchesInitial(h) || !runTrial(h, &mut t) {
-        release(h)
-        return "trial diverged, requested a network effect or used an unavailable control"
+    if (fresh && !matchesInitial(h)) || !runTrial(h, &mut t, start, policy) {
+        dropTrial(idx)
+        return "trial discarded after a divergent page, blocked request or unavailable control"
     }
     if t.urlLen > 0 {
         release(h)
+        outcomes[idx].size = 0
     } else {
         let result = &mut outcomes[idx]
         if !snapshotText(h, result) {
-            release(h)
+            dropTrial(idx)
             return "trial result cannot be compared"
         }
         agent.SampleChanges(&mut t, initial.bytes[4..initial.size], result.bytes[4..result.size])
@@ -178,7 +201,9 @@ func stageTrial(origin: &mut cell.CellHandle, steps: []u8) -> str uses /fs:ro, /
     r.nextId += 1u32
     t.id = r.nextId
     r.trials[idx] = t
-    r.count += 1
+    if fresh {
+        r.count += 1
+    }
     r.status = "exploring"
     r.decision = 0
     return ""
@@ -194,6 +219,16 @@ func trialStatus(mut out: []mut u8) -> usize {
         b"\",\"native_window\":false,\"source_id\":"
     })
     p = protocol.appendU32Ascii(out, p, r.source)
+    if r.status == "exploring" {
+        var latest: u32
+        for i in 0..r.count {
+            if r.trials[i].id > latest {
+                latest = r.trials[i].id
+            }
+        }
+        p = text.Put(out, p, b",\"latest_id\":")
+        p = protocol.appendU32Ascii(out, p, latest)
+    }
     if r.pending {
         p = text.Put(out, p, b",\"recommended_id\":")
         p = protocol.appendU32Ascii(out, p, r.trials[r.recommended].id)
@@ -210,8 +245,21 @@ func trialStatus(mut out: []mut u8) -> usize {
         }
         p = text.Put(out, p, b"{\"id\":")
         p = protocol.appendU32Ascii(out, p, t.id)
+        p = text.Put(out, p, b",\"steps\":")
+        p = protocol.appendU32Ascii(out, p, t.count as u32)
         if t.urlLen != 0 {
-            p = text.Put(out, p, b",\"method\":\"GET\",\"sent\":false,\"url\":\"")
+            p = text.Put(out, p, if t.crossOrigin {
+                b",\"cross_origin\":true"
+            } else {
+                b",\"cross_origin\":false"
+            })
+            if t.post.size > 0 {
+                p = text.Put(out, p, b",\"fields\":")
+                p = protocol.appendU32Ascii(out, p, t.post.count as u32)
+                p = text.Put(out, p, b",\"method\":\"POST\",\"sent\":false,\"url\":\"")
+            } else {
+                p = text.Put(out, p, b",\"method\":\"GET\",\"sent\":false,\"url\":\"")
+            }
             p = protocol.AppendJsonEscaped(out, p, t.url[..t.urlLen])
             p = text.Put(out, p, b"\"}")
         } else {
@@ -222,7 +270,7 @@ func trialStatus(mut out: []mut u8) -> usize {
     return text.Put(out, p, b"]}")
 }
 
-func trialTool(a: &agent.ToolAction, origin: &mut cell.CellHandle, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
+func trialTool(a: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
     let r = &mut desk.review
     if !r.enabled {
         return text.Put(out, 0, b"{\"ok\":false,\"error\":\"start Mèo with --review\"}")
@@ -234,21 +282,20 @@ func trialTool(a: &agent.ToolAction, origin: &mut cell.CellHandle, mut out: []mu
         return text.Put(out, 0, b"{\"ok\":false,\"error\":\"waiting for native review\"}")
     }
     if a.kind == agent.ACT_TRY {
-        let err = stageTrial(origin, a.arg_buf[..a.arg_len])
+        let err = stageTrial(origin, a, policy)
         if err.len > 0 {
+            *dirty = true
             let p = text.Put(out, 0, b"{\"ok\":false,\"error\":\"")
             let n = text.Put(out, p, err.bytes())
             return text.Put(out, n, b"\"}")
         }
     } else if a.kind == agent.ACT_DISCARD {
+        if r.count == 0 {
+            return trialStatus(out)
+        }
         endReview("discarded", 0)
     } else {
-        var index = r.count
-        for i in 0..r.count {
-            if r.trials[i].id == a.number {
-                index = i
-            }
-        }
+        let index = trialIndex(a.number)
         if index == r.count {
             return text.Put(out, 0, b"{\"ok\":false,\"error\":\"unknown trial\"}")
         }
@@ -283,14 +330,38 @@ func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell
         desk.note = "Trials discarded. The original page is unchanged."
         return true
     }
-    if action != compositor.APPROVE || !r.confirming || !sourceReady() || !matchesInitial(origin) {
+    if action != compositor.APPROVE || !compositor.ReadyToApply(r) || !sourceReady() || !matchesInitial(origin) {
         endReview("invalidated", id)
         desk.note = "Review expired. Nothing was applied."
         return true
     }
+    desk.review.pending = false
+    desk.review.confirming = false
     var ok = false
     if t.urlLen != 0 {
-        ok = navigate(t.url[..t.urlLen], policy, origin, broker, url, urlLen)
+        var public = *policy
+        public.allow_local = false
+        let target = t.url[..t.urlLen]
+        let source = protocol.CheckNavigation(&public, url[..* urlLen])
+        let dest = protocol.CheckNavigation(&public, target)
+        if source.err != 0 || dest.err != 0 || !target.as_str().starts_with("https://") {
+            endReview("invalidated", id)
+            return true
+        }
+        if t.post.size != 0 {
+            if !protocol.ClientOrigin(url[..source.val.path_off], target) {
+                endReview("invalidated", id)
+                return true
+            }
+            ok = submitForm(false, target, t.post.wire[..t.post.size], &public, origin, broker, url, urlLen)
+            if !ok {
+                endReview("unconfirmed", id)
+                desk.note = "POST response unavailable. The site may have received it. Check before retrying."
+                return true
+            }
+        } else {
+            ok = navigate(target, &public, origin, broker, url, urlLen)
+        }
     } else {
         let chosen = &mut trialCells[r.selected]
         let expected = &outcomes[r.selected]

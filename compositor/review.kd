@@ -6,6 +6,19 @@ import (
     std.text
 )
 
+const (
+    StepPage: usize = 4
+    FieldPage: usize = 6
+)
+
+func ReadyToApply(r: &Review) -> bool {
+    if !r.pending || !r.confirming || r.selected >= r.count {
+        return false
+    }
+    let t = &r.trials[r.selected]
+    return r.firstStep + StepPage >= t.count && r.firstField + FieldPage >= t.post.count
+}
+
 // Match by the source byte range, never by line number in an edited page.
 // An insertion can move every following result down by several rows.
 func comparison(r: &Review, t: &agent.Trial) -> usize {
@@ -21,6 +34,9 @@ func comparison(r: &Review, t: &agent.Trial) -> usize {
 }
 
 func rowTop(t: &agent.Trial) -> i32 {
+    if t.count > StepPage {
+        return 327 + StepPage as i32 * 54
+    }
     return 327 + t.count as i32 * 54
 }
 
@@ -34,6 +50,8 @@ func visibleRows(t: &agent.Trial) -> usize {
 }
 
 func StartComparison(r: &mut Review) {
+    r.firstStep = 0
+    r.firstField = 0
     r.compareStart = 0
     r.compareEnd = 0
     if r.count < 2 {
@@ -68,6 +86,8 @@ func reviewClick(b: &mut Browser) -> u8 {
         if over(b, 48, 226 + 118 * i as i32, 338, 104) {
             r.selected = i
             r.confirming = false
+            r.firstStep = 0
+            r.firstField = 0
             return REDRAW
         }
     }
@@ -85,15 +105,32 @@ func reviewClick(b: &mut Browser) -> u8 {
     if over(b, 48, 653, 172, 46) {
         return REJECT
     }
-    if !r.confirming && over(b, 1020, 653, 196, 46) {
-        r.confirming = true
+    if over(b, 596, 653, 184, 46) {
+        if r.confirming && r.firstField >= FieldPage {
+            r.firstField -= FieldPage
+        } else if !r.confirming && r.firstStep >= StepPage {
+            r.firstStep -= StepPage
+        }
         return REDRAW
     }
-    if r.confirming && over(b, 802, 653, 202, 46) {
+    if !r.confirming && over(b, 1020, 653, 196, 46) {
+        if r.firstStep + StepPage < t.count {
+            r.firstStep += StepPage
+        } else {
+            r.confirming = true
+        }
+        return REDRAW
+    }
+    if ReadyToApply(r) && over(b, 802, 653, 202, 46) {
         return APPROVE
     }
     if r.confirming && over(b, 1020, 653, 196, 46) {
-        r.confirming = false
+        if r.firstField + FieldPage < t.post.count {
+            r.firstField += FieldPage
+        } else {
+            r.confirming = false
+            r.firstField = 0
+        }
     }
     return REDRAW
 }
@@ -165,7 +202,11 @@ func choice(f: &mut Framebuffer, b: &Browser, i: usize) {
         LILAC
     } else {
         MUTED
-    }, if t.urlLen > 0 {
+    }, if t.post.size != 0 {
+        b"Review POST submission"
+    } else if t.crossOrigin {
+        b"Open another site"
+    } else if t.urlLen > 0 {
         b"Open a link"
     } else if r.compareEnd > 0 {
         b"No matching excerpt"
@@ -174,16 +215,74 @@ func choice(f: &mut Framebuffer, b: &Browser, i: usize) {
     })
 }
 
+func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
+    let post = &t.post
+    let start = b.review.firstField
+    let encoding = if post.wire[0] == 0 {
+        "application/x-www-form-urlencoded"
+    } else {
+        "multipart/form-data"
+    }
+    var buf: [128]u8
+    let info = format(buf[..], "POST    /    {}    /    {} bytes", encoding, post.size - 1) ?? ""
+    Label(f, 440, 249, 750, 5, true, AMBER, info.bytes())
+    Label(f, 440, 281, 750, 5, false, INK, t.url[..t.urlLen])
+    fillRect(f, 440, 316, 748, 1, LINE)
+    let end = if start + FieldPage < post.count {
+        start + FieldPage
+    } else {
+        post.count
+    }
+    let count = if post.count == 0 {
+        "No form fields"
+    } else {
+        format(buf[..], "Fields {}–{} of {}", start + 1, end, post.count) ?? ""
+    }
+    Label(f, 440, 331, 245, 5, true, MUTED, count.bytes())
+    Label(f, 703, 331, 480, 5, true, MINT, b"Values to send")
+    for i in start..end {
+        let item = &post.fields[i]
+        let y = 370 + (i - start) as i32 * 40
+        rounded(f, 432, y - 8, 766, 33, 5, 0x202133u32)
+        Label(f, 440, y, 242, 5, false, INK, item.name[..item.nameLen])
+        Label(f, 703, y, 475, 5, false, if item.valueLen > 0 {
+            INK
+        } else {
+            MUTED
+        }, if item.valueLen > 0 {
+            item.value[..item.valueLen]
+        } else {
+            b"(empty)"
+        })
+    }
+    reviewButton(f, b, 48, 172, b"Discard all", false)
+    if start >= FieldPage {
+        reviewButton(f, b, 596, 184, b"Previous fields", false)
+    }
+    if ReadyToApply(&b.review) {
+        Label(f, 242, 668, 346, 5, true, AMBER, b"Sending may change data on this site.")
+        reviewButton(f, b, 802, 202, b"Send POST", true)
+        reviewButton(f, b, 1020, 196, b"Back to steps", false)
+    } else {
+        reviewButton(f, b, 1020, 196, b"Next fields", true)
+    }
+}
+
 func drawReview(f: &mut Framebuffer, b: &Browser) {
     let r = &b.review
     let t = &r.trials[r.selected]
     fillRect(f, 0, TOP, 1264, PAGE_H, BASE)
-    Label(f, 48, 126, 1150, 3, true, INK, if r.confirming {
+    let submit = r.confirming && t.post.size != 0
+    Label(f, 48, 126, 1150, 3, true, INK, if submit {
+        b"Review form submission"
+    } else if r.confirming {
         b"Confirm your choice"
     } else {
         b"Compare offline trials"
     })
-    Label(f, 49, 170, 1160, 1, false, MUTED, if r.confirming {
+    Label(f, 49, 170, 1160, 1, false, MUTED, if submit {
+        b"Nothing has been sent. Check the destination and every field before sending once."
+    } else if r.confirming {
         b"Check the actions below. You can still go back or discard all trials."
     } else if r.count > 1 && t.shown > 0 {
         b"Your live tab is unchanged. Select a trial or click a changed row to compare it across trials."
@@ -194,13 +293,26 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         choice(f, b, i)
     }
     rounded(f, 414, 226, 802, 399, 12, PANEL)
+    if submit {
+        drawSubmission(f, b, t)
+        return
+    }
     var buf: [96]u8
-    let id = format(buf[..], "Trial {}     /     Source tab {}", t.id, r.source) ?? ""
+    let last = if r.firstStep + StepPage < t.count {
+        r.firstStep + StepPage
+    } else {
+        t.count
+    }
+    let id = if t.count > StepPage {
+        format(buf[..], "Trial {}     /     Steps {}–{} of {}", t.id, r.firstStep + 1, last, t.count) ?? ""
+    } else {
+        format(buf[..], "Trial {}     /     Source tab {}", t.id, r.source) ?? ""
+    }
     Label(f, 440, 247, 620, 1, true, LILAC, id.bytes())
     Label(f, 1060, 248, 138, 5, true, MUTED, b"OFFLINE")
-    for i in 0..t.count {
+    for i in r.firstStep..last {
         let step = &t.steps[i]
-        let y = 285 + i as i32 * 54
+        let y = 285 + (i - r.firstStep) as i32 * 54
         let action = format(buf[..], "{}. {}   e{}", i + 1, agent.StepName(step), step.ref) ?? ""
         Label(f, 440, y, 210, 5, true, INK, action.bytes())
         Label(f, 652, y, 540, 5, false, MUTED, step.target[..step.length])
@@ -215,9 +327,19 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
     let divider = rowTop(t) - 44
     fillRect(f, 440, divider, 750, 1, LINE)
     if t.urlLen != 0 {
-        Label(f, 440, divider + 17, 740, 5, true, AMBER, b"Unsent GET    /    Opening this URL will contact the site")
+        Label(f, 440, divider + 17, 740, 5, true, AMBER, if t.post.size != 0 {
+            b"Unsent POST    /    Review the form before sending"
+        } else if t.crossOrigin {
+            b"Cross-origin GET    /    This destination has a different origin"
+        } else {
+            b"Unsent GET    /    Opening this URL will contact the site"
+        })
         Label(f, 440, divider + 48, 760, 5, false, INK, t.url[..t.urlLen])
-        Label(f, 440, divider + 82, 740, 5, false, MUTED, b"Only this destination will be opened. The trial steps are discarded.")
+        Label(f, 440, divider + 82, 740, 5, false, MUTED, if t.post.size != 0 {
+            b"Check the destination and all fields on the next screen."
+        } else {
+            b"Opening this address sends its path and query to the destination."
+        })
     } else if t.shown == 0 {
         Label(f, 440, divider + 17, 740, 5, false, MUTED, b"No visible text change in the preview.")
     } else {
@@ -267,6 +389,15 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         }, true)
         reviewButton(f, b, 1020, 196, b"Back", false)
     } else {
-        reviewButton(f, b, 1020, 196, b"Continue", true)
+        if r.firstStep > 0 {
+            reviewButton(f, b, 596, 184, b"Previous steps", false)
+        }
+        reviewButton(f, b, 1020, 196, if r.firstStep + StepPage < t.count {
+            b"Next steps"
+        } else if t.post.size != 0 {
+            b"Review form"
+        } else {
+            b"Continue"
+        }, true)
     }
 }

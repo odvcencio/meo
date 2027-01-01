@@ -39,6 +39,10 @@ test "production module keeps lazy callbacks after the resource frame is reused"
     assert(st.console_buf[..st.console_len].as_str() == "ready\n")
     assert(rawValue(&st.vm, st.vm.locationChange).as_str() == "https://example.org/next")
     assert(!st.vm.userActivation)
+    assert(runClassic(&mut st, &mut doc, b"document.querySelector('button').addEventListener('click',()=>{location.href='https://other.example/guide'});"))
+    assert(DispatchInput(&mut st, &mut doc, 1, true, true))
+    assert(rawValue(&st.vm, st.vm.locationChange).as_str() == "https://other.example/guide")
+    assert(!st.vm.userActivation && !st.vm.reviewNavigation)
 }
 
 test "app-created scripts stay inert and active URL schemes are refused" {

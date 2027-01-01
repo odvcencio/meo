@@ -1,0 +1,166 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.text
+)
+
+// The first byte selects the encoder. Everything after it is the exact
+// request body. Fields are a read-only presentation of those same bytes.
+struct Submission {
+    wire: [protocol.FORM_BYTES + 1]u8,
+    size: usize,
+    fields: [16]FormField,
+    count: usize,
+}
+
+struct FormField {
+    name: [64]u8,
+    nameLen: usize,
+    value: [192]u8,
+    valueLen: usize,
+}
+
+func fieldPart(raw: []u8, encoded: bool, mut buf: []mut u8) -> ?usize {
+    if !encoded {
+        if raw.len > buf.len {
+            return none
+        }
+        return some(text.Put(buf, 0, raw))
+    }
+    let decoded = text.FromForm(raw, buf)
+    if decoded.err != 0 {
+        return none
+    }
+    // Accept exactly the serialization produced by the form encoder.
+    var canonical: [576]u8
+    let check = text.EncodeUrl(decoded.val, canonical[..])
+    if check.is_none() || !text.Equal(check.val, raw) {
+        return none
+    }
+    return some(decoded.val.len)
+}
+
+func addField(post: &mut Submission, key: []u8, value: []u8, encoded: bool) -> bool {
+    guard post.count < post.fields.len && key.len > 0 else {
+        return false
+    }
+    let item = &mut post.fields[post.count]
+    let n = fieldPart(key, encoded, item.name[..])
+    let v = fieldPart(value, encoded, item.value[..])
+    guard n.is_some() && v.is_some() && ReviewText(item.name[..n.val], 230) && ReviewText(item.value[..v.val], 458) else {
+        return false
+    }
+    item.nameLen = n.val
+    item.valueLen = v.val
+    post.count += 1
+    return true
+}
+
+func readEncoded(post: &mut Submission, data: []u8) -> bool {
+    var offset: usize
+    while offset < data.len {
+        let tail = data[offset..]
+        let end = text.FindByte(tail, 38) ?? tail.len
+        let eq = text.FindByte(tail[..end], 61)
+        if eq.is_none() || end + 1 == tail.len || !addField(post, tail[..eq.val], tail[eq.val + 1..end], true) {
+            return false
+        }
+        offset += end + 1
+    }
+    return true
+}
+
+// Only the fixed boundary and exact text-part headers emitted by Mèo.
+// No files, extra headers, embedded line breaks or hidden trailing bytes.
+func readMultipart(post: &mut Submission, data: []u8) -> bool {
+    let boundary = protocol.FORM_BOUNDARY.bytes()
+    let header = b"\r\nContent-Disposition: form-data; name=\""
+    var pos: usize
+    while pos < data.len {
+        if !data[pos..].as_str().starts_with("--") || !data[pos + 2..].as_str().starts_with(protocol.FORM_BOUNDARY) {
+            return false
+        }
+        pos += 2 + boundary.len
+        if text.Equal(data[pos..], b"--\r\n") {
+            return true
+        }
+        if !data[pos..].as_str().starts_with(header.as_str()) {
+            return false
+        }
+        pos += header.len
+        let end = text.FindByte(data[pos..], 34)
+        if end.is_none() || !data[pos + end.val..].as_str().starts_with("\"\r\n\r\n") {
+            return false
+        }
+        let key = data[pos..pos + end.val]
+        pos += end.val + 5
+        let size = text.Find(data[pos..], b"\r\n")
+        if size.is_none() || text.FindByte(key, 92).is_some() || !addField(post, key, data[pos..pos + size.val], false) {
+            return false
+        }
+        pos += size.val + 2
+    }
+    return false
+}
+
+func ReviewBody(post: &mut Submission, data: []u8) -> bool {
+    post.size = 0
+    post.count = 0
+    guard data.len > 0 && data.len <= post.wire.len else {
+        return false
+    }
+    let ok = match data[0] {
+        0 => readEncoded(post, data[1..]),
+        1 => readMultipart(post, data[1..]),
+        _ => false,
+    }
+    if !ok {
+        return false
+    }
+    post.size = text.Put(post.wire[..], 0, data)
+    return true
+}
+
+// A trial can only leave the page via a public HTTPS navigation. The
+// resource broker still enforces DNS and redirect policy after approval.
+func ReviewDestination(t: &mut Trial, policy: &protocol.PolicyEnvelope, base: []u8, packet: []u8) -> bool {
+    guard base.as_str().starts_with("https://") && packet.len > 0 else {
+        return false
+    }
+    let post = packet[0] == protocol.PAGE_POST
+    var offset: usize
+    var ref = packet
+    if post {
+        let action = protocol.ReadField(packet, 1, &mut offset)
+        if action.is_none() {
+            return false
+        }
+        ref = action.val
+    }
+    if ref.len == 0 || ref[0] <= 32 || ref[0] == 35 {
+        return false
+    }
+    let n = protocol.ResolveRedirect(base, ref, t.url[..])
+    let target = t.url[..n]
+    for c in target {
+        if c <= 32 || c > 126 || c == 92 {
+            return false
+        }
+    }
+    var public = *policy
+    public.allow_local = false
+    let from = protocol.CheckNavigation(&public, base)
+    let dest = protocol.CheckNavigation(&public, target)
+    guard from.err == 0 && dest.err == 0 && target.as_str().starts_with("https://") && ReviewText(target, 740) else {
+        return false
+    }
+    t.crossOrigin = !protocol.ClientOrigin(base[..from.val.path_off], target)
+    if post {
+        if t.crossOrigin || text.FindByte(target, 35).is_some() || !ReviewBody(&mut t.post, packet[offset..]) {
+            return false
+        }
+    }
+    t.urlLen = n
+    return true
+}

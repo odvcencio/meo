@@ -164,10 +164,38 @@ The window shows the recommendation, every action and excerpts from the page. Cl
 **What can be tried**
 
 - Start on a fresh [replayable page](#try-an-edit-offline) with enough room for a complete first page of readable text (up to 120 KiB). Trials share the four available slots with tabs. You can keep up to three alternatives. Editing the source page, navigating or switching tabs invalidates the alternatives.
-- Each trial accepts up to four steps. Use `type_text`, `select_option` or `click` with a control reference from the first 1,024 accessibility entries. You can use `press_key` with `Enter` immediately after typing. Input must fit on one line in the review panel and within 96 UTF-8 bytes. Private fields, POSTs and new background requests are excluded.
-- A final link click or Enter can produce an unsent, same-origin HTTPS GET. Review the full destination and choose **Open URL** to send it. The trial edits are discarded. The destination can redirect or load more resources under the normal browsing policy.
+- Try up to 12 steps across one or more calls. Each `steps` array can use up to 2,048 bytes of JSON. Use `type_text`, `select_option` or `click` with a control reference from the first 1,024 accessibility entries. Use `press_key` with `Enter` immediately after typing. Each input must fit on one line and within 96 UTF-8 bytes. Trials exclude private fields and new background requests.
+- Pass the returned `latest_id` as `trial_id` to inspect a local trial with `find_elements`, `list_options`, `get_page_text` or `get_a11y_tree`. Use that same ID with `try_actions` to continue in the same cell. Each successful continuation replaces the old ID. If a handler fails or requests a blocked resource, Mèo discards that trial.
+- Navigation ends a trial. A final click or Enter can stage a public HTTPS GET, including a link or search on another origin. Check the destination, including the path and query. Choose **Continue** and **Open URL** to discard the trial edits and load the address. Mèo checks the host policy again. Redirects and resources follow the normal browsing policy. You can start another trial on a replayable destination.
 - Page text is untrusted. The comparison shows excerpts and can miss changes in appearance, hidden state or storage. Use `discard_trials` to start over before proposing a result.
 - `--review` disables agent navigation, live input, tab changes, direct script evaluation and 9P writes even with `--agent`, `--allow-mutate` or `--allow-script`. You can use `--agent --review` over standard input for previews. When `review_status` reports `native_window: false`, there is no way to confirm. A proposal stays pending until the session ends.
+
+### Review a POST before sending it
+
+Try [DuckDuckGo’s HTML search](https://html.duckduckgo.com/html/) in a new window. The agent can fill out the form and recommend a search. Only a person at the visible browser window can send it.
+
+```sh
+./dist/meo --window --review --mcp 127.0.0.1:9222 --web-resources \
+  https://html.duckduckgo.com/html/
+```
+
+Send each object to the same loopback endpoint as above. Use the control references and `latest_id` from your replies. This example assumes tab 0 and trial IDs 1 and 2.
+
+```jsonl
+{"name":"find_elements","arguments":{"role":"textbox"}}
+{"name":"try_actions","arguments":{"if_tab":0,"steps":[{"name":"type_text","ref":"e27","text":"Kuda programming language"}]}}
+{"name":"find_elements","arguments":{"trial_id":1,"role":"button","name":"Search"}}
+{"name":"try_actions","arguments":{"if_tab":0,"trial_id":1,"steps":[{"name":"click","ref":"e28"}]}}
+{"name":"propose_trial","arguments":{"if_tab":0,"id":2}}
+```
+
+The pending POST reports the URL, field count and `sent: false`. Earlier trial text can include what you typed. In the window, read the steps and choose **Review form**. Mèo shows the fields decoded from the exact bytes it will send. Use **Next steps** or **Next fields** when there is more than one page. Choose **Discard all** or press **Esc** to cancel. Choose **Send POST** to submit once.
+
+![Windows preview of the DuckDuckGo form with its destination and two fields before submission](assets/submission.png)
+
+Reviewed POSTs support same-origin HTTPS forms with URL-encoded or text-only multipart data. Mèo skips private, hidden and file inputs. It accepts up to 16 fields, with names up to 64 bytes and values up to 192 bytes. The destination and each field must fit on a single line. The agent cannot grant itself approval with `--allow-post-origin`.
+
+Mèo expects a 200 HTML response. It does not follow POST redirects or automatically retry a submission. If `review_status` reports `unconfirmed`, the site may have received the request. Check the site before trying again.
 
 ### Try an edit offline
 
@@ -584,6 +612,8 @@ Run these optional checks in the extracted test directory. Use a trusted DNS res
 .\e2e.exe --browse --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
+
+**The separate `--review` check sends one live search POST.** Run it explicitly with `./e2e --review` or `.\e2e.exe --review --dns 1.1.1.1 --ca-file .\roots.pem` on Windows. It is outside `--all`. A test-only input cell confirms the link from Wikipedia to English Wikipedia, completes a six-step SQLite search, cancels a DuckDuckGo proposal and reviews a second one. The test checks the exact endpoint and encoded search for `Kuda programming language` before simulating confirmation. It requires result links and prints `MEO_REVIEW_OK`. The shipping browser only accepts native window input for approval.
 
 The `--tasks` check finds controls by role and accessible name with direct agent evaluation off. Each site runs its own JavaScript in the renderer cell.
 

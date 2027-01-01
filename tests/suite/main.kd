@@ -186,6 +186,26 @@ func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
+func reviewJourney() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var args = ["--window", "--headless", "--review", "--desktop-web", "--allow-origin", "www.wikipedia.org", "--allow-origin", "en.wikipedia.org", "--allow-origin", "html.duckduckgo.com", "--allow-origin", "www.sqlite.org", "https://www.wikipedia.org/", "", "", "", ""]
+    let extra = os.argc() - 2
+    if extra > 4 || extra % 2 != 0 {
+        return 2
+    }
+    for i in 0..extra {
+        let a = os.argv(2 + i)
+        if i % 2 == 0 && a != "--ca-file" && a != "--dns" {
+            return 2
+        }
+        args[13 + i] = a
+    }
+    if !run("journey", args[..13 + extra], b"", "MEO_JOURNEY_OK") {
+        return 1
+    }
+    println("MEO_REVIEW_OK")
+    return 0
+}
+
 func checkApp() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     let capture = fs.mmap_ro("app.png")
     guard capture.err == 0 else {
@@ -394,7 +414,10 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--web" {
             return web()
         }
-        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--browse [--dns IPv4] [--ca-file PEM]]")
+        if os.argv(1) == "--review" {
+            return reviewJourney()
+        }
+        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

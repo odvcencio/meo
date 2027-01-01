@@ -119,7 +119,7 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
 func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var scratch: [131072]u8
     if act.kind >= agent.ACT_TRY && act.kind <= agent.ACT_DISCARD {
-        return trialTool(act, origin, resp_out, dirty)
+        return trialTool(act, policy, origin, resp_out, dirty)
     }
     if desk.review.enabled && act.kind == agent.ACT_NAVIGATE {
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"live navigation requires native approval\"}")
@@ -130,6 +130,20 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
+    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT {
+        if act.trial == 0 {
+            return inspectContent(act, origin, resp_out, scratch[..])
+        }
+        let index = trialIndex(act.trial)
+        guard desk.review.enabled && index < desk.review.count && trialCells[index].owned && sourceReady() else {
+            return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"unknown or completed trial\"}")
+        }
+        return inspectContent(act, &mut trialCells[index], resp_out, scratch[..])
+    }
+    return applyTool(act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)
+}
+
+func inspectContent(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut resp_out: []mut u8, mut scratch: []mut u8) -> usize uses /proc:exec {
     if act.kind == agent.ACT_FIND || act.kind == agent.ACT_OPTIONS {
         let options = act.kind == agent.ACT_OPTIONS
         let r = ipcCall(origin, protocol.OP_QUERY_A11Y, if options {
@@ -179,6 +193,11 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
         }
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"invalid page range\"}")
     }
+    return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"invalid inspection\"}")
+}
+
+func applyTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    var scratch: [131072]u8
     if act.kind == agent.ACT_EXTRACT_TABLES {
         let r = ipcCall(origin, protocol.OP_QUERY_TABLES, 0u8, b"", scratch[..])
         if r.is_some() {

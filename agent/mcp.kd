@@ -19,6 +19,7 @@ struct ToolAction {
     kind: u8,
     ref_id: u32,
     number: u32,
+    trial: u32,
     if_tab: ?u32,
     arg_buf: [2048]u8,
     arg_len: usize,
@@ -130,6 +131,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     act.if_tab = none
     act.ref_id = 0u32
     act.number = 0u32
+    act.trial = 0u32
     act.arg_len = 0
     if !validObject(json_body) {
         *err_out = b"invalid tool request"
@@ -158,6 +160,15 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         return MCP_ERR_BAD_REQ
     }
     let name = nameBuf[0..nameOpt.val].as_str()
+    if json.FindFieldValue(args, b"trial_id").is_some() {
+        let id = readNumber(args, b"trial_id")
+        let eligible = name == "try_actions" || name == "find_elements" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text"
+        if !eligible || id.is_none() || id.val == 0 {
+            *err_out = b"expected a positive trial_id on a trial or inspection tool"
+            return MCP_ERR_BAD_REQ
+        }
+        act.trial = id.val
+    }
     if name == "try_actions" {
         let steps = json.FindFieldValue(args, b"steps")
         if steps.is_none() || args[steps.val.start] != 91 || steps.val.end - steps.val.start > act.arg_buf.len {
@@ -459,7 +470,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
 func ToolsListJson() -> []u8 {
     return """
 {"tools":[
-  {"name":"try_actions","description":"In --review mode, try 1 to 4 steps offline in a fresh cell. Use live refs. Enter may follow typing. Returns a trial ID and untrusted page changes or an unsent same-origin GET. Up to 3 alternatives.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"steps":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"name":{"enum":["type_text","select_option","click","press_key"]},"ref":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"label":{"type":"string"},"key":{"enum":["Enter"]}},"required":["name"]}}},"required":["steps"]}},
+  {"name":"try_actions","description":"Start a fresh offline trial or append steps to trial_id in --review mode. Use the returned new ID for inspection and subsequent actions. Up to 12 steps total. Enter may follow typing. A final GET or POST stays unsent until native approval.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"steps":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"name":{"enum":["type_text","select_option","click","press_key"]},"ref":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"label":{"type":"string"},"key":{"enum":["Enter"]}},"required":["name"]}}},"required":["steps"]}},
   {"name":"review_status","description":"Compare the retained trial outcomes and read the native review decision.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
   {"name":"propose_trial","description":"Recommend a trial by ID for human approval in the native window. This cannot approve or apply it.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"discard_trials","description":"Clear the current alternatives before asking for review.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
@@ -476,12 +487,12 @@ func ToolsListJson() -> []u8 {
   {"name":"get_viewport","description":"Read active tab ID, document height, scroll offset and viewport dimensions in pixels.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"get_screenshot","description":"Capture the active page viewport as a PNG image. Excludes the browser controls and other tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"scroll_to","description":"Scroll to an element ref or to an absolute y coordinate in pixels.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"y":{"type":"integer","minimum":0,"maximum":999999999}},"oneOf":[{"required":["y"]},{"required":["ref"]}]}},
-  {"name":"find_elements","description":"Find up to 24 accessible elements by exact role and part of their name. With no filters, list focusable controls. Pass offset for more.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
-  {"name":"list_options","description":"List up to 24 visible labels in a native single select by ref. Filter by part of a label, and page using offset.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
+  {"name":"find_elements","description":"Find controls by role and name. Pass trial_id to inspect a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
+  {"name":"list_options","description":"List up to 24 native options by ref. Pass trial_id to inspect a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
   {"name":"select_option","description":"Select a native dropdown option by ref and one exact label or value. Fires input and change when the selection changes.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"label":{"type":"string"},"value":{"type":"string"}},"required":["ref"],"oneOf":[{"required":["label"]},{"required":["value"]}]}},
   {"name":"press_key","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},
-  {"name":"get_a11y_tree","description":"Read accessible nodes and boxes. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8192}}}},
-  {"name":"get_page_text","description":"Read Markdown in UTF-8 byte ranges. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":122880}}}},
+  {"name":"get_a11y_tree","description":"Read accessible nodes and boxes. Use next_offset for more or trial_id for a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8192}}}},
+  {"name":"get_page_text","description":"Read Markdown in UTF-8 byte ranges. Use next_offset for more or trial_id for a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":122880}}}},
   {"name":"extract_tables","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"click","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"}},"required":["ref"]}},
   {"name":"type_text","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},

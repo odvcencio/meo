@@ -125,6 +125,8 @@ test "GET search preserves form order and excludes credentials and disabled inpu
     assert(Submit(&mut st, &mut doc, q, true, base, out[..39]) == 0)
     assert(SetAttr(&mut doc, 1, b"action", b"//elsewhere.com/search"))
     assert(Submit(&mut st, &mut doc, q, true, base, out[..]) == 0)
+    let review = SubmitInput(&mut st, &mut doc, q, true, true, base, out[..])
+    assert(out[..review].as_str() == "https://elsewhere.com/search?s=d&q=A%2BB%20%26%20C")
     assert(SetAttr(&mut doc, 1, b"action", b"/search"))
     assert(SetAttr(&mut doc, 1, b"method", b"post"))
     let posted = Submit(&mut st, &mut doc, q, true, base, out[..])
@@ -134,6 +136,7 @@ test "GET search preserves form order and excludes credentials and disabled inpu
     assert(out[next] == 0 && out[next + 1..posted].as_str() == "s=d&q=A%2BB%20%26%20C")
     assert(SetAttr(&mut doc, 1, b"action", b"https://other.example.com/"))
     assert(Submit(&mut st, &mut doc, q, true, base, out[..]) == 0)
+    assert(SubmitInput(&mut st, &mut doc, q, true, true, base, out[..]) == 1 && out[0] == 0)
 }
 
 test "submit events bubble and cancellation stops default navigation" {

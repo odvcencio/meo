@@ -2,6 +2,47 @@ pkg meo.protocol
 
 import std.text
 
+test "offline replies require the recorded kind, URL, order and complete payload" {
+    var data: [128]u8
+    let first = [SCRIPT, 47u8, 97u8]
+    let other = [SCRIPT, 47u8, 98u8]
+    let image = [IMAGE, 47u8, 97u8]
+    let timer = [TIMER, 10u8]
+    let end = AppendReply(data[..], 0, first[..], 0, b"asset")
+    let last = AppendReply(data[..], end, timer[..], 1, b"")
+    var pos: usize
+    var flags: u8
+    assert(end > 0 && last > end)
+    assert(ReplayReply(data[..last], &mut pos, timer[..], &mut flags).is_none())
+    assert(ReplayReply(data[..last], &mut pos, other[..], &mut flags).is_none())
+    assert(ReplayReply(data[..last], &mut pos, image[..], &mut flags).is_none())
+    assert(ReplayReply(data[..end - 1], &mut pos, first[..], &mut flags).is_none() && pos == 0)
+    let got = ReplayReply(data[..last], &mut pos, first[..], &mut flags)
+    assert(got.is_some() && text.Equal(got.val, b"asset") && flags == 0 && pos == end)
+    let done = ReplayReply(data[..last], &mut pos, timer[..], &mut flags)
+    assert(done.is_some() && done.val.len == 0 && pos == last && flags == 1)
+    assert(ReplayReply(data[..last], &mut pos, timer[..], &mut flags).is_none())
+    assert(AppendReply(data[..last], last, timer[..], 0, b"") == 0)
+}
+
+test "replay excludes POSTs and only stores a failed XHR marker with an empty reply" {
+    var data: [128]u8
+    var req: [64]u8
+    req[0] = PAGE_POST
+    assert(AppendReply(data[..], 0, req[..2], 0, b"") == 0)
+    req[0] = KDB_POST
+    assert(AppendReply(data[..], 0, req[..2], 0, b"") == 0)
+    req[0] = CORS_DATA
+    assert(AppendReply(data[..], 0, req[..1], 0, b"") > 0)
+    assert(AppendReply(data[..], 0, req[..1], 0, b"unexpected") == 0)
+    let mode = PutField(req[..], 1, b"https://example.org/data")
+    for i in 0..9 {
+        req[mode] = i as u8
+        assert(ReplayRead(req[..mode + 1]) == (i == 0 || i == 4))
+        assert(AppendReply(data[..], 0, req[..mode + 2], 0, b"") == 0)
+    }
+}
+
 test "MEO1 encode/decode round-trip and bad magic rejection" {
     var buf: [128]u8
     let n = EncodeMsg(OP_LOAD_DOC, 0u8, b"about:meo", buf[..])

@@ -156,13 +156,20 @@ func browser(which: u8) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     let pid = proc.start_pipes(bin, args[..limit], env[..], "", &mut writer, &mut reader)
     assert(pid.err == 0)
     defer proc.cell_pipe_close(reader)
-    assert(proc.cell_pipe_write(writer, input).err == 0)
+    if which == PostDenied || which == PostAllowed {
+        assert(proc.cell_pipe_write(writer, b"{\"name\":\"replay_tab\"}\n").err == 0)
+    } else {
+        assert(proc.cell_pipe_write(writer, input).err == 0)
+    }
     var n: usize
     if which == PostDenied || which == PostAllowed {
         par {
             site(18)
             signOnce()
         }
+        n = readTree(reader)
+        assert(str.contains(output[..n].as_str(), "offline replay unavailable"))
+        assert(proc.cell_pipe_write(writer, input).err == 0)
         n = readTree(reader)
         let visits = if which == PostDenied {
             "First visit"

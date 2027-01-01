@@ -32,6 +32,10 @@ func ready(fd: i32, prefix: str, mut line: []mut u8) -> str uses /fs:ro {
 }
 
 func exchange(fd: i32, req: []u8) -> !usize uses /net:rw {
+    return exchangeKind(fd, req, req[4] + 1u8)?
+}
+
+func exchangeKind(fd: i32, req: []u8, expected: u8) -> !usize uses /net:rw {
     var sent: usize
     while sent < req.len {
         let n = net.write_timeout(fd, req[sent..req.len], 2000)?
@@ -56,7 +60,7 @@ func exchange(fd: i32, req: []u8) -> !usize uses /net:rw {
             }
         }
     }
-    if rx[4] != req[4] + 1u8 {
+    if rx[4] != expected {
         fail 4
     }
     return need
@@ -117,13 +121,23 @@ func sharedPage(addr: str, fd: i32) -> !void uses /net:rw, /io/stdout:wo {
     let _md = exchange(fd, tx[..m])?
     var body: [256]u8
     var b = text.NewStringBuilder(body[..])
-    if !b.Append("{\"name\":\"type_text\",\"arguments\":{\"ref\":\"") || !b.Append(field) || !b.Append("\",\"text\":\"Orbit\"}}") {
+    if !b.Append("{\"name\":\"type_text\",\"arguments\":{\"if_tab\":0,\"ref\":\"") || !b.Append(field) || !b.Append("\",\"text\":\"Orbit\"}}") {
         fail 14
     }
     let n = plan9.EncodeTwrite(tx[..], 7u16, 3u32, 0u64, body[..b.count])?
     let wrote = exchange(fd, tx[..n])?
     let size = plan9.DecodeRwrite(rx[..wrote])?
     guard size as usize == b.count else {
+        fail 15
+    }
+    var rejected = text.NewStringBuilder(body[..])
+    if !rejected.Append("{\"name\":\"type_text\",\"arguments\":{\"if_tab\":1,\"ref\":\"") || !rejected.Append(field) || !rejected.Append("\",\"text\":\"Stale\"}}") {
+        fail 14
+    }
+    let stale = plan9.EncodeTwrite(tx[..], 9u16, 3u32, 0u64, body[..rejected.count])?
+    let denied = exchangeKind(fd, tx[..stale], plan9.P9_RLERROR)?
+    let reason = plan9.DecodeRlerror(rx[..denied])?
+    guard reason == plan9.P9_EACCES else {
         fail 15
     }
     var click = text.NewStringBuilder(body[..])
@@ -137,7 +151,7 @@ func sharedPage(addr: str, fd: i32) -> !void uses /net:rw, /io/stdout:wo {
     guard str.contains(data.as_str(), "Signal received from Orbit") else {
         fail 17
     }
-    println("PASS policy, MCP discovery and cross-transport typing, click and Markdown")
+    println("PASS policy, MCP discovery, stale 9P action refusal, cross-transport typing, click and Markdown")
 }
 
 func tabLimits(addr: str) -> !void uses /net:rw, /io/stdout:wo {

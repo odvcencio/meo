@@ -30,6 +30,8 @@ func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.Ce
 func toolLabel(kind: u8) -> str {
     return match kind {
         agent.ACT_NEW_TAB => "Open tab",
+        agent.ACT_REPLAY => "Replay offline",
+        agent.ACT_COMPARE => "Compare tabs",
         agent.ACT_CLOSE_TAB => "Close tab",
         agent.ACT_SWITCH_TAB => "Switch tab",
         agent.ACT_LIST_TABS => "List tabs",
@@ -72,6 +74,12 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
         p = text.Put(resp_out, p, b"\"}")
         return agent.RpcResult(req, result[..p], out)
     }
+    // Check before touching a cell, including for reads and captures. The
+    // event loop finishes one request before processing another tab change.
+    if act.if_tab.is_some() && act.if_tab.val != desk.tabs[desk.active].id {
+        compositor.Record(&mut desk, "MCP", "Tab changed", act.if_tab.val, false)
+        return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"active tab changed\"}", out)
+    }
     if act.kind == agent.ACT_SCREENSHOT {
         // Always ask the active cell for a fresh in-band display list. A
         // headless client may never have presented a frame to a window.
@@ -103,7 +111,7 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
 
 func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var scratch: [131072]u8
-    if act.kind >= agent.ACT_VIEWPORT && act.kind <= agent.ACT_SCROLL {
+    if (act.kind >= agent.ACT_VIEWPORT && act.kind <= agent.ACT_SCROLL) || act.kind == agent.ACT_REPLAY || act.kind == agent.ACT_COMPARE {
         return workspaceTool(act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)
     }
     if act.kind == agent.ACT_LIST_TABS {
@@ -169,7 +177,7 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     }
     if act.kind == agent.ACT_GET_POLICY {
         var pj: [32768]u8
-        let pn = protocol.FormatPolicyJson(policy, pj[..])
+        let pn = activePolicy(policy, pj[..])
         var p = text.Put(resp_out, 0, b"{\"ok\":true,\"policy\":")
         p = text.Put(resp_out, p, pj[0..pn])
         p = text.Put(resp_out, p, b"}")
@@ -183,6 +191,9 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
             var p = text.Put(resp_out, 0, b"{\"ok\":true,\"navigated\":true,\"url\":\"")
             p = protocol.AppendJsonEscaped(resp_out, p, cur_url[0..* cur_url_len])
             return text.Put(resp_out, p, b"\"}")
+        }
+        if desk.tabs[desk.active].offline {
+            return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"navigation blocked in offline replay\"}")
         }
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"navigate failed\"}")
     }

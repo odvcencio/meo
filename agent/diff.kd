@@ -1,0 +1,141 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.text
+)
+
+func lineEnd(s: []u8, pos: usize) -> usize {
+    let nl = text.FindByte(s[pos..], 10)
+    return if nl.is_some() {
+        pos + nl.val + 1
+    } else {
+        s.len
+    }
+}
+
+// Keep the start of the edit in view even on a long, single-line page.
+// Use grapheme boundaries so the excerpt never splits a combined character.
+func excerpt(s: []u8, common: usize, offset: &mut usize, clipped: &mut bool) -> []u8 {
+    if s.len <= 512 {
+        return s
+    }
+    * clipped = true
+    var begin: usize
+    while begin + 96 < common {
+        let next = protocol.ClusterEnd(s, begin)
+        if next > common {
+            break
+        }
+        begin = next
+    }
+    var end = begin
+    while end < s.len {
+        let next = protocol.ClusterEnd(s, end)
+        if next - begin > 512 {
+            break
+        }
+        end = next
+    }
+    * offset += begin
+    return s[begin..end]
+}
+
+// Look for a nearby unchanged line after an insertion or deletion. Empty
+// paragraphs alone are poor anchors on a page with many short list items.
+func nextMatch(s: []u8, start: usize, target: []u8) -> usize {
+    if text.TrimAscii(target).len == 0 {
+        return 0
+    }
+    var pos = start
+    for i in 0..8 {
+        if pos == s.len {
+            break
+        }
+        let end = lineEnd(s, pos)
+        if text.Equal(s[pos..end], target) {
+            return pos
+        }
+        pos = end
+    }
+    return 0
+}
+
+// Linear scan with bounded lookahead to resync after an insertion.
+// Output and work stay bounded even when both pages are entirely different.
+func TabDiff(before: []u8, after: []u8, base: u32, active: u32, moreBefore: bool, moreAfter: bool, mut out: []mut u8) -> usize {
+    if !text.ValidUTF8(before) || !text.ValidUTF8(after) {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"invalid page text\"}")
+    }
+    var p = text.Put(out, 0, b"{\"ok\":true,\"taint\":\"untrusted_web\",\"base_id\":")
+    p = protocol.appendU32Ascii(out, p, base)
+    p = text.Put(out, p, b",\"active_id\":")
+    p = protocol.appendU32Ascii(out, p, active)
+    p = text.Put(out, p, b",\"changes\":[")
+    var i: usize
+    var j: usize
+    var count: usize
+    var clipped = moreBefore || moreAfter
+    while i < before.len || j < after.len {
+        var a = lineEnd(before, i)
+        var b = lineEnd(after, j)
+        if text.Equal(before[i..a], after[j..b]) {
+            i = a
+            j = b
+            continue
+        }
+        var common: usize
+        while i + common < a && j + common < b && before[i + common] == after[j + common] {
+            common += 1
+        }
+        if (moreBefore && i + common == before.len) || (moreAfter && j + common == after.len) {
+            break
+        }
+        if count == 16 || p + 6400 > out.len {
+            clipped = true
+            break
+        }
+        let insert = nextMatch(after, b, before[i..a])
+        let remove = nextMatch(before, a, after[j..b])
+        if insert > 0 && (remove == 0 || insert - j <= remove - i) {
+            a = i
+            b = insert
+            common = 0
+        } else if remove > 0 {
+            a = remove
+            b = j
+            common = 0
+        }
+        var left = i
+        var right = j
+        let previous = excerpt(before[i..a], common, &mut left, &mut clipped)
+        let current = excerpt(after[j..b], common, &mut right, &mut clipped)
+        if count > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"before_offset\":")
+        p = protocol.appendU32Ascii(out, p, left as u32)
+        p = text.Put(out, p, b",\"after_offset\":")
+        p = protocol.appendU32Ascii(out, p, right as u32)
+        p = text.Put(out, p, b",\"before\":\"")
+        p = protocol.AppendJsonEscaped(out, p, previous)
+        p = text.Put(out, p, b"\",\"after\":\"")
+        p = protocol.AppendJsonEscaped(out, p, current)
+        p = text.Put(out, p, b"\"}")
+        count += 1
+        i = a
+        j = b
+    }
+    p = text.Put(out, p, if count > 0 {
+        b"],\"status\":\"different\""
+    } else if clipped {
+        b"],\"status\":\"incomplete\""
+    } else {
+        b"],\"status\":\"identical\""
+    })
+    return text.Put(out, p, if clipped {
+        b",\"truncated\":true}"
+    } else {
+        b",\"truncated\":false}"
+    })
+}

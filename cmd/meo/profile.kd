@@ -116,6 +116,9 @@ func stored(url: []u8, tab: u32) -> []u8 {
 // Derive the namespace from the final URL held by the supervisor. The
 // renderer can update values, never the tab, origin or file name.
 func pullStorage(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:exec {
+    if desk.tabs[desk.active].offline {
+        return true
+    }
     var key: [272]u8
     let n = protocol.StorageKey(url, key[..])
     if n == 0 {

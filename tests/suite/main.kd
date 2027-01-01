@@ -412,6 +412,27 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
     println("PASS terminal output, default mutation denial and opt-in script evaluation")
     let scroll = b"{\"name\":\"scroll_to\",\"arguments\":{\"y\":108}}\n"
     let tree = b"{\"name\":\"get_a11y_tree\"}\n"
+    let replay = """
+{"name":"new_tab"}
+{"name":"close_tab","arguments":{"id":0}}
+{"name":"replay_tab"}
+{"name":"compare_tabs","arguments":{"id":1}}
+{"name":"new_tab"}
+{"name":"close_tab","arguments":{"id":1}}
+{"name":"switch_tab","arguments":{"id":2}}
+{"name":"reload"}
+{"name":"list_tabs"}
+
+"""
+    guard compare("about:meo", "activity", replay.bytes()) else {
+        return 1
+    }
+    let result = output[..used].as_str()
+    guard str.contains(result, "\"status\":\"identical\"") && str.contains(result, "\"id\":2,\"active\":true,\"url\":\"about:meo\",\"offline\":true,\"source_id\":1,\"blocked_requests\":1") else {
+        eprintln("Replay did not stay offline after closing its source")
+        return 1
+    }
+    println("PASS offline replay retains its identity after tab compaction")
     guard compare("about:meo", "elements", tree) && compare("about:guide", "reader", scroll) && compare("about:lab", "activity", tree) else {
         return 1
     }

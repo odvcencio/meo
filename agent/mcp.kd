@@ -19,6 +19,7 @@ struct ToolAction {
     kind: u8,
     ref_id: u32,
     number: u32,
+    if_tab: ?u32,
     arg_buf: [2048]u8,
     arg_len: usize,
 }
@@ -50,6 +51,8 @@ const (
     ACT_KEY: u8 = 23
     ACT_OPTIONS: u8 = 24
     ACT_SELECT: u8 = 25
+    ACT_REPLAY: u8 = 26
+    ACT_COMPARE: u8 = 27
 )
 
 func readNumber(args: []u8, field: []u8) -> ?u32 {
@@ -120,6 +123,7 @@ func parseRefId(raw: []u8) -> u32 {
 
 func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut ToolAction, err_out: &mut []u8) -> u8 {
     act.kind = ACT_NONE
+    act.if_tab = none
     act.ref_id = 0u32
     act.number = 0u32
     act.arg_len = 0
@@ -133,6 +137,13 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         args = json_body[field.val.start..field.val.end]
         if args[0] != 123u8 {
             *err_out = b"arguments must be an object"
+            return MCP_ERR_BAD_REQ
+        }
+    }
+    if json.FindFieldValue(args, b"if_tab").is_some() {
+        act.if_tab = readNumber(args, b"if_tab")
+        if act.if_tab.is_none() {
+            *err_out = b"expected if_tab to be a nonnegative tab ID"
             return MCP_ERR_BAD_REQ
         }
     }
@@ -244,6 +255,8 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     }
     let workspace = match name {
         "new_tab" => ACT_NEW_TAB,
+        "replay_tab" => ACT_REPLAY,
+        "compare_tabs" => ACT_COMPARE,
         "switch_tab" => ACT_SWITCH_TAB,
         "close_tab" => ACT_CLOSE_TAB,
         "go_back" => ACT_BACK,
@@ -265,7 +278,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
                 *err_out = b"expected either ref or y"
                 return MCP_ERR_BAD_REQ
             }
-        } else if workspace == ACT_SWITCH_TAB || workspace == ACT_CLOSE_TAB || workspace == ACT_SCROLL {
+        } else if workspace == ACT_SWITCH_TAB || workspace == ACT_CLOSE_TAB || workspace == ACT_COMPARE || workspace == ACT_SCROLL {
             let value = readNumber(args, if workspace == ACT_SCROLL {
                 b"y"
             } else {
@@ -414,29 +427,31 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
 func ToolsListJson() -> []u8 {
     return """
 {"tools":[
-  {"name":"list_tabs","description":"List open tabs. IDs survive closing earlier tabs.","inputSchema":{"type":"object","properties":{}}},
-  {"name":"new_tab","description":"Open and select an isolated tab at about:meo.","inputSchema":{"type":"object","properties":{}}},
-  {"name":"switch_tab","description":"Select a tab and keep its document state.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
-  {"name":"close_tab","description":"Close a tab by ID. The last tab stays open.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
-  {"name":"navigate","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
-  {"name":"go_back","inputSchema":{"type":"object","properties":{}}},
-  {"name":"go_forward","inputSchema":{"type":"object","properties":{}}},
-  {"name":"reload","inputSchema":{"type":"object","properties":{}}},
-  {"name":"get_viewport","description":"Read active tab ID, document height, scroll offset and viewport dimensions in pixels.","inputSchema":{"type":"object","properties":{}}},
-  {"name":"get_screenshot","description":"Capture the active page viewport as a PNG image. Excludes the browser controls and other tabs.","inputSchema":{"type":"object","properties":{}}},
-  {"name":"scroll_to","description":"Scroll to an element ref or to an absolute y coordinate in pixels.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"y":{"type":"integer","minimum":0,"maximum":999999999}},"oneOf":[{"required":["y"]},{"required":["ref"]}]}},
-  {"name":"find_elements","description":"Find up to 24 accessible elements by exact role and part of their name. With no filters, list focusable controls. Pass offset for more.","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
-  {"name":"list_options","description":"List up to 24 visible labels in a native single select by ref. Filter by part of a label, and page using offset.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
-  {"name":"select_option","description":"Select a native dropdown option by ref and one exact label or value. Fires input and change when the selection changes.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"label":{"type":"string"},"value":{"type":"string"}},"required":["ref"],"oneOf":[{"required":["label"]},{"required":["value"]}]}},
-  {"name":"press_key","inputSchema":{"type":"object","properties":{"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},
-  {"name":"get_a11y_tree","description":"Read accessible nodes and boxes. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8192}}}},
-  {"name":"get_page_text","description":"Read Markdown in UTF-8 byte ranges. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":122880}}}},
-  {"name":"extract_tables","inputSchema":{"type":"object","properties":{}}},
-  {"name":"click","inputSchema":{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]}},
-  {"name":"type_text","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},
-  {"name":"eval_module","description":"Run an ES module in the page cell and return its JSON default export. Optional imports map package names to URLs.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"imports":{"type":"object"}},"required":["code"]}},
-  {"name":"eval_script","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},
-  {"name":"get_policy","inputSchema":{"type":"object","properties":{}}}
+  {"name":"list_tabs","description":"List open tabs. IDs survive closing earlier tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"new_tab","description":"Open and select an isolated tab at about:meo.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"replay_tab","description":"Open a disposable offline replay of the active tab's initial page load. Requires replayable=true. Later edits are excluded. Close the new tab to discard it.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"compare_tabs","description":"Compare the readable text of another tab (before) with the active tab (after). Returns bounded, untrusted excerpts and UTF-8 byte offsets without switching tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
+  {"name":"switch_tab","description":"Select a tab and keep its document state.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
+  {"name":"close_tab","description":"Close a tab by ID. The last tab stays open.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
+  {"name":"navigate","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"url":{"type":"string"}},"required":["url"]}},
+  {"name":"go_back","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"go_forward","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"reload","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"get_viewport","description":"Read active tab ID, document height, scroll offset and viewport dimensions in pixels.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"get_screenshot","description":"Capture the active page viewport as a PNG image. Excludes the browser controls and other tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"scroll_to","description":"Scroll to an element ref or to an absolute y coordinate in pixels.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"y":{"type":"integer","minimum":0,"maximum":999999999}},"oneOf":[{"required":["y"]},{"required":["ref"]}]}},
+  {"name":"find_elements","description":"Find up to 24 accessible elements by exact role and part of their name. With no filters, list focusable controls. Pass offset for more.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
+  {"name":"list_options","description":"List up to 24 visible labels in a native single select by ref. Filter by part of a label, and page using offset.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
+  {"name":"select_option","description":"Select a native dropdown option by ref and one exact label or value. Fires input and change when the selection changes.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"label":{"type":"string"},"value":{"type":"string"}},"required":["ref"],"oneOf":[{"required":["label"]},{"required":["value"]}]}},
+  {"name":"press_key","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},
+  {"name":"get_a11y_tree","description":"Read accessible nodes and boxes. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8192}}}},
+  {"name":"get_page_text","description":"Read Markdown in UTF-8 byte ranges. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":122880}}}},
+  {"name":"extract_tables","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"click","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"}},"required":["ref"]}},
+  {"name":"type_text","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},
+  {"name":"eval_module","description":"Run an ES module in the page cell and return its JSON default export. Optional imports map package names to URLs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"code":{"type":"string"},"imports":{"type":"object"}},"required":["code"]}},
+  {"name":"eval_script","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"code":{"type":"string"}},"required":["code"]}},
+  {"name":"get_policy","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}}
 ]}
 """.bytes()
 }

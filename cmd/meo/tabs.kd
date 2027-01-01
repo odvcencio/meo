@@ -38,12 +38,18 @@ func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlL
         desk.active = idx
     }
     * urlLen = text.Put(url[..], 0, compositor.Current(&desk))
-    var ack: [32]u8
-    let _sync = ipcCall(origin, protocol.OP_STORAGE, 1, stored(url[..* urlLen], 0), ack[..])
+    if !desk.tabs[idx].offline {
+        var ack: [32]u8
+        let _sync = ipcCall(origin, protocol.OP_STORAGE, 1, stored(url[..* urlLen], 0), ack[..])
+    }
     resetPanel()
 }
 
-func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /fs:ro, /proc:exec {
+func openTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, replay: bool) -> bool uses /fs:ro, /proc:exec {
+    if replay && !desk.tabs[desk.active].replayable {
+        desk.note = "This page has no offline replay."
+        return false
+    }
     if desk.nextId > 999999999u32 {
         return false
     }
@@ -64,11 +70,24 @@ func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize
         return false
     }
     var status: [256]u8
-    if ipcCall(&mut h.val, protocol.OP_METRICS, 0u8, protocol.advances[..], status[..]).is_none() || ipcCall(&mut h.val, protocol.OP_BUILTIN, if desk.lensOpen {
-        0u8
+    let page = if replay {
+        compositor.Current(&desk)
     } else {
-        1u8
-    }, b"about:meo", status[..]).is_none() {
+        b"about:meo"
+    }
+    let ready = ipcCall(&mut h.val, protocol.OP_METRICS, 0u8, protocol.advances[..], status[..]).is_some()
+    let initialized = ready && (if replay {
+        restoreReplay(&mut h.val, page)
+    } else {
+        ipcCall(&mut h.val, protocol.OP_BUILTIN, if desk.lensOpen {
+            0u8
+        } else {
+            1u8
+        }, page, status[..]).is_some()
+    }
+    )
+    if !initialized {
+        desk.note = "Could not open the new tab. The current tab is unchanged."
         release(&mut h.val)
         return false
     }
@@ -76,11 +95,15 @@ func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize
     desk.count += 1
     parked[slot] = h.val
     desk.tabs[slot].id = desk.nextId
+    desk.tabs[slot].offline = replay
+    desk.tabs[slot].replayable = !replay
+    desk.tabs[slot].sourceId = desk.tabs[desk.active].id
+    desk.tabs[slot].blocked = 0
     desk.nextId += 1u32
     desk.tabs[slot].index = 0
     desk.tabs[slot].count = 0
     desk.tabs[slot].titleLen = 0
-    compositor.WriteAddress(&mut desk.tabs[slot].entries[0], b"about:meo")
+    compositor.WriteAddress(&mut desk.tabs[slot].entries[0], page)
     desk.tabs[slot].count = 1
     activate(slot, origin, url, urlLen)
     return true
@@ -88,13 +111,22 @@ func newTab(origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize
 
 func closeTab(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) uses /proc:exec {
     if idx == desk.active {
-        let other = if idx > 0 {
+        var other = if idx > 0 {
             idx - 1
         } else {
             1
         }
+        if desk.tabs[idx].offline {
+            for i in 0..desk.count {
+                if desk.tabs[i].id == desk.tabs[idx].sourceId {
+                    other = i
+                    break
+                }
+            }
+        }
         activate(other, origin, url, urlLen)
     }
+    dropRecording(desk.tabs[idx].id)
     for i in 0..sites.len {
         if sites[i].tab == desk.tabs[idx].id + 1u32 {
             sites[i].length = 0
@@ -143,8 +175,8 @@ func readLens(origin: &mut cell.CellHandle) -> bool uses /proc:exec {
 
 func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var payload: [8]u8
-    if action == compositor.ADD {
-        return newTab(origin, url, urlLen)
+    if action == compositor.ADD || action == compositor.REPLAY {
+        return openTab(origin, url, urlLen, action == compositor.REPLAY)
     } else if action == compositor.SELECT {
         activate(desk.selected, origin, url, urlLen)
     } else if action == compositor.CLOSE {
@@ -164,7 +196,11 @@ func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
         var target: [2048]u8
         let n = addressTarget(desk.address.bytes[..desk.address.len], target[..])
         if n == 0 || !navigate(target[..n], policy, origin, broker, url, urlLen) {
-            desk.note = "Could not open address. Check the URL, network and access policy."
+            desk.note = if desk.tabs[desk.active].offline {
+                "Offline replay. Switch tabs to open an address."
+            } else {
+                "Could not open address. Check the URL, network and access policy."
+            }
             desk.editing = true
             desk.cursor = desk.address.len
             desk.replace = true
@@ -215,16 +251,52 @@ func listTabs(mut out: []mut u8) -> usize {
         p = text.Put(out, p, b",\"url\":\"")
         let entry = &desk.tabs[i].entries[desk.tabs[i].index]
         p = protocol.AppendJsonEscaped(out, p, entry.bytes[0..entry.len])
-        p = text.Put(out, p, b"\"}")
+        p = text.Put(out, p, b"\"")
+        let tab = &desk.tabs[i]
+        if tab.offline {
+            p = text.Put(out, p, b",\"offline\":true,\"source_id\":")
+            p = protocol.appendU32Ascii(out, p, tab.sourceId)
+            p = text.Put(out, p, b",\"blocked_requests\":")
+            p = protocol.appendU32Ascii(out, p, tab.blocked)
+        } else if tab.replayable {
+            p = text.Put(out, p, b",\"replayable\":true")
+        }
+        p = text.Put(out, p, b"}")
     }
     return text.Put(out, p, b"]}")
+}
+
+// Query both cells directly. Activating the other tab would change focus,
+// scroll state and shared storage just to obtain a comparison.
+func compareTabs(id: u32, origin: &mut cell.CellHandle, mut out: []mut u8) -> usize uses /proc:exec {
+    for i in 0..desk.count {
+        if desk.tabs[i].id == id && i != desk.active {
+            var query: [8]u8
+            protocol.PutU32Le(query[..], 4, protocol.READ_PAGE_BYTES as u32)
+            arena comparison(262144) {
+                let a = comparison.alloc_zeroed(protocol.READ_PAGE_BYTES + 4)
+                let b = comparison.alloc_zeroed(protocol.READ_PAGE_BYTES + 4)
+                let before = ipcCall(&mut parked[i], protocol.OP_QUERY_MARKDOWN, 4u8, query[..], a)
+                let after = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 4u8, query[..], b)
+                if before.is_none() || after.is_none() || before.val.len < 4 || after.val.len < 4 {
+                    return text.Put(out, 0, b"{\"ok\":false,\"error\":\"page text unavailable\"}")
+                }
+                return agent.TabDiff(before.val[4..], after.val[4..], id, desk.tabs[desk.active].id, protocol.GetU32Le(before.val, 0) != 0, protocol.GetU32Le(after.val, 0) != 0, out)
+            }
+        }
+    }
+    return text.Put(out, 0, b"{\"ok\":false,\"error\":\"expected another open tab\"}")
 }
 
 // Window and agent share the same lifecycle, history and renderer handles.
 // The tool's ID is stable even when the tab strip compacts after a close.
 func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    if act.kind == agent.ACT_COMPARE && policy.allow_mutate {
+        return compareTabs(act.number, origin, out)
+    }
     let action = match act.kind {
         agent.ACT_NEW_TAB => compositor.ADD,
+        agent.ACT_REPLAY => compositor.REPLAY,
         agent.ACT_SWITCH_TAB => compositor.SELECT,
         agent.ACT_CLOSE_TAB => compositor.CLOSE,
         agent.ACT_BACK => compositor.BACK,
@@ -264,6 +336,9 @@ func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, ori
                 return text.Put(out, 0, b"{\"ok\":false,\"error\":\"element unavailable\"}")
             }
         } else if !windowStep(action, policy, origin, broker, url, urlLen) {
+            if action == compositor.REPLAY {
+                return text.Put(out, 0, b"{\"ok\":false,\"error\":\"offline replay unavailable\"}")
+            }
             return text.Put(out, 0, b"{\"ok\":false,\"error\":\"tab or history action unavailable\"}")
         }
         * dirty = true

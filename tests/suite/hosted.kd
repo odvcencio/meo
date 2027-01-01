@@ -163,10 +163,10 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
     if extra > 4 || extra % 2 != 0 {
         return 2
     }
-    let hosts = ["hn.algolia.com", "play.vuejs.org", "hn.algolia.com"]
-    let pages = ["https://hn.algolia.com/", "https://play.vuejs.org/", "https://hn.algolia.com/"]
-    let shots = ["about.png", "toggle.png", "hn-search.png"]
-    let minimum = [2097152u64, 5242880u64, 2097152u64]
+    let hosts = ["hn.algolia.com", "play.vuejs.org", "hn.algolia.com", "hn.algolia.com"]
+    let pages = ["https://hn.algolia.com/", "https://play.vuejs.org/", "https://hn.algolia.com/", "https://hn.algolia.com/about"]
+    let shots = ["about.png", "toggle.png", "hn-search.png", "hn-replay.png"]
+    let minimum = [2097152u64, 5242880u64, 2097152u64, 2097152u64]
     let actions = ["\",\"role\":\"link\",\"name\":\"About\"", "\",\"role\":\"button\",\"name\":\"SSR OFF\""]
     for i in 0..hosts.len {
         var args = ["--desktop-web", "--mcp-stdio", "--script-stats", "--allow-mutate", "--allow-origin", hosts[i], "--renderer", "gpu", "--window-shot", shots[i], pages[i], "", "", "", "", "", "", ""]
@@ -210,6 +210,18 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
             assert(str.contains(stats, "cors_requests=0 "))
         }
         let initial = ask(&b, "{\"name\":\"get_page_text\"}\n")
+        if i == 3 {
+            // A new instance opens this route without the preferences that
+            // the search page writes before the ordinary Help → About path.
+            assert(str.contains(initial, "How it works") && str.contains(initial, "HackerNews API"))
+            let copy = ask(&b, "{\"name\":\"replay_tab\",\"arguments\":{\"if_tab\":0}}\n")
+            assert(str.contains(copy, "\"offline\":true,\"source_id\":0,\"blocked_requests\":0"))
+            let diff = ask(&b, "{\"name\":\"compare_tabs\",\"arguments\":{\"id\":0,\"if_tab\":1}}\n")
+            assert(str.contains(diff, "\"status\":\"identical\""))
+            finishBrowser(&b, child.val)
+            println("PASS React replay matched the live About page with no new requests")
+            continue
+        }
         if i == 2 {
             assert(str.contains(initial, "points|") && str.contains(initial, "results (") && !str.contains(initial, "Hosting SQLite databases on GitHub Pages"))
             searchHosted(&b)
@@ -235,6 +247,7 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
             assert(str.contains(after, "How it works") && str.contains(after, "HackerNews API") && !str.contains(after, "Advanced search syntax"))
             let tabs = ask(&b, "{\"name\":\"list_tabs\"}\n")
             assert(str.contains(tabs, "https://hn.algolia.com/about"))
+            expectDenied(&b, "{\"name\":\"replay_tab\",\"arguments\":{\"if_tab\":0}}\n", "offline replay unavailable")
         } else {
             assert(str.contains(after, "SSR ON") && !str.contains(after, "SSR OFF"))
             assert(str.contains(after, "src/App.vue") && str.contains(after, "Import Map"))

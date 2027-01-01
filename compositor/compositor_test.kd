@@ -188,6 +188,19 @@ test "Mac command shortcuts preserve text and page input" {
     assert(WindowAction(&mut b, &enter) == GO)
 }
 
+test "offline replay in the tab strip is clickable only for an eligible page with space" {
+    var b: Browser
+    b.count = 1
+    b.mx = 425
+    b.my = 23
+    assert(pointerAction(&mut b) != REPLAY)
+    b.tabs[0].replayable = true
+    assert(pointerAction(&mut b) == REPLAY)
+    b.count = 4
+    b.mx = 980
+    assert(pointerAction(&mut b) != REPLAY)
+}
+
 test "direct cursor supports a click, held drag, release and wheel" {
     var b: Browser
     b.count = 1

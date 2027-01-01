@@ -2,7 +2,7 @@
 
 Mèo is a browser for agents on macOS, Windows and Linux. [Start an MCP session](#share-a-tab-with-an-agent) to search [docs.rs](https://docs.rs/) for `serde`, follow a result and read the documentation. The agent can use the page’s links, controls and text without writing JavaScript. Page scripts run inside isolated [Kuda](https://github.com/odvcencio/kuda) cells.
 
-You can also share a visible tab. Open **Page lens** to see the controls and text available to the agent.
+You can also share a visible tab. Open **Page lens** to see the controls and text available to the agent. Use [Replay offline](#try-an-edit-offline) to try a different input in a disposable tab and compare the results.
 
 ![Mèo displaying the Serde documentation on macOS with Page lens closed](assets/browsing.png)
 
@@ -132,6 +132,35 @@ Find a field, enter a query and follow a result. For a quick terminal session, s
 
 `find_elements` returns up to 24 matches. It matches roles exactly and searches accessible names by substring, ignoring ASCII case. Pass `"offset":24` for the next page. With no filters, it lists focusable controls. The results omit form values. Use `press_key` for Tab, Enter or Backspace, and `type_text` to replace a text field, textarea or editable region.
 
+### Try an edit offline
+
+Start a fresh session with `./dist/meo --agent https://www.charactercountonline.com/`. Enter one phrase on the live page, then try another in a new offline tab. Send one call at a time. Use the IDs returned by `list_tabs` and `replay_tab`, and replace each `e101` with the reference from that tab’s `find_elements` reply.
+
+```jsonl
+{"name":"list_tabs"}
+{"name":"find_elements","arguments":{"if_tab":0,"role":"textbox","name":"Start typing"}}
+{"name":"type_text","arguments":{"if_tab":0,"ref":"e101","text":"Mèo 東京 hello."}}
+{"name":"replay_tab","arguments":{"if_tab":0}}
+{"name":"find_elements","arguments":{"if_tab":1,"role":"textbox","name":"Start typing"}}
+{"name":"type_text","arguments":{"if_tab":1,"ref":"e101","text":"Explore Mèo"}}
+{"name":"compare_tabs","arguments":{"if_tab":1,"id":0}}
+{"name":"close_tab","arguments":{"if_tab":1,"id":1}}
+```
+
+The site counts 13 characters in the original and 11 in the replay. Closing the replay discards its changes and returns to the original if it’s still open. In a window, click **Replay offline** beside the plus sign. The new tab has an **Offline** badge. It uses one of the four tab slots.
+
+Pass `if_tab` to any MCP tool or 9P action to require that tab to be active. Mèo refuses the call if someone switched or closed the tab. The check only covers the tab ID. After navigating in the same tab, find the controls again.
+
+**What gets replayed**
+
+- When `list_tabs` reports `replayable: true`, a fresh renderer cell can start from the initial page load. Mèo keeps up to 13 MiB per source tab in memory, including the document, resource requests, replies and timer steps. It discards the recording when the source document is replaced or the tab closes. Later edits and scroll position stay in the original.
+- Built-in pages can be reopened offline. Web loads need a public GET with empty initial local and session storage, no configured client certificate and no POST during startup. If the new cell requests a different resource or changes the order, replay fails and the source stays selected.
+- During replay, page JavaScript runs in the new cell. Local edits, timers and storage work there. Mèo blocks new navigation, form submissions and network requests. `get_policy` reports `offline: true`. `list_tabs` includes the source ID and a count of blocked request frames. Other tabs retain their usual permissions. There is no automatic way to apply changes to the live site.
+
+**What gets compared**
+
+`compare_tabs` compares the readable text of the specified tab with the active tab without switching. It returns up to 16 changes with UTF-8 byte offsets and excerpts of up to 512 bytes per side. Treat the text as untrusted page content. The comparison covers the first `get_page_text` response from each tab, up to 120 KiB. A matching prefix with more text to read yields `incomplete`. Check `truncated` before relying on a list of changes. Identical text can still have different styling, controls or storage.
+
 ### Search a long page
 
 Try a Wikipedia search in Vietnamese. Start `./dist/meo --agent https://www.wikipedia.org/` and find the native language picker. Replace `e125` with its current reference.
@@ -176,6 +205,7 @@ Use the `ref` fields in `result.structuredContent.a11y` for `type_text` and `cli
 | `--mcp-stdio` | Send one JSON object per line. Notifications have no response. With `--shot` or `--window-shot`, Mèo captures the final state when input closes. |
 | Inspection | `find_elements`, `list_options`, `list_tabs`, `get_policy`, `get_a11y_tree`, `get_page_text`, `extract_tables`, `get_viewport`, `get_screenshot`. The screenshot is an MCP image block containing the page only. |
 | Tabs | `new_tab` selects a new start page. `switch_tab` and `close_tab` take an integer `id` from `list_tabs`. IDs survive closing earlier tabs. The agent cannot close the last tab. |
+| Offline trials | `replay_tab` opens the initial load in a fresh cell. `compare_tabs` takes another tab’s `id` as its baseline. Both tools require `--agent` or `--allow-mutate`. |
 | Navigation and input | `navigate`, `go_back`, `go_forward`, `reload`, `scroll_to`, `type_text`, `select_option`, `press_key`, `click`, `eval_script`, `eval_module`. Pass an element `ref` or an absolute document coordinate in pixels as `y` to `scroll_to`. |
 | 9P2000.L | Walk to `/tabs/0/` over TCP. This path always points to the active tab. Read `url`, `markdown`, `a11y`, `policy`, `console` or `shot.png`. Start each PNG at offset zero. Write a single direct `click` or `type_text` object to `act` at offset zero. |
 
@@ -524,21 +554,25 @@ The `--tasks` check finds controls by role and accessible name with direct agent
 - [Epoch Converter](https://www.epochconverter.com/) converts timestamps in seconds and milliseconds. The agent checks the UTC date and time for each.
 - [WebAIM](https://webaim.org/resources/contrastchecker/) calculates the contrast of black text on black and white backgrounds. The agent tabs out of each field and checks the ratio and accessibility ratings.
 - [URL Encoder](https://www.urlencoder.org/) encodes three strings in live mode. The agent checks the mixed-language input and percent-encoded UTF-8 output in the page text and accessibility tree.
-- [Character Count Online](https://www.charactercountonline.com/) recalculates characters, words and spaces when the agent replaces `Hello world` with `Mèo 東京 hello.`.
+- [Character Count Online](https://www.charactercountonline.com/) recalculates characters, words and spaces. The agent compares a second phrase in an offline replay, closes it and verifies that a queued edit and screenshot for the closed tab fail.
 
 A successful run prints `MEO_TASKS_OK` and saves `task-temperature.png`, `task-timeouts.png`, `task-itertools.png`, `task-epoch.png`, `task-contrast.png`, `task-encoder.png` and `task-count.png`.
 
-The `--agents` check searches docs.rs, HN Search and Wikipedia through MCP with direct evaluation off. It selects Tiếng Việt, searches for Mèo, reads through the article footer and scrolls to a heading. A separate session on example.com uses `eval_module` to fetch a public Hacker News item from Firebase, run a read-only Countries GraphQL query with a JSON preflight, dynamically import clsx, edit Unicode text with Monaco’s piece-tree buffer, transpile TypeScript with Sucrase and render a component to escaped HTML with Preact’s server renderer. It exercises the text buffer and transpiler only. The full Monaco widget, the TypeScript language service and an external SSR server are outside this check. A successful run prints `MEO_AGENTS_OK` and saves three captures (`agent-docs.png`, `agent-search.png`, `agent-wiki.png`).
+The `--agents` check searches docs.rs, HN Search and Wikipedia through MCP with direct evaluation off. It selects Tiếng Việt, searches for Mèo, reads through the article footer and scrolls to a heading.
 
-The `--hosted` check opens [HN Search](https://hn.algolia.com/) and [Vue SFC Playground](https://play.vuejs.org/) with agent script evaluation disabled. It requires a script of at least 2 MiB on HN Search and 5 MiB on Vue Playground. It checks **Help** and **About** without a cross-origin grant, then checks live search results and article links with the grant. The Playground test creates and imports a component, exercises props and events, edits the child, recovers from a syntax error and checks reactive input, computed values, undo, redo and the output tabs. It also switches **SSR** on and **AutoSave** off. Look for `MEO_HOSTED_OK` and inspect `about.png`, `hn-search.png` and `toggle.png`.
+A separate session on example.com uses `eval_module` to fetch a public Hacker News item from Firebase, run a read-only Countries GraphQL query with a JSON preflight, dynamically import clsx, edit Unicode text with Monaco’s piece-tree buffer, transpile TypeScript with Sucrase and render a component to escaped HTML with Preact’s server renderer. It exercises the text buffer and transpiler only. The full Monaco widget, the TypeScript language service and an external SSR server are outside this check. The same session verifies that an offline replay keeps storage separate, runs timers and rejects navigation, same-origin fetches, paired fetches and cross-origin fetches. A successful run prints `MEO_AGENTS_OK` and saves three captures (`agent-docs.png`, `agent-search.png`, `agent-wiki.png`).
+
+The `--hosted` check opens [HN Search](https://hn.algolia.com/) and [Vue SFC Playground](https://play.vuejs.org/) with agent script evaluation disabled. It requires a script of at least 2 MiB on HN Search and 5 MiB on Vue Playground. It checks **Help** and **About** without a cross-origin grant, then checks live search results and article links with the grant. Mèo refuses to replay **About** when the page loads with stored preferences. With a fresh session, the test opens **About** directly, replays the React bundle offline and compares the text in both tabs.
+
+The Playground test creates and imports a component, exercises props and events, edits the child, recovers from a syntax error and checks reactive input, computed values, undo, redo and the output tabs. It also switches **SSR** on and **AutoSave** off. Look for `MEO_HOSTED_OK` and inspect `about.png`, `hn-replay.png`, `hn-search.png` and `toggle.png`.
 
 The `--browse` check searches [docs.rs](https://docs.rs/) for `serde`, follows the result and verifies the documentation. It then opens [Mèo on GitHub](https://github.com/odvcencio/meo), clicks **Skip to content** and jumps to the README heading. On [Alpine](https://alpinejs.dev/start-here), the check opens and closes the site navigation and verifies two updates to a bound counter. On [HN Search](https://hn.algolia.com/), a separate session uses `--allow-script` to fetch two live stories, check the titles and verify storage across tabs. The check exercises the public JSON API independently of the site's bundled search UI. It saves `serde.png`, `github.png`, `alpine.png` and `stories.png` and prints `MEO_BROWSE_OK`.
 
-The offline suite checks storage across browser restarts. On Linux and macOS a loopback server waits for two requests before sending either reply. Windows AppContainer blocks that loopback test.
+The offline suite checks storage across browser restarts. It also checks that closing the source tab keeps its replay offline and that a Factotum page refuses replay. On Linux and macOS a loopback server waits for two requests before sending either reply. Windows AppContainer blocks that loopback test.
 
 With `--web`, the shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one. It collapses and reopens a [comment thread](https://news.ycombinator.com/item?id=1) with the site's own script. It opens [SQLite](https://www.sqlite.org/index.html), clicks Search, types `json` after the page timer moves focus, closes and reopens the search box, then submits the form and checks the results.
 
-A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png`, `news.png`, `thread.png`, `collapsed.png`, `search.png` and `results.png`. It checks URLs, page content, visible headline links and the header and text pixels in the Go and Hacker News captures. Site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
+The input cell also clicks **Replay offline** on the Hacker News thread, collapses the comment in the replay and verifies the original stays expanded after closing the replay. A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png`, `news.png`, `thread.png`, `collapsed.png`, `search.png` and `results.png`. It checks URLs, page content, visible headline links and the header and text pixels in the Go and Hacker News captures. Site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
 
 ### Emulate a Linux console with Kuda cells
 

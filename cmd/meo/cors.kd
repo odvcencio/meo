@@ -52,6 +52,9 @@ func webAsset(broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, pa
 }
 
 func anonymousRead(broker: &mut cell.CellHandle, origin: []u8, url: []u8, kind: u8, mode: []u8, mut body: []mut u8) -> usize uses /proc:exec {
+    if desk.tabs[desk.active].offline {
+        return 0
+    }
     var policy = protocol.DefaultPolicy()
     let checked = protocol.CheckNavigation(&policy, url)
     if checked.err != 0 {

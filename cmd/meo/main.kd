@@ -303,6 +303,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     desk.count = 1
     desk.nextId = 1u32
     desk.mutable = policy.allow_mutate
+    recordLoads = windowMode || policy.allow_mutate
     desk.mcp = mcpAddr.len > 0 || stdio
     desk.plan9 = plan9Addr.len > 0
     defer closeParked()

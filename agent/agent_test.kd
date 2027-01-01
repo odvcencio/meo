@@ -140,6 +140,59 @@ test "workspace tools distinguish reads from changes and require bounded numbers
     assert(ParseToolCall(&p, b"{\"name\":\"scroll_to\",\"arguments\":{\"y\":1000000000}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
 }
 
+test "offline replay and comparison require tab access and a valid base id" {
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    var msg: []u8 = b""
+    let replay = b"{\"name\":\"replay_tab\"}"
+    let diff = b"{\"name\":\"compare_tabs\",\"arguments\":{\"id\":0}}"
+    assert(ParseToolCall(&p, replay, &mut act, &mut msg) == MCP_ERR_DENIED)
+    assert(ParseToolCall(&p, diff, &mut act, &mut msg) == MCP_ERR_DENIED)
+    p.allow_mutate = true
+    assert(ParseToolCall(&p, replay, &mut act, &mut msg) == MCP_OK && act.kind == ACT_REPLAY)
+    assert(ParseToolCall(&p, b"{\"name\":\"replay_tab\",\"arguments\":{\"if_tab\":0}}", &mut act, &mut msg) == MCP_OK)
+    assert(act.if_tab.is_some() && act.if_tab.val == 0)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_screenshot\",\"arguments\":{\"if_tab\":null}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_page_text\",\"arguments\":{\"if_tab\":\"0\"}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, diff, &mut act, &mut msg) == MCP_OK && act.kind == ACT_COMPARE && act.number == 0)
+    assert(act.if_tab.is_none())
+    assert(ParseToolCall(&p, b"{\"name\":\"compare_tabs\"}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"compare_tabs\",\"arguments\":{\"id\":-1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+}
+
+test "tab comparison escapes untrusted text and distinguishes partial reads from equality" {
+    var out: [16384]u8
+    let a = "same\nMèo 東京\nend\n".bytes()
+    let b = "same\n\"שלום\"\nMèo 東京\nend\n".bytes()
+    let n = TabDiff(a, b, 1, 2, false, false, out[..])
+    let result = out[..n].as_str()
+    assert(validObject(out[..n]) && str.contains(result, "\"taint\":\"untrusted_web\""))
+    assert(str.contains(result, "\"before_offset\":5,\"after_offset\":5,\"before\":\"\",\"after\":\"\\\"שלום\\\"\\n\""))
+    assert(str.contains(result, "\"status\":\"different\"") && !str.contains(result, "東京"))
+    let same = TabDiff(a, a, 0, 1, false, false, out[..])
+    assert(str.contains(out[..same].as_str(), "\"status\":\"identical\""))
+    let partial = TabDiff(a[..3], a, 0, 1, true, false, out[..])
+    assert(str.contains(out[..partial].as_str(), "\"status\":\"incomplete\",\"truncated\":true"))
+    let extra = TabDiff(b, a, 0, 1, false, true, out[..])
+    assert(str.contains(out[..extra].as_str(), "\"status\":\"different\",\"truncated\":true"))
+    let lines = TabDiff(b"one\nend\n", b"one\ninsert\nmore\nend\n", 0, 1, false, false, out[..])
+    assert(str.contains(out[..lines].as_str(), "\"before\":\"\",\"after\":\"insert\\nmore\\n\""))
+    assert(!str.contains(out[..lines].as_str(), "end"))
+}
+
+test "tab comparison includes the changed text after a long UTF-8 prefix" {
+    var out: [16384]u8
+    var s: [1024]u8
+    var n: usize
+    for i in 0..80 {
+        n = text.Put(s[..], n, "Mèo Café ".bytes())
+    }
+    let end = text.Put(s[..], n, "新".bytes())
+    let size = TabDiff(s[..n], s[..end], 0, 1, false, false, out[..])
+    let result = out[..size].as_str()
+    assert(text.ValidUTF8(out[..size]) && validObject(out[..size]) && str.contains(result, "新") && str.contains(result, "\"truncated\":true"))
+}
+
 test "image responses preserve the RPC id, carry one image and silence notifications" {
     var req: Request
     var out: [512]u8

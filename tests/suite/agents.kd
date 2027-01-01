@@ -4,6 +4,42 @@ pkg main
 
 import std.text
 
+func expectDenied(b: &Browser, call: str, reason: str) uses /proc:exec {
+    assert(proc.cell_pipe_write(b.writer, call.bytes()).err == 0)
+    let failure = readReply(b)
+    assert(failure.starts_with("{\"ok\":false,") && str.contains(failure, reason))
+}
+
+// Commands are data on stdio. Only the origin cell evaluates the probes.
+func replayIsolation(b: &Browser) uses /proc:exec, /io/stdout:wo {
+    let read = "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"export default [localStorage.getItem('title'),sessionStorage.getItem('check')]\"}}\n"
+    let replay = "{\"name\":\"replay_tab\"}\n"
+    let _write = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"localStorage.title='live';sessionStorage.check='fresh';\"}}\n")
+    let _copy = ask(b, replay)
+    let policy = ask(b, "{\"name\":\"get_policy\"}\n")
+    assert(str.contains(policy, "\"offline\":true") && str.contains(policy, "\"web_resources\":false"))
+    assert(str.contains(ask(b, read), "[null,null]"))
+    expectDenied(b, replay, "offline replay unavailable")
+    expectDenied(b, "{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://example.com/\"}}\n", "navigation blocked")
+    let _same = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"localStorage.title='offline';sessionStorage.check='tab';fetch('/').then(()=>localStorage.net='online').catch(()=>localStorage.net='denied');\"}}\n")
+    let _cross = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"fetch('https://hacker-news.firebaseio.com/v0/item/2.json').then(()=>localStorage.cors='online').catch(()=>localStorage.cors='denied');\"}}\n")
+    let _pair = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"setTimeout(()=>localStorage.timer='ticked',10);Promise.all([fetch('/a'),fetch('/b')]).then(()=>localStorage.pair='online').catch(()=>localStorage.pair='denied');\"}}\n")
+    let result = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"export default [localStorage.net,localStorage.cors,localStorage.pair,localStorage.timer]\"}}\n")
+    assert(str.contains(result, "[\"denied\",\"denied\",\"denied\",\"ticked\"]"))
+    let tabs = ask(b, "{\"name\":\"list_tabs\"}\n")
+    assert(str.contains(tabs, "\"blocked_requests\":4"))
+    let _live = ask(b, "{\"name\":\"switch_tab\",\"arguments\":{\"id\":0}}\n")
+    assert(str.contains(ask(b, read), "[\"live\",\"fresh\"]"))
+    let _offline = ask(b, "{\"name\":\"switch_tab\",\"arguments\":{\"id\":1}}\n")
+    assert(str.contains(ask(b, read), "[\"offline\",\"tab\"]"))
+    let _discard = ask(b, "{\"name\":\"close_tab\",\"arguments\":{\"id\":1}}\n")
+    assert(str.contains(ask(b, read), "[\"live\",\"fresh\"]"))
+    // This navigation now carries the original tab's storage.
+    let _reload = ask(b, "{\"name\":\"reload\"}\n")
+    expectDenied(b, replay, "offline replay unavailable")
+    println("PASS isolated storage, blocked navigation and fetches, timer completion and replay refusal after stored data")
+}
+
 func publicModules(b: &Browser) uses /proc:exec, /io/stdout:wo {
     let title = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"export default document.title\"}}\n")
     assert(str.contains(title, "Example Domain"))
@@ -30,6 +66,7 @@ func publicModules(b: &Browser) uses /proc:exec, /io/stdout:wo {
     println("PASS Monaco piece-tree edits and line lookup")
     let again = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"import {clsx} from 'https://cdn.jsdelivr.net/npm/clsx@2.1.1/dist/clsx.mjs';export default clsx('cached','module')\"}}\n")
     assert(str.contains(again, "cached module"))
+    replayIsolation(b)
 }
 
 func agentSearch(b: &Browser) uses /proc:exec, /io/stdout:wo {

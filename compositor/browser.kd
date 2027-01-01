@@ -27,6 +27,7 @@ const (
     CLOSE: u8 = 10u8
     SCROLL: u8 = 11u8
     QUIT: u8 = 12u8
+    REPLAY: u8 = 13u8
 )
 
 struct Address {
@@ -36,6 +37,10 @@ struct Address {
 
 struct Tab {
     id: u32,
+    offline: bool,
+    sourceId: u32,
+    blocked: u32,
+    replayable: bool,
     entries: [24]Address,
     index: usize,
     count: usize,
@@ -323,6 +328,9 @@ func pointerAction(b: &mut Browser) -> u8 {
         if x >= plus && x < plus + 44i32 {
             return ADD
         }
+        if b.count < b.tabs.len && b.tabs[b.active].replayable && x >= plus + 50 && x < plus + 175 {
+            return REPLAY
+        }
         if x >= 1002 && x < 1136 {
             return toggleLens(b)
         }
@@ -334,6 +342,10 @@ func pointerAction(b: &mut Browser) -> u8 {
             return GO
         }
     } else if y < TOP {
+        if x < 166 && b.tabs[b.active].offline {
+            b.note = "Offline replay. Switch tabs to navigate."
+            return REDRAW
+        }
         if x < 49i32 {
             return BACK
         }

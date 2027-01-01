@@ -80,12 +80,19 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
         if name == "web-done" {
             assert(desk.count == 1 && captured == 3)
         }
-    } else if name == "thread" || name == "expanded" || name == "collapsed" {
+    } else if name == "thread" || name == "live-collapse" || name == "expanded" || name == "replayed" || name == "collapsed" || name == "original-thread" {
         assert(url == "https://news.ycombinator.com/item?id=1")
-        let collapsed = name == "collapsed"
+        let offline = name == "replayed" || name == "collapsed"
+        assert(desk.tabs[desk.active].offline == offline)
+        if offline {
+            assert(desk.count == 2 && desk.active == 1 && desk.tabs[1].sourceId == desk.tabs[0].id)
+        } else {
+            assert(desk.count == 1 && desk.active == 0)
+        }
+        let collapsed = name == "live-collapse" || name == "collapsed"
         assert(str.contains(page, "[3 more]") == collapsed)
         assert(str.contains(page, "the rising star") != collapsed && str.contains(page, "Is there anywhere") != collapsed)
-        if name != "expanded" {
+        if name == "thread" || name == "collapsed" {
             frame()
         }
     } else if name == "sqlite" || name == "closed-search" {
@@ -216,6 +223,8 @@ func nextAction(ev: &mut window.WindowEvent) -> u8 uses /proc:exec, /gpu:rw, /wi
         control(ev, "link", "Root Zone Management")
     } else if name == "toggle-lens" {
         click(ev, 1050, 22)
+    } else if name == "replay-click" {
+        click(ev, 425, 23)
     } else if name == "dismiss-lens" {
         click(ev, 1230, 124)
     } else if name == "reader" {

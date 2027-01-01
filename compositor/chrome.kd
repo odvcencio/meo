@@ -112,12 +112,19 @@ func bar(f: &mut Framebuffer, b: &Browser) {
         } else {
             t.title[..t.titleLen]
         }
-        icon(f, x + 12, 17, 0u8, if active {
-            AMBER
+        var inset = 39i32
+        if t.offline {
+            rounded(f, x + 8, 14, 60, 22, 6, LILAC)
+            Label(f, x + 15, 17, 50, 5u8, true, BASE, b"Offline")
+            inset = 76
         } else {
-            DIM
-        })
-        caption(f, x + 39, 17, 125, if active {
+            icon(f, x + 12, 17, 0u8, if active {
+                AMBER
+            } else {
+                DIM
+            })
+        }
+        caption(f, x + inset, 17, 164 - inset, if active {
             INK
         } else {
             MUTED
@@ -133,6 +140,12 @@ func bar(f: &mut Framebuffer, b: &Browser) {
         rounded(f, plus + 5, 8, 34, 34, 8, HOVER)
     }
     icon(f, plus + 13, 16, 8u8, MUTED)
+    if b.count < b.tabs.len && b.tabs[b.active].replayable {
+        if over(b, plus + 50, 4, 125, 40) {
+            rounded(f, plus + 50, 7, 125, 32, 8, HOVER)
+        }
+        Label(f, plus + 60, 15, 111, 5u8, true, LILAC, b"Replay offline")
+    }
     if over(b, 1002, 4, 134, 36) || b.lensOpen {
         rounded(f, 1008, 6, 124, 32, 8, HOVER)
     }
@@ -160,7 +173,7 @@ func bar(f: &mut Framebuffer, b: &Browser) {
     let t = &b.tabs[b.active]
     for i in 0..4 {
         let x = 21 + (i as i32) * 38
-        let enabled = (i != 0 || t.index > 0) && (i != 1 || t.index + 1 < t.count)
+        let enabled = !t.offline && (i != 0 || t.index > 0) && (i != 1 || t.index + 1 < t.count)
         if enabled && over(b, x - 9, 50, 36, 40) {
             rounded(f, x - 8, 53, 34, 34, 8, HOVER)
         }
@@ -177,7 +190,7 @@ func bar(f: &mut Framebuffer, b: &Browser) {
     })
     rounded(f, 169, 52, 991, 36, 10, BASE)
     let url = Current(b)
-    let secure = str.starts_with(url.as_str(), "https://")
+    let secure = !t.offline && str.starts_with(url.as_str(), "https://")
     icon(f, 185, 61, if secure {
         11u8
     } else {
@@ -226,9 +239,14 @@ func side(f: &mut Framebuffer, b: &Browser) {
     fillRect(f, 960, TOP, 304, PAGE_H, PANEL)
     fillRect(f, 960, TOP, 1, PAGE_H, LINE)
     Label(f, 981, 115, 201, 1u8, true, INK, b"Page lens")
-    rounded(f, 1144, 114, 59, 22, 10, 0x173633u32)
-    rounded(f, 1154, 122, 6, 6, 3, MINT)
-    Label(f, 1165, 117, 38, 6u8, true, MINT, b"LIVE")
+    if b.tabs[b.active].offline {
+        rounded(f, 1124, 114, 79, 22, 10, 0x302d48u32)
+        Label(f, 1136, 117, 63, 6u8, true, LILAC, b"OFFLINE")
+    } else {
+        rounded(f, 1144, 114, 59, 22, 10, 0x173633u32)
+        rounded(f, 1154, 122, 6, 6, 3, MINT)
+        Label(f, 1165, 117, 38, 6u8, true, MINT, b"LIVE")
+    }
     if over(b, 1210, 99, 49, 48) {
         rounded(f, 1216, 109, 32, 32, 8, HOVER)
     }
@@ -419,6 +437,13 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
     fillRect(f, 0, 736, 1264, 1, LINE)
     if b.note.len > 0 {
         Label(f, 18, 744, 920, 5u8, false, AMBER, b.note.bytes())
+    } else if b.tabs[b.active].offline {
+        let tab = &b.tabs[b.active]
+        var buf: [160]u8
+        let status = format(buf[..], "Source tab {}    /    Blocked requests {}    /    Close this tab to discard changes", tab.sourceId, tab.blocked) ?? ""
+        rounded(f, 19, 749, 7, 7, 3, LILAC)
+        Label(f, 35, 744, 141, 5u8, true, LILAC, b"Offline replay")
+        Label(f, 180, 744, 1060, 5u8, false, MUTED, status.bytes())
     } else {
         rounded(f, 19, 749, 7, 7, 3, MINT)
         Label(f, 35, 744, 151, 5u8, false, MINT, if os.windows() || os.darwin() {

@@ -1,0 +1,50 @@
+pkg meo.protocol
+
+import std.text
+
+// Only record load-time reads. A CORS frame also carries the method and
+// optional POST body. Reject the entire load if it contains a write.
+func ReplayRead(request: []u8) -> bool {
+    if request.len == 0 || request.len > PAIR_BYTES {
+        return false
+    }
+    let kind = request[0]
+    if kind == CORS_DATA {
+        var pos: usize
+        let url = ReadField(request, 1, &mut pos)
+        return url.is_some() && pos + 1 == request.len && (request[pos] == 0 || request[pos] == 4)
+    }
+    return (kind >= STYLE && kind <= KDB_DATA) || kind == JS_PAIR || kind == ANONYMOUS_GET
+}
+
+func AppendReply(mut data: []mut u8, pos: usize, request: []u8, flags: u8, reply: []u8) -> usize {
+    // jsRequest emits just the kind to settle an invalid XHR. It contains
+    // no URL, method or body. Only an empty failure may match this marker.
+    let rejected = request.len == 1 && request[0] == CORS_DATA && reply.len == 0
+    if (!rejected && !ReplayRead(request)) || flags > 1 || pos > data.len || reply.len > SCRIPT_BYTES || data.len - pos < 9 + request.len + reply.len {
+        return 0
+    }
+    data[pos] = flags
+    let end = PutField(data, pos + 1, request)
+    return PutField(data, end, reply)
+}
+
+// Match the whole frame, including kind, URL and request order. A diverging
+// cell must never receive a different resource or fall back to the network.
+func ReplayReply(data: []u8, pos: &mut usize, request: []u8, flags: &mut u8) -> ?[]u8 {
+    if *pos >= data.len || data[*pos] > 1 || request.len == 0 {
+        return none
+    }
+    var end: usize
+    let expected = ReadField(data, *pos + 1, &mut end)
+    if expected.is_none() || !text.Equal(expected.val, request) {
+        return none
+    }
+    let reply = ReadField(data, end, &mut end)
+    if reply.is_none() {
+        return none
+    }
+    * flags = data[*pos]
+    * pos = end
+    return reply
+}

@@ -1,0 +1,144 @@
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.text
+)
+
+// The supervisor runs one load at a time. Keep the cell's initial inputs
+// in memory, indexed by stable tab ID so tab compaction never copies them.
+struct Recording {
+    owner: u32,
+    flags: u8,
+    document: usize,
+    used: usize,
+    bytes: [protocol.DOCUMENT_BYTES + protocol.PAGE_RESOURCES + 1048576]u8,
+}
+
+var recordings: [4]Recording
+
+var recordLoads: bool
+
+var recording: usize
+
+func dropRecording(id: u32) {
+    for i in 0..recordings.len {
+        let r = &mut recordings[i]
+        if r.owner == id + 1u32 {
+            for j in 0..r.used {
+                r.bytes[j] = 0
+            }
+            r.used = 0
+            r.owner = 0
+            return
+        }
+    }
+}
+
+func beginRecording(base: []u8, payload: []u8, flags: u8, eligible: bool) {
+    let tab = &mut desk.tabs[desk.active]
+    tab.replayable = false
+    dropRecording(tab.id)
+    let policy = protocol.DefaultPolicy()
+    if !eligible || !recordLoads || tab.offline || publicSize != 0 || protocol.CheckNavigation(&policy, base).err != 0 {
+        return
+    }
+    for i in 0..recordings.len {
+        let r = &mut recordings[i]
+        if r.owner == 0 && payload.len <= r.bytes.len {
+            r.owner = tab.id + 1u32
+            r.flags = flags
+            r.document = text.Put(r.bytes[..], 0, payload)
+            r.used = r.document
+            recording = i + 1
+            return
+        }
+    }
+}
+
+func finishRecording(ok: bool) {
+    if recording > 0 {
+        recording = 0
+        if !ok {
+            dropRecording(desk.tabs[desk.active].id)
+        }
+        desk.tabs[desk.active].replayable = ok
+    }
+}
+
+func rememberReply(request: []u8, flags: u8, reply: []u8) {
+    if recording > 0 {
+        let r = &mut recordings[recording - 1]
+        let end = protocol.AppendReply(r.bytes[..], r.used, request, flags, reply)
+        if end == 0 {
+            finishRecording(false)
+        } else {
+            r.used = end
+        }
+    }
+}
+
+// No broker, file, clock or identity authority is needed to replay a load.
+func restoreReplay(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:exec {
+    let tab = &desk.tabs[desk.active]
+    if !tab.replayable || tab.offline {
+        return false
+    }
+    var request: [protocol.PAIR_BYTES]u8
+    if str.starts_with(url.as_str(), "about:") {
+        return ipcCall(origin, protocol.OP_BUILTIN, if desk.lensOpen {
+            0u8
+        } else {
+            1u8
+        }, url, request[..]).is_some()
+    }
+    for i in 0..recordings.len {
+        let r = &recordings[i]
+        if r.owner != tab.id + 1u32 {
+            continue
+        }
+        if previewEnabled && (previewBytes == 0 || ipcCall(origin, protocol.OP_PREVIEW_RUNTIME, 0u8, previewBundle[..previewBytes], request[..]).is_none()) {
+            return false
+        }
+        var next = ipcCall(origin, protocol.OP_LOAD_DOC, r.flags, r.bytes[..r.document], request[..])
+        var pos = r.document
+        while next.is_some() && next.val.len > 0 {
+            var flags: u8
+            let reply = protocol.ReplayReply(r.bytes[..r.used], &mut pos, next.val, &mut flags)
+            if reply.is_none() {
+                return false
+            }
+            next = ipcCall(origin, protocol.OP_RESOURCE, flags, reply.val, request[..])
+        }
+        if next.is_none() || pos != r.used {
+            return false
+        }
+        let hash = text.FindByte(url, 35)
+        return hash.is_none() || jumpTo(origin, url[hash.val + 1..])
+    }
+    return false
+}
+
+func activePolicy(policy: &protocol.PolicyEnvelope, mut out: []mut u8) -> usize {
+    if !desk.tabs[desk.active].offline {
+        return protocol.FormatPolicyJson(policy, out)
+    }
+    var effective = *policy
+    effective.web_resources = false
+    effective.allow_local = false
+    effective.allow_origin_count = 0
+    let n = protocol.FormatPolicyJson(&effective, out)
+    return text.Put(out, n - 1, b",\"offline\":true}")
+}
+
+func blockOffline() -> bool {
+    let tab = &mut desk.tabs[desk.active]
+    if !tab.offline {
+        return false
+    }
+    if tab.blocked < 4294967295u32 {
+        tab.blocked += 1u32
+    }
+    return true
+}

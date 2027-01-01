@@ -274,7 +274,7 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
         if q == agent.Q_URL {
             data = url[0..* urlLen]
         } else if q == agent.Q_POLICY {
-            let n = protocol.FormatPolicyJson(policy, scratch)
+            let n = activePolicy(policy, scratch)
             data = scratch[0..n]
         } else if q == agent.Q_A11Y {
             data = ipcCall(origin, protocol.OP_QUERY_A11Y, 1u8, b"", scratch) ?? b""
@@ -294,7 +294,7 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
             let tag = protocol.GetU16Le(frame, 5)
             var act: agent.ToolAction
             let action = agent.ParseWrite(sess, frame, policy, &mut act)
-            if action.is_none() {
+            if action.is_none() || (act.if_tab.is_some() && act.if_tab.val != desk.tabs[desk.active].id) {
                 compositor.Record(&mut desk, "9P", "Write denied", desk.tabs[desk.active].id, false)
                 n = plan9.EncodeRlerror(tx[..], tag, plan9.P9_EACCES).val
             } else {

@@ -43,6 +43,32 @@ func checkContrast(b: &Browser, background: str, ratio: str, rating: str) uses /
     let _view = ask(b, format(buf[..], "{{\"name\":\"scroll_to\",\"arguments\":{{\"ref\":\"e{}\"}}}}\n", foreground) ?? "")
 }
 
+// The site supplies all scripts. Find controls again in the new document
+// instead of assuming that element references survive a replay.
+func replayCounter(b: &Browser) uses /proc:exec, /io/stdout:wo {
+    let opened = ask(b, "{\"name\":\"replay_tab\",\"arguments\":{\"if_tab\":0}}\n")
+    assert(str.contains(opened, "\"offline\":true,\"source_id\":0,\"blocked_requests\":0"))
+    let initial = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":560}}\n")
+    assert(!str.contains(initial, "Mèo 東京 hello.") && str.contains(initial, "Characters\\n0\\n"))
+    let input = taskRef(b, "textbox", "Start typing or paste")
+    var buf: [160]u8
+    let guarded = format(buf[..], "{{\"name\":\"type_text\",\"arguments\":{{\"if_tab\":1,\"ref\":\"e{}\",\"text\":\"Explore Mèo\"}}}}\n", input) ?? ""
+    let _edit = ask(b, guarded)
+    let diff = ask(b, "{\"name\":\"compare_tabs\",\"arguments\":{\"id\":0,\"if_tab\":1}}\n")
+    assert(str.contains(diff, "\"before\":\"Mèo 東京 hello.\\n\",\"after\":\"Explore Mèo\\n\""))
+    assert(str.contains(diff, "\"before\":\"13\\n\",\"after\":\"11\\n\""))
+    assert(str.contains(diff, "\"status\":\"different\"") && str.contains(diff, "\"active_id\":1"))
+    let copy = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":560}}\n")
+    assert(str.contains(copy, "Characters\\n11\\n\\n- words\\n2") && str.contains(copy, "Spaces\\n1"))
+    let restored = ask(b, "{\"name\":\"close_tab\",\"arguments\":{\"id\":1}}\n")
+    assert(str.contains(restored, "\"id\":0,\"active\":true") && !str.contains(restored, "\"offline\":true"))
+    expectDenied(b, guarded, "active tab changed")
+    expectDenied(b, "{\"name\":\"get_screenshot\",\"arguments\":{\"if_tab\":1}}\n", "active tab changed")
+    let original = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":560}}\n")
+    assert(str.contains(original, "Characters\\n13\\n\\n- words\\n3") && str.contains(original, "Mèo 東京 hello."))
+    println("PASS offline replay ran the counter's own JavaScript, compared both results and preserved the original")
+}
+
 func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
     if i == 6 {
         let input = taskRef(b, "textbox", "Start typing or paste")
@@ -52,6 +78,7 @@ func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
         taskType(b, input, "Mèo 東京 hello.")
         let next = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":560}}\n")
         assert(str.contains(next, "Characters\\n13\\n\\n- words\\n3") && str.contains(next, "Spaces\\n2"))
+        replayCounter(b)
         var buf: [128]u8
         let _view = ask(b, format(buf[..], "{{\"name\":\"scroll_to\",\"arguments\":{{\"ref\":\"e{}\"}}}}\n", input) ?? "")
         println("PASS Character Count Online recalculated characters, words and spaces after a multilingual edit")

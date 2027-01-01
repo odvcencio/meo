@@ -186,10 +186,15 @@ func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
-func reviewJourney(redirects: bool) -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func reviewJourney(mode: str) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var args = ["--window", "--headless", "--review", "--desktop-web", "--allow-origin", "www.wikipedia.org", "--allow-origin", "en.wikipedia.org", "--allow-origin", "html.duckduckgo.com", "--allow-origin", "www.sqlite.org", "https://www.wikipedia.org/", "", "", "", ""]
     var base = 13usize
-    if redirects {
+    if mode == "--forecast" {
+        args[5] = "www.spc.noaa.gov"
+        args[7] = "forecast.weather.gov"
+        args[8] = "https://www.spc.noaa.gov/"
+        base = 9
+    } else if mode == "--redirects" {
         args[5] = "forms.test"
         args[7] = "httpbingo.org"
         args[9] = "www.sqlite.org"
@@ -207,10 +212,15 @@ func reviewJourney(redirects: bool) -> i32 uses /proc:exec, /io/stdout:wo, /io/s
         }
         args[base + i] = a
     }
+    if mode == "--forecast" {
+        previewForecast(args[base..base + extra])
+    }
     if !run("journey", args[..base + extra], b"", "MEO_JOURNEY_OK") {
         return 1
     }
-    if redirects {
+    if mode == "--forecast" {
+        println("MEO_FORECAST_OK")
+    } else if mode == "--redirects" {
         println("MEO_REDIRECTS_OK")
     } else {
         println("MEO_REVIEW_OK")
@@ -426,10 +436,10 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--web" {
             return web()
         }
-        if os.argv(1) == "--review" || os.argv(1) == "--redirects" {
-            return reviewJourney(os.argv(1) == "--redirects")
+        if os.argv(1) == "--review" || os.argv(1) == "--redirects" || os.argv(1) == "--forecast" {
+            return reviewJourney(os.argv(1))
         }
-        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--redirects|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--redirects|--forecast|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

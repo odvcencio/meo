@@ -21,6 +21,8 @@ var reviewWeb: bool
 
 var redirectWeb: bool
 
+var forecastWeb: bool
+
 const postTarget = "https://httpbingo.org/redirect-to?url=/redirect-to%3Furl%3D/html&status_code=307"
 
 var complete: bool
@@ -130,6 +132,9 @@ func fixedSearch(t: &agent.Trial) -> bool {
         return false
     }
     let body = t.post.wire[1..t.post.size].as_str()
+    if forecastWeb {
+        return t.page[..t.pageLen].as_str() == forecastSource && t.crossOrigin && t.redirect == 0 && t.posts == 0 && url == "https://forecast.weather.gov/zipcity.php" && body == "inputstring=10001"
+    }
     if redirectWeb && t.page[..t.pageLen].as_str() == "https://forms.test/" {
         if url == "https://www.sqlite.org/search" {
             return t.redirect == 0 && body == "s=d&q=json"
@@ -447,13 +452,15 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     return true
 }
 
-func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8 uses /fs:ro, /proc:exec, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
+func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
     *ev = window.WindowEvent.{ focused: true, draw_cursor: true, pointer_x: desk.mx, pointer_y: desk.my }
     if releaseInput {
         releaseInput = false
         return compositor.WindowAction(&mut desk, ev)
     }
-    let base = if redirectWeb {
+    let base = if forecastWeb {
+        240usize
+    } else if redirectWeb {
         224usize
     } else if reviewWeb {
         192usize
@@ -469,6 +476,14 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     assert(read.err == 0 && read.val > 0)
     step += 1
     let name = buf[..read.val].as_str()
+    if forecastWeb && name != "continue" && name != "confirm" && name != "escape" {
+        forecastStep(origin, name)
+        return if complete {
+            compositor.QUIT
+        } else {
+            compositor.REDRAW
+        }
+    }
     if redirectWeb && name == "form-page" {
         formPage(origin)
         return compositor.REDRAW
@@ -511,6 +526,9 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     } else if name == "continue" {
         click(ev, 1100, 675)
     } else if name == "confirm" {
+        if forecastWeb {
+            checkDestination()
+        }
         if desk.review.pending && desk.review.trials[desk.review.selected].post.size != 0 {
             assert(fixedSearch(&desk.review.trials[desk.review.selected]), "unexpected POST in input test")
         }
@@ -556,6 +574,7 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     online = os.argc() > 3 && os.argv(3) == "--desktop-web"
     reviewWeb = os.argc() > 4 && os.argv(3) == "--review" && os.argv(4) == "--desktop-web"
     redirectWeb = reviewWeb && os.argv(6) == "forms.test"
+    forecastWeb = reviewWeb && os.argv(6) == "www.spc.noaa.gov"
     guard (os.argc() == 4 && os.argv(3) == "--review" || online || reviewWeb) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
         eprintln("usage: journey --window --headless --review")
         return 2
@@ -572,13 +591,26 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     assert(child.err == 0)
     actor = child.val
     defer cell.Close(&mut actor)
+    if forecastWeb {
+        let client = if portable() {
+            cell.SpawnPinned(cfg, @embed_bytes("actor"))
+        } else {
+            cell.Spawn(cfg)
+        }
+        assert(client.err == 0)
+        taskClient = client.val
+    }
+    defer release(&mut taskClient)
     let rc = browser()
     assert(rc == 0 && complete)
     let local = ["review.png", "signal.png", "guide.png", "mars.png"]
     let reviewed = ["other-site.png", "moved.png", "next-page.png", "english.png", "last-steps.png", "submission.png", "receipt.png"]
     let redirects = ["cross-fields.png", "remote-results.png", "redirected.png", "resend.png", "body-dropped.png", "after-redirect.png"]
     let sites = ["iana.png", "root.png", "news.png", "thread.png", "collapsed.png", "search.png", "results.png"]
-    let names = if redirectWeb {
+    let forecast = ["forecast-source.png", "forecast-fields.png", "forecast-redirect.png", "forecast-link.png", "forecast-review.png", "forecast-result.png"]
+    let names = if forecastWeb {
+        forecast[..]
+    } else if redirectWeb {
         redirects[..]
     } else if reviewWeb {
         reviewed[..]
@@ -587,6 +619,7 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     } else {
         local[..]
     }
+    assert(captured == names.len)
     for i in 0..names.len {
         assert(savePng(&frames[i], names[i]))
     }

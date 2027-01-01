@@ -98,6 +98,8 @@ func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
         println("PASS WebAIM compared three colors offline and identified the 16:1 result")
     } else if i == 8 {
         let id = taskRef(b, "textbox", "Find crate")
+        let form = ask(b, format(buf[..], "{{\"name\":\"get_form\",\"arguments\":{{\"if_tab\":0,\"ref\":\"e{}\"}}}}\n", id) ?? "")
+        assert(str.contains(form, "\"method\":\"GET\"") && str.contains(form, "\"name\":\"query\"") && str.contains(form, "\"cross_origin\":false"))
         let call = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"serde\"}},{{\"name\":\"press_key\",\"key\":\"Enter\"}}]}}}}\n", id) ?? ""
         let unsent = "\"sent\":false,\"url\":\"https://docs.rs/releases/search?query=serde\""
         assert(str.contains(ask(b, call), unsent))
@@ -110,16 +112,20 @@ func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
         assert(str.contains(ask(b, lookup), "\"focused\":true"))
         assert(str.contains(ask(b, "{\"name\":\"get_a11y_tree\",\"arguments\":{\"trial_id\":2}}\n"), "Find crate"))
         assert(str.contains(ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"trial_id\":2}}\n"), "serde"))
+        let inspect = format(buf[..], "{{\"name\":\"get_form\",\"arguments\":{{\"if_tab\":0,\"trial_id\":2,\"ref\":\"e{}\"}}}}\n", id) ?? ""
+        let filled = ask(b, inspect)
+        assert(str.contains(filled, "\"name\":\"query\"") && !str.contains(filled, "serde"))
         let finish = "{\"name\":\"try_actions\",\"arguments\":{\"trial_id\":2,\"steps\":[{\"name\":\"press_key\",\"key\":\"Enter\"}]}}\n"
         let preview = ask(b, finish)
         assert(str.contains(preview, unsent) && str.contains(preview, "\"latest_id\":3"))
         expectDenied(b, lookup, "unknown or completed trial")
+        expectDenied(b, inspect, "unknown or completed trial")
         expectDenied(b, finish, "unknown or completed trial")
         expectDenied(b, "{\"name\":\"propose_trial\",\"arguments\":{\"id\":2}}\n", "unknown trial")
         expectDenied(b, "{\"name\":\"get_page_text\",\"arguments\":{\"trial_id\":3}}\n", "unknown or completed trial")
         assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "\"url\":\"https://docs.rs/\""))
         recommend = 3
-        println("PASS docs.rs inspected a local trial, continued with Enter and refused stale or terminal IDs")
+        println("PASS docs.rs inspected the live GET form and trial without field values, continued with Enter and refused stale or terminal IDs")
     } else {
         let input = taskRef(b, "textbox", "Start typing or paste")
         let texts = ["Bringing ideas to life, one page at a time.", "Explore Mèo", "Mèo 東京 hello."]
@@ -157,6 +163,41 @@ func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
     } else {
         assert(str.contains(page, "Characters\\n0\\n") && !str.contains(page, "Explore Mèo"))
     }
+}
+
+// Use the shipping executable, with no scripted input cell. A request for
+// approval must stay pending even when other agent flags grant live writes.
+func previewForecast(extra: []str) uses /proc:exec, /clock:ro, /io/stdout:wo {
+    var args = ["--mcp-stdio", "--desktop-web", "--review", "--allow-mutate", "--allow-post-origin", "https://forecast.weather.gov", "--allow-origin", "www.spc.noaa.gov", "--allow-origin", "forecast.weather.gov", "https://www.spc.noaa.gov/", "", "", "", ""]
+    for i in 0..extra.len {
+        args[11 + i] = extra[i]
+    }
+    var b: Browser
+    var env: [0]str
+    let bin = if os.windows() {
+        ".\\meo.exe"
+    } else {
+        "./meo"
+    }
+    let child = proc.start_pipes(bin, args[..11 + extra.len], env[..], "", &mut b.writer, &mut b.reader)
+    assert(child.err == 0)
+    let id = taskRef(&b, "textbox", "Enter ZIP")
+    var buf: [320]u8
+    expectDenied(&b, format(buf[..], "{{\"name\":\"get_form\",\"arguments\":{{\"if_tab\":1,\"ref\":\"e{}\"}}}}\n", id) ?? "", "active tab changed")
+    let info = ask(&b, format(buf[..], "{{\"name\":\"get_form\",\"arguments\":{{\"if_tab\":0,\"ref\":\"e{}\"}}}}\n", id) ?? "")
+    assert(str.contains(info, "\"origin\":\"https://forecast.weather.gov\"") && str.contains(info, "\"method\":\"POST\"") && str.contains(info, "\"cross_origin\":true"))
+    let proposal = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"if_tab\":0,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"10001\"}},{{\"name\":\"press_key\",\"key\":\"Enter\"}}]}}}}\n", id) ?? ""
+    assert(str.contains(ask(&b, proposal), "\"sent\":false,\"url\":\"https://forecast.weather.gov/zipcity.php\""))
+    let advance = "{\"name\":\"advance_trial\",\"arguments\":{\"if_tab\":0,\"id\":1}}\n"
+    assert(str.contains(ask(&b, advance), "\"status\":\"pending\""))
+    expectDenied(&b, advance, "waiting for native review")
+    expectDenied(&b, "{\"name\":\"approve_trial\",\"arguments\":{\"id\":1}}\n", "unknown tool")
+    expectDenied(&b, "{\"name\":\"press_key\",\"arguments\":{\"key\":\"Enter\"}}\n", "review mode")
+    let status = ask(&b, "{\"name\":\"review_status\"}\n")
+    assert(str.contains(status, "\"status\":\"pending\"") && str.contains(status, "\"native_window\":false") && str.contains(status, "\"posts_sent\":0") && !str.contains(status, "approved_posts"))
+    assert(!str.contains(ask(&b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":256}}\n"), "10001"))
+    finishBrowser(&b, child.val)
+    println("PASS shipping Mèo staged the cross-origin form and refused headless approval")
 }
 
 func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {

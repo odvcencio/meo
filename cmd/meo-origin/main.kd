@@ -336,7 +336,13 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_QUERY_A11Y {
-            if hdr.flags == 4 {
+            if hdr.flags == 5 {
+                var n: usize
+                if !builtin && !editor.active {
+                    n = engine.inspectForm(visible, &ax, load.base[..load.baseLen], pay, tx[..])
+                }
+                sendResp(protocol.OP_RESP_OK, tx[..n])
+            } else if hdr.flags == 4 {
                 let n = engine.accessiblePage(&ax, pay, tx[..])
                 sendResp(protocol.OP_RESP_OK, tx[..n])
             } else if hdr.flags == 3 {

@@ -59,6 +59,7 @@ const (
     ACT_PROPOSE: u8 = 29
     ACT_REVIEW: u8 = 30
     ACT_DISCARD: u8 = 31
+    ACT_FORM: u8 = 32
 )
 
 func readNumber(args: []u8, field: []u8) -> ?u32 {
@@ -164,7 +165,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     let name = nameBuf[0..nameOpt.val].as_str()
     if json.FindFieldValue(args, b"trial_id").is_some() {
         let id = readNumber(args, b"trial_id")
-        let eligible = name == "try_actions" || name == "find_elements" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text"
+        let eligible = name == "try_actions" || name == "find_elements" || name == "get_form" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text"
         if !eligible || id.is_none() || id.val == 0 {
             *err_out = b"expected a positive trial_id on a trial or inspection tool"
             return MCP_ERR_BAD_REQ
@@ -219,25 +220,29 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         act.kind = ACT_FIND
         return MCP_OK
     }
-    if name == "list_options" || name == "select_option" {
+    if name == "list_options" || name == "select_option" || name == "get_form" {
         var ref: [32]u8
         let n = jsonFindStrField(args, b"ref", ref[..])
         act.ref_id = parseRefId(ref[..n ?? 0usize])
         if act.ref_id == 0 {
-            *err_out = b"invalid select reference"
+            *err_out = b"invalid element reference"
             return MCP_ERR_BAD_REQ
         }
-        if name == "list_options" {
+        if name != "select_option" {
             let offset = readNumber(args, b"offset")
             let label = jsonFindStrField(args, b"name", act.arg_buf[8..264])
-            if (offset.is_none() && json.FindFieldValue(args, b"offset").is_some()) || (label.is_none() && json.FindFieldValue(args, b"name").is_some()) {
+            if (offset.is_none() && json.FindFieldValue(args, b"offset").is_some()) || (name == "list_options" && label.is_none() && json.FindFieldValue(args, b"name").is_some()) {
                 *err_out = b"invalid name or offset"
                 return MCP_ERR_BAD_REQ
             }
             protocol.PutU32Le(act.arg_buf[..], 0, act.ref_id)
             protocol.PutU32Le(act.arg_buf[..], 4, offset ?? 0u32)
-            act.arg_len = 8 + (label ?? 0usize)
-            act.kind = ACT_OPTIONS
+            act.arg_len = 8
+            act.kind = ACT_FORM
+            if name == "list_options" {
+                act.arg_len += label ?? 0usize
+                act.kind = ACT_OPTIONS
+            }
             return MCP_OK
         }
         if !policy.allow_mutate {
@@ -492,6 +497,7 @@ func ToolsListJson() -> []u8 {
   {"name":"get_screenshot","description":"Capture the active page viewport as a PNG image. Excludes the browser controls and other tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"scroll_to","description":"Scroll to an element ref or to an absolute y coordinate in pixels.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"y":{"type":"integer","minimum":0,"maximum":999999999}},"oneOf":[{"required":["y"]},{"required":["ref"]}]}},
   {"name":"find_elements","description":"Find controls by role and name. Pass trial_id to inspect a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
+  {"name":"get_form","description":"Inspect a form or public control by ref. Returns the declared method, HTTPS origin and up to 24 controls without field values. Use a submit button ref for its overrides. Check the staged destination before requesting review.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
   {"name":"list_options","description":"List up to 24 native options by ref. Pass trial_id to inspect a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
   {"name":"select_option","description":"Select a native dropdown option by ref and one exact label or value. Fires input and change when the selection changes.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"label":{"type":"string"},"value":{"type":"string"}},"required":["ref"],"oneOf":[{"required":["label"]},{"required":["value"]}]}},
   {"name":"press_key","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},

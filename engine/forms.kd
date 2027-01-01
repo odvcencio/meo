@@ -16,6 +16,14 @@ func submitButton(doc: &Document, idx: i32) -> bool {
 }
 
 func formOwner(doc: &Document, idx: i32) -> i32 {
+    let id = GetAttr(doc, idx, b"form")
+    if id.is_some() {
+        let form = FindById(doc, id.val)
+        if id.val.len > 0 && form > 0 && text.Equal(NodeTag(doc, form), b"form") {
+            return form
+        }
+        return -1
+    }
     var p = doc.nodes[idx as usize].parent
     while p > 0 {
         if text.Equal(NodeTag(doc, p), b"form") {
@@ -26,12 +34,114 @@ func formOwner(doc: &Document, idx: i32) -> i32 {
     return -1
 }
 
-func searchInput(doc: &Document, idx: i32) -> bool {
+// Only reviewed, ordinary HTML forms may collect controls associated by ID
+// or use a submit button's destination overrides. Resolve the ID once, even
+// when a large document has many controls or duplicate IDs.
+struct FormRoute {
+    form: i32,
+    associated: []u8,
+    action: []u8,
+    post: bool,
+    multi: bool,
+    managed: bool,
+    reviewed: bool,
+}
+
+func (r: &FormRoute) owns(doc: &Document, idx: i32) -> bool {
+    if r.reviewed && !publicControl(doc, idx) {
+        return false
+    }
+    let explicit = GetAttr(doc, idx, b"form")
+    if explicit.is_some() {
+        return r.associated.len > 0 && text.Equal(explicit.val, r.associated) && connected(doc, idx)
+    }
+    return formOwner(doc, idx) == r.form
+}
+
+func formRoute(doc: &Document, form: i32, target: i32, review: bool) -> ?FormRoute {
+    let managed = GetAttr(doc, form, b"data-shimu-managed").is_some()
+    let reviewed = review && !managed
+    let method = GetAttr(doc, target, b"formmethod")
+    let encoding = GetAttr(doc, target, b"formenctype")
+    let action = GetAttr(doc, target, b"formaction")
+    if (method.is_some() || encoding.is_some() || action.is_some()) && (!reviewed || !submitButton(doc, target)) {
+        return none
+    }
+    var route = FormRoute.{ form: form, managed: managed, reviewed: reviewed }
+    if reviewed {
+        let id = GetAttr(doc, form, b"id") ?? b""
+        if id.len > 0 && FindById(doc, id) == form {
+            route.associated = id
+        }
+    }
+    let verb = method ?? (GetAttr(doc, form, b"method") ?? (if managed {
+        b"post"
+    } else {
+        b"get"
+    }
+    ))
+    route.post = protocol.eqAsciiCI(verb, b"post")
+    if !route.post && !protocol.eqAsciiCI(verb, b"get") {
+        return none
+    }
+    if route.post {
+        let kind = encoding ?? (GetAttr(doc, form, b"enctype") ?? (if managed {
+            b"multipart/form-data"
+        } else {
+            b"application/x-www-form-urlencoded"
+        }
+        ))
+        route.multi = protocol.eqAsciiCI(kind, b"multipart/form-data")
+        if !route.multi && !protocol.eqAsciiCI(kind, b"application/x-www-form-urlencoded") {
+            return none
+        }
+    }
+    route.action = text.TrimAscii(action ?? (GetAttr(doc, form, b"action") ?? b""))
+    return some(route)
+}
+
+func (r: &FormRoute) resolve(base: []u8, mut url: []mut u8) -> usize {
+    let ref = if r.action.len == 0 {
+        base
+    } else {
+        r.action
+    }
+    if r.reviewed {
+        return protocol.ResolveRedirect(base, ref, url)
+    }
+    return protocol.ResourceUrl(base, ref, url)
+}
+
+func formInput(doc: &Document, idx: i32, reviewed: bool) -> bool {
     if !text.Equal(NodeTag(doc, idx), b"input") {
         return false
     }
     let kind = GetAttr(doc, idx, b"type") ?? b"text"
-    return protocol.eqAsciiCI(kind, b"text") || protocol.eqAsciiCI(kind, b"search")
+    if protocol.eqAsciiCI(kind, b"text") || protocol.eqAsciiCI(kind, b"search") {
+        return true
+    }
+    return reviewed && (protocol.eqAsciiCI(kind, b"number") || protocol.eqAsciiCI(kind, b"date") || protocol.eqAsciiCI(kind, b"time") || protocol.eqAsciiCI(kind, b"datetime-local") || protocol.eqAsciiCI(kind, b"month") || protocol.eqAsciiCI(kind, b"week"))
+}
+
+// Inspection and reviewed serialization use the same control set. A field
+// associated from outside the form can have a hidden parent of its own.
+func publicControl(doc: &Document, idx: i32) -> bool {
+    let node = &doc.nodes[idx as usize]
+    if node.disabled || node.privateInput || GetAttr(doc, idx, b"disabled").is_some() {
+        return false
+    }
+    if !formInput(doc, idx, true) && !selectControl(doc, idx) && toggleKind(doc, idx) == 0 && !text.Equal(NodeTag(doc, idx), b"textarea") && !submitButton(doc, idx) {
+        return false
+    }
+    var parent = idx
+    while parent > 0 {
+        let ancestor = &doc.nodes[parent as usize]
+        if ancestor.display == DISP_NONE || ancestor.ariaHidden || GetAttr(doc, parent, b"hidden").is_some() {
+            return false
+        }
+        parent = ancestor.parent
+    }
+    return true
 }
 
 // Only expose public search controls to history and the address bar.
@@ -44,51 +154,35 @@ func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: b
     if st.vm.prevented || target <= 0 || base.len == 0 || doc.nodes[target as usize].disabled {
         return 0
     }
-    if !submitButton(doc, target) && !(enter && searchInput(doc, target)) {
+    if !submitButton(doc, target) && !(enter && formInput(doc, target, review)) {
         return 0
     }
     let form = formOwner(doc, target)
-    if form < 0 || !connected(doc, form) || GetAttr(doc, target, b"form").is_some() {
+    if form < 0 || !connected(doc, form) || (GetAttr(doc, target, b"form").is_some() && (!review || GetAttr(doc, form, b"data-shimu-managed").is_some())) {
         return 0
     }
     if !fireEvent(st, doc, form, "submit") || st.vm.prevented {
         return 0
     }
-    let managed = GetAttr(doc, form, b"data-shimu-managed").is_some()
-    let method = GetAttr(doc, form, b"method") ?? (if managed {
-        b"post"
-    } else {
-        b"get"
-    }
-    )
-    let post = protocol.eqAsciiCI(method, b"post")
-    if (!post && !protocol.eqAsciiCI(method, b"get")) || GetAttr(doc, target, b"formenctype").is_some() || GetAttr(doc, target, b"formmethod").is_some() || GetAttr(doc, target, b"formaction").is_some() {
-        if managed {
+    let route = formRoute(doc, form, target, review)
+    if route.is_none() || !route.val.owns(doc, target) || !connected(doc, form) || doc.nodes[target as usize].disabled {
+        if GetAttr(doc, form, b"data-shimu-managed").is_some() {
             finishManaged(doc, form, false)
         }
         return 0
     }
-    let action = text.TrimAscii(GetAttr(doc, form, b"action") ?? b"")
+    let managed = route.val.managed
     var url: [2048]u8
-    let ref = if action.len == 0 {
-        base
-    } else {
-        action
-    }
     // A reviewed top-level form may name another site. Only the supervisor
     // can release it after native approval. Managed and direct forms cannot.
-    let size = if review && !managed {
-        protocol.ResolveRedirect(base, ref, url[..])
-    } else {
-        protocol.ResourceUrl(base, ref, url[..])
-    }
+    let size = route.val.resolve(base, url[..])
     if review && size == 0 && out.len > 0 {
         out[0] = 0
         return 1
     }
-    if post {
+    if route.val.post {
         let sent = if size > 0 {
-            encodePost(st, doc, form, target, managed, url[..size], out)
+            encodePost(st, doc, &route.val, target, url[..size], out)
         } else {
             0usize
         }
@@ -112,24 +206,16 @@ func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: b
     }
     let fragment = text.FindByte(out[..size], 35) ?? size
     var pos = text.FindByte(out[..fragment], 63) ?? fragment
-    return encodeFields(doc, form, target, out, pos, false, false)
+    return encodeFields(doc, &route.val, target, out, pos)
 }
 
 func beginManaged(doc: &mut Document, form: i32) -> bool {
     return SetAttr(doc, form, b"data-shimu-form-state", b"pending") && SetAttr(doc, form, b"aria-busy", b"true")
 }
 
-func encodePost(st: &mut ScriptState, doc: &mut Document, form: i32, target: i32, managed: bool, url: []u8, mut out: []mut u8) -> usize {
-    let encoding = GetAttr(doc, form, b"enctype") ?? (if managed {
-        b"multipart/form-data"
-    } else {
-        b"application/x-www-form-urlencoded"
-    }
-    )
-    let multi = protocol.eqAsciiCI(encoding, b"multipart/form-data")
-    if !multi && !protocol.eqAsciiCI(encoding, b"application/x-www-form-urlencoded") {
-        return 0
-    }
+func encodePost(st: &mut ScriptState, doc: &mut Document, route: &FormRoute, target: i32, url: []u8, mut out: []mut u8) -> usize {
+    let form = route.form
+    let managed = route.managed
     let start = protocol.PutField(out, 1, url)
     if start == 0 || start >= out.len {
         return 0
@@ -139,7 +225,7 @@ func encodePost(st: &mut ScriptState, doc: &mut Document, form: i32, target: i32
     } else {
         protocol.PAGE_POST
     }
-    out[start] = if multi {
+    out[start] = if route.multi {
         1u8
     } else {
         0u8
@@ -149,7 +235,7 @@ func encodePost(st: &mut ScriptState, doc: &mut Document, form: i32, target: i32
     } else {
         out.len
     }
-    let end = encodeFields(doc, form, target, out[..limit], start + 1, true, multi)
+    let end = encodeFields(doc, route, target, out[..limit], start + 1)
     if end == 0 {
         return 0
     }
@@ -163,7 +249,7 @@ func encodePost(st: &mut ScriptState, doc: &mut Document, form: i32, target: i32
     return end
 }
 
-func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, start: usize, post: bool, multi: bool) -> usize {
+func encodeFields(doc: &Document, route: &FormRoute, target: i32, mut out: []mut u8, start: usize) -> usize {
     var pos = start
     var sep = 63u8
     for i in 1..doc.node_count {
@@ -173,7 +259,7 @@ func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, sta
             continue
         }
         let key = GetAttr(doc, idx, b"name") ?? b""
-        if key.len == 0 || formOwner(doc, idx) != form || GetAttr(doc, idx, b"form").is_some() {
+        if key.len == 0 || !route.owns(doc, idx) {
             continue
         }
         var value: []u8 = b""
@@ -189,7 +275,7 @@ func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, sta
                 continue
             }
             value = GetAttr(doc, idx, b"value") ?? b"on"
-        } else if searchInput(doc, idx) || (target == idx && submitButton(doc, idx)) {
+        } else if formInput(doc, idx, route.reviewed) || (target == idx && submitButton(doc, idx)) {
             value = GetAttr(doc, idx, b"value") ?? b""
         } else if text.Equal(NodeTag(doc, idx), b"select") && GetAttr(doc, idx, b"disabled").is_none() {
             let choice = selectValue(doc, idx)
@@ -200,7 +286,7 @@ func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, sta
         } else {
             continue
         }
-        if multi {
+        if route.multi {
             let boundary = protocol.FORM_BOUNDARY.bytes()
             for ch in key {
                 if ch < 32 || ch == 34 || ch == 92 {
@@ -222,7 +308,7 @@ func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, sta
         if pos >= out.len {
             return 0
         }
-        if !post || pos != start {
+        if !route.post || pos != start {
             out[pos] = sep
             pos += 1
         }
@@ -240,7 +326,7 @@ func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, sta
         }
         pos += encoded.val.len
     }
-    if multi {
+    if route.multi {
         let boundary = protocol.FORM_BOUNDARY.bytes()
         if pos + boundary.len + 6 > out.len {
             return 0

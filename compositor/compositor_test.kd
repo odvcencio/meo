@@ -74,6 +74,18 @@ test "a redirect pins the selected trial and requires a new confirmation" {
     assert(reviewClick(&mut b) == REJECT)
 }
 
+test "a destination that no longer fits cannot be approved" {
+    var b: Browser
+    b.review.pending = true
+    b.review.confirming = true
+    b.review.count = 1
+    let t = &mut b.review.trials[0]
+    t.urlLen = text.Put(t.url[..], 0, b"https://b.test/a/path/and/a/query?part=1&second=123456789")
+    b.mx = 900
+    b.my = 673
+    assert(!ReadyToApply(&b.review) && reviewClick(&mut b) != APPROVE)
+}
+
 test "native POST approval requires seeing the last step and last field" {
     var b: Browser
     b.review.pending = true

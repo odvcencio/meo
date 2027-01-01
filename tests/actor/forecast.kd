@@ -1,0 +1,119 @@
+// The client has stdin and stdout only. Its only view of a trial is the
+// structured content of tools/call responses. The test pauses it at every
+// review boundary while the other cell drives the native review window.
+pkg main
+
+import (
+    meo.agent
+    std.cell
+    std.json
+)
+
+var response: [196608]u8
+
+var sequence: usize
+
+func field(data: []u8, name: []u8) -> []u8 {
+    let value = json.Field(data, name)
+    assert(value.err == 0)
+    return data[value.val.start..value.val.end]
+}
+
+func call(tool: str, args: str) -> str uses /io/stdin:ro, /io/stdout:wo {
+    sequence += 1
+    var buf: [1024]u8
+    let request = format(buf[..], "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{}}}}}", sequence, tool, args) ?? ""
+    assert(request.len > 0 && cell.WriteFrameStdio(request.bytes(), buf.len).err == 0)
+    let read = cell.ReadFrameStdio(response[..], response.len)
+    assert(read.err == 0 && read.val > 0)
+    let reply = response[..read.val]
+    assert((agent.readNumber(reply, b"id") ?? 0u32) as usize == sequence)
+    let result = field(field(reply, b"result"), b"structuredContent")
+    assert(field(result, b"ok").as_str() == "true")
+    return result.as_str()
+}
+
+func uniqueMatch(args: str) -> u32 uses /io/stdin:ro, /io/stdout:wo {
+    let result = call("find_elements", args)
+    var entries = json.NewArrIter(field(result.bytes(), b"matches"))
+    assert(entries.err == 0)
+    let item = entries.val.Next()
+    let end = entries.val.Next()
+    assert(item.err == 0 && item.val.len > 0 && end.err == 0 && end.val.len == 0)
+    var buf: [32]u8
+    let n = agent.jsonFindStrField(item.val, b"ref", buf[..]) ?? 0usize
+    let id = agent.parseRefId(buf[..n])
+    assert(id != 0)
+    return id
+}
+
+func latest(reply: str) -> u32 {
+    let id = agent.readNumber(reply.bytes(), b"latest_id") ?? 0u32
+    assert(id > 0)
+    return id
+}
+
+func waitForReview() -> str uses /io/stdin:ro, /io/stdout:wo {
+    assert(cell.WriteFrameStdio(b"wait", 4).err == 0)
+    var resume: [1]u8
+    let read = cell.ReadFrameStdio(resume[..], 1)
+    assert(read.err == 0 && read.val == 1 && resume[0] == 1)
+    return call("review_status", "{\"if_tab\":0}")
+}
+
+func requestPage(id: u32, adopt: bool) uses /io/stdin:ro, /io/stdout:wo {
+    var buf: [80]u8
+    let args = format(buf[..], "{{\"if_tab\":0,\"id\":{}}}", id) ?? ""
+    let reply = call(if adopt {
+        "propose_trial"
+    } else {
+        "advance_trial"
+    }, args)
+    assert(str.contains(reply, "\"status\":\"pending\"") && str.contains(reply, "\"advancing\":true") != adopt)
+}
+
+func requestLookup() uses /io/stdin:ro, /io/stdout:wo {
+    var buf: [256]u8
+    let ref = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"ZIP\"}")
+    let info = call("get_form", format(buf[..], "{{\"if_tab\":0,\"ref\":\"e{}\"}}", ref) ?? "")
+    assert(str.contains(info, "\"origin\":\"https://forecast.weather.gov\"") && str.contains(info, "\"cross_origin\":true") && str.contains(info, "\"method\":\"POST\"") && str.contains(info, "\"name\":\"inputstring\""))
+    let fill = format(buf[..], "{{\"if_tab\":0,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"10001\"}}]}}", ref) ?? ""
+    let id = latest(call("try_actions", fill))
+    let filled = call("get_form", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"ref\":\"e{}\"}}", id, ref) ?? "")
+    assert(str.contains(filled, "\"name\":\"inputstring\"") && !str.contains(filled, "10001"))
+    let enter = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"press_key\",\"key\":\"Enter\"}}]}}", id) ?? ""
+    let preview = call("try_actions", enter)
+    assert(str.contains(preview, "\"posts_sent\":0") && str.contains(preview, "\"method\":\"POST\",\"sent\":false,\"url\":\"https://forecast.weather.gov/zipcity.php\""))
+    requestPage(latest(preview), false)
+}
+
+func forecastTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
+    requestLookup()
+    let rejected = waitForReview()
+    assert(str.contains(rejected, "\"status\":\"rejected\"") && !str.contains(rejected, "approved_posts"))
+    requestLookup()
+    let redirect = waitForReview()
+    assert(str.contains(redirect, "\"redirect_status\":302") && str.contains(redirect, "\"posts_sent\":1") && str.contains(redirect, "\"method\":\"GET\",\"sent\":false"))
+    let results = waitForReview()
+    let id = latest(results)
+    assert(str.contains(results, "\"pages\":2") && str.contains(results, "\"posts_sent\":1"))
+    var buf: [256]u8
+    let find = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"role\":\"link\",\"name\":\"Text Only Forecast\"}}", id) ?? ""
+    let link = uniqueMatch(find)
+    let click = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", id, link) ?? ""
+    let preview = call("try_actions", click)
+    assert(str.contains(preview, "\"method\":\"GET\",\"sent\":false") && str.contains(preview, "FcstType=text"))
+    requestPage(latest(preview), false)
+    let arrival = waitForReview()
+    let last = latest(arrival)
+    assert(str.contains(arrival, "\"pages\":3") && str.contains(arrival, "\"posts_sent\":1"))
+    let page = call("get_page_text", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{}}}", last) ?? "")
+    assert(str.contains(page, "NWS Forecast for: New York NY") && str.contains(page, "Issued by: National Weather Service") && page.len > 500)
+    requestPage(last, true)
+    let applied = waitForReview()
+    assert(str.contains(applied, "\"status\":\"applied\"") && str.contains(applied, "\"approved_posts\":1"))
+    let live = call("get_page_text", "{\"if_tab\":0}")
+    assert(str.contains(live, "NWS Forecast for: New York NY"))
+    assert(cell.WriteFrameStdio(b"done", 4).err == 0)
+    return 0
+}

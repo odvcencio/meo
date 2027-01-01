@@ -122,6 +122,31 @@ func ReviewBody(post: &mut Submission, data: []u8) -> bool {
     return true
 }
 
+// Approval and painting must agree about every visible byte. Keep the
+// authority together and prefer a break at the start of the query or path.
+const DestinationWidth: i32 = 740
+
+const SourceWidth: i32 = 1000
+
+func AddressLine(url: []u8, width: i32) -> usize {
+    let fit = protocol.Fit(url, width, 5, false)
+    if fit == url.len {
+        return fit
+    }
+    var parts: protocol.UrlParts
+    if !protocol.ParseUrl(url, &mut parts) || fit < parts.path_off || protocol.Measure(url[fit..], 5, false) > width {
+        return 0
+    }
+    let query = text.FindByte(url, 63) ?? url.len
+    if query <= fit && protocol.Measure(url[query..], 5, false) <= width {
+        return query
+    }
+    if protocol.Measure(url[parts.path_off..], 5, false) <= width {
+        return parts.path_off
+    }
+    return fit
+}
+
 // A trial can only leave the page via a public HTTPS navigation. The
 // resource broker still enforces DNS and redirect policy after approval.
 func ReviewDestination(t: &mut Trial, policy: &protocol.PolicyEnvelope, base: []u8, packet: []u8) -> bool {
@@ -152,13 +177,13 @@ func ReviewDestination(t: &mut Trial, policy: &protocol.PolicyEnvelope, base: []
     public.allow_local = false
     let from = protocol.CheckNavigation(&public, base)
     let dest = protocol.CheckNavigation(&public, target)
-    guard from.err == 0 && dest.err == 0 && target.as_str().starts_with("https://") && ReviewText(target, 740) else {
+    guard from.err == 0 && dest.err == 0 && target.as_str().starts_with("https://") && AddressLine(target, DestinationWidth) > 0 else {
         return false
     }
     let source = base[..from.val.path_off]
     t.crossOrigin = !protocol.ClientOrigin(source, target)
     if post {
-        if !protocol.corsOrigin(source) || !ReviewText(source, 990) || text.FindByte(target, 35).is_some() || !ReviewBody(&mut t.post, packet[offset..]) {
+        if !protocol.corsOrigin(source) || !ReviewText(base, SourceWidth * 2) || AddressLine(base, SourceWidth) == 0 || text.FindByte(target, 35).is_some() || !ReviewBody(&mut t.post, packet[offset..]) {
             return false
         }
     }

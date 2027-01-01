@@ -278,6 +278,12 @@ test "agents can page the document and inspect choices before mutation is grante
     var act: ToolAction
     var msg: []u8 = b""
     let opts = b"{\"name\":\"list_options\",\"arguments\":{\"ref\":\"e5000\",\"name\":\"Việt\",\"offset\":2}}"
+    let form = b"{\"name\":\"get_form\",\"arguments\":{\"ref\":\"e82\",\"trial_id\":7,\"if_tab\":1,\"offset\":24}}"
+    assert(ParseToolCall(&p, form, &mut act, &mut msg) == MCP_OK && act.kind == ACT_FORM && act.trial == 7 && act.if_tab.is_some() && act.if_tab.val == 1)
+    assert(act.arg_len == 8 && protocol.GetU32Le(act.arg_buf[..], 0) == 82 && protocol.GetU32Le(act.arg_buf[..], 4) == 24)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_form\",\"arguments\":{\"ref\":\"e0\"}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_form\",\"arguments\":{\"ref\":\"e3\",\"offset\":-1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_form\",\"arguments\":{\"ref\":\"e3\",\"trial_id\":0}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
     assert(ParseToolCall(&p, opts, &mut act, &mut msg) == MCP_OK && act.kind == ACT_OPTIONS && act.ref_id == 5000)
     assert(protocol.GetU32Le(act.arg_buf[..], 4) == 2 && act.arg_buf[8..act.arg_len].as_str() == "Việt")
     let select = b"{\"name\":\"select_option\",\"arguments\":{\"ref\":\"e5000\",\"label\":\"Tiếng Việt\"}}"

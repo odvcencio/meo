@@ -16,6 +16,9 @@ func ReadyToApply(r: &Review) -> bool {
         return false
     }
     let t = &r.trials[r.selected]
+    if t.urlLen != 0 && agent.AddressLine(t.url[..t.urlLen], agent.DestinationWidth) == 0 {
+        return false
+    }
     return r.firstStep + StepPage >= t.count && r.firstField + FieldPage >= t.post.count
 }
 
@@ -233,6 +236,17 @@ func choice(f: &mut Framebuffer, b: &Browser, i: usize) {
     })
 }
 
+func reviewAddress(f: &mut Framebuffer, x: i32, y: i32, width: i32, url: []u8) {
+    let n = agent.AddressLine(url, width)
+    if n == 0 {
+        return
+    }
+    Label(f, x, y, width, 5, false, INK, url[..n])
+    if n < url.len {
+        Label(f, x, y + 18, width, 5, false, INK, url[n..])
+    }
+}
+
 func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
     let post = &t.post
     let start = b.review.firstField
@@ -249,7 +263,7 @@ func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
     }
     let info = format(buf[..], "{}    /    {}    /    {} bytes", method, encoding, post.size - 1) ?? ""
     Label(f, 440, 249, 750, 5, true, AMBER, info.bytes())
-    Label(f, 440, 281, 750, 5, false, INK, t.url[..t.urlLen])
+    reviewAddress(f, 440, 274, agent.DestinationWidth, t.url[..t.urlLen])
     fillRect(f, 440, 316, 748, 1, LINE)
     let end = if start + FieldPage < post.count {
         start + FieldPage
@@ -347,12 +361,12 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         b"Your live tab is unchanged. Inspect the actions and outcome before continuing."
     })
     if t.redirect != 0 || t.pages > 0 || t.post.size > 0 {
-        Label(f, 49, 197, 132, 5, true, LILAC, if t.redirect != 0 {
+        Label(f, 49, 190, 132, 5, true, LILAC, if t.redirect != 0 {
             b"Redirect from"
         } else {
             b"Trial page"
         })
-        Label(f, 180, 197, 1018, 5, false, INK, if t.redirect != 0 {
+        reviewAddress(f, 180, 190, agent.SourceWidth, if t.redirect != 0 {
             t.via[..t.viaLen]
         } else {
             t.page[..t.pageLen]
@@ -421,8 +435,8 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         } else {
             b"Unsent GET    /    Opening this URL will contact the site"
         })
-        Label(f, 440, divider + 48, 760, 5, false, INK, t.url[..t.urlLen])
-        Label(f, 440, divider + 82, 740, 5, false, MUTED, if t.post.size != 0 {
+        reviewAddress(f, 440, divider + 41, agent.DestinationWidth, t.url[..t.urlLen])
+        Label(f, 440, divider + 87, 740, 5, false, MUTED, if t.post.size != 0 {
             b"Check the destination and all fields on the next screen."
         } else {
             b"Opening this address sends its path and query to the destination."

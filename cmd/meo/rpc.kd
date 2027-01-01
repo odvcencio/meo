@@ -51,6 +51,7 @@ func toolLabel(kind: u8) -> str {
         agent.ACT_TYPE => "Enter text",
         agent.ACT_CLICK => "Click element",
         agent.ACT_FIND => "Find elements",
+        agent.ACT_FORM => "Inspect form",
         agent.ACT_OPTIONS => "List options",
         agent.ACT_SELECT => "Select option",
         agent.ACT_KEY => "Press key",
@@ -130,7 +131,7 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
-    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT {
+    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_FORM || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT {
         if act.trial == 0 {
             return inspectContent(act, origin, resp_out, scratch[..])
         }
@@ -144,18 +145,18 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
 }
 
 func inspectContent(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut resp_out: []mut u8, mut scratch: []mut u8) -> usize uses /proc:exec {
-    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_OPTIONS {
-        let options = act.kind == agent.ACT_OPTIONS
-        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, if options {
-            3u8
-        } else {
-            2u8
-        }, act.arg_buf[..act.arg_len], scratch[..])
+    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_FORM {
+        let query = match act.kind {
+            agent.ACT_FORM => 5u8,
+            agent.ACT_OPTIONS => 3u8,
+            _ => 2u8,
+        }
+        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, query, act.arg_buf[..act.arg_len], scratch[..])
         if r.is_some() && r.val.len + 32 <= resp_out.len && validResult(r.val) {
-            let p = text.Put(resp_out, 0, if options {
-                b"{\"ok\":true,\"options\":"
-            } else {
-                b"{\"ok\":true,\"matches\":"
+            let p = text.Put(resp_out, 0, match act.kind {
+                agent.ACT_FORM => b"{\"ok\":true,\"form\":",
+                agent.ACT_OPTIONS => b"{\"ok\":true,\"options\":",
+                _ => b"{\"ok\":true,\"matches\":",
             })
             let end = text.Put(resp_out, p, r.val)
             return text.Put(resp_out, end, b"}")

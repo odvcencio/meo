@@ -1,0 +1,107 @@
+pkg main
+
+import (
+    meo.agent
+    meo.compositor
+    meo.protocol
+    std.cell
+    std.text
+)
+
+const forecastSource = "https://www.spc.noaa.gov/"
+
+const forecastMap = "https://forecast.weather.gov/MapClick.php?CityName=New+York&state=NY&site=OKX&lat=40.7198&lon=-73.993"
+
+const forecastText = "https://forecast.weather.gov/MapClick.php?lat=40.7198&lon=-73.993&unit=0&lg=english&FcstType=text&TextType=1"
+
+var taskClient: cell.CellHandle
+
+// The test client sends ordinary JSON-RPC over a framed pipe. It has no
+// route to the scripted input channel. Only the native event loop gets a
+// connected broker for these page transitions.
+func runClient(origin: &mut cell.CellHandle, first: bool, last: bool) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+    var policy = protocol.DefaultPolicy()
+    policy.allow_origins[0] = "www.spc.noaa.gov"
+    policy.allow_origins[1] = "forecast.weather.gov"
+    policy.allow_origin_count = 2
+    var broker: cell.CellHandle
+    var url: [2048]u8
+    var length = text.Put(url[..], 0, compositor.Current(&desk))
+    var dirty = false
+    var msg: [1024]u8
+    msg[0] = if first {
+        64u8
+    } else {
+        1u8
+    }
+    assert(cell.WriteFrame(taskClient.stdin_w, msg[..1], 1).err == 0)
+    for i in 0..16 {
+        let read = cell.ReadFrame(taskClient.stdout_r, msg[..], msg.len)
+        assert(read.err == 0 && read.val > 0, "MCP cell stopped at step {} call {}", step, i)
+        let request = msg[..read.val]
+        if request.as_str() == "wait" || request.as_str() == "done" {
+            assert((request.as_str() == "done") == last)
+            return
+        }
+        let n = dispatch(request, &policy, origin, &mut broker, &mut url, &mut length, answer[..], &mut dirty)
+        assert(n > 0 && n <= answer.len && str.contains(answer[..n].as_str(), "\"structuredContent\":{\"ok\":true"), "MCP call {} failed at step {}", i, step)
+        assert(cell.WriteFrame(taskClient.stdin_w, answer[..n], answer.len).err == 0)
+    }
+    assert(false, "too many calls between reviews")
+}
+
+// Pin every synthetic approval to this one read-only lookup and its two
+// known result URLs. Any change at the site stops the test before sending.
+func checkDestination() {
+    let r = &desk.review
+    assert(compositor.ReadyToApply(r) && r.count == 1 && r.selected == 0)
+    let t = &r.trials[0]
+    let url = t.url[..t.urlLen].as_str()
+    if t.post.size != 0 {
+        assert(r.advancing && r.approvedPosts == 0 && fixedSearch(t))
+    } else if t.redirect != 0 {
+        assert(r.advancing && t.redirect == 302 && t.posts == 1 && url == forecastMap)
+    } else if r.advancing {
+        assert(t.page[..t.pageLen].as_str() == forecastMap && t.posts == 1 && url == forecastText)
+    } else {
+        assert(t.urlLen == 0 && t.pages == 2 && t.posts == 1 && t.page[..t.pageLen].as_str() == forecastText)
+    }
+}
+
+func forecastStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /io/stdout:wo, /fs:ro, /proc:exec {
+    let r = &desk.review
+    let url = compositor.Current(&desk).as_str()
+    let t = &r.trials[0]
+    println("Forecast {} tab={} review={} approved_posts={}", name, url, r.status, r.approvedPosts)
+    assert(desk.count == 1 && desk.active == 0)
+    if name == "result" {
+        assert(r.status == "applied" && r.approvedPosts == 1 && url == forecastText)
+        runClient(origin, false, true)
+        frame()
+        println("PASS MCP client read New York forecast on page 3 after one POST and a bodyless 302 follow-up")
+        complete = true
+        return
+    }
+    assert(url == forecastSource)
+    if name == "source" {
+        assert(r.approvedPosts == 0 && !r.pending)
+        assert(agent.AddressLine(forecastMap.bytes(), agent.DestinationWidth) > 0 && agent.AddressLine(forecastText.bytes(), agent.DestinationWidth) > 0)
+    } else if name == "fields" {
+        assert(r.approvedPosts == 0 && compositor.ReadyToApply(r) && fixedSearch(t))
+    } else {
+        if name == "retry" {
+            assert(r.status == "rejected" && r.count == 0 && r.approvedPosts == 0)
+        } else if name == "location" {
+            assert(r.status == "redirect" && !r.confirming && t.redirect == 302 && t.post.size == 0 && t.posts == 1)
+        } else if name == "follow" || name == "adopt" {
+            assert(r.status == "exploring" && t.posts == 1 && t.urlLen == 0 && matchesInitial(origin))
+        }
+        runClient(origin, name == "request", false)
+        assert(r.pending && !r.confirming && r.advancing == (name != "adopt"))
+        if name == "request" || name == "retry" {
+            assert(fixedSearch(t) && r.approvedPosts == 0)
+            return
+        }
+    }
+    frame()
+}

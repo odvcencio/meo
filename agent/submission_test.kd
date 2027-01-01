@@ -26,6 +26,20 @@ test "reviewed GET resolves relative links and checks public cross-origin destin
     assert(!ReviewDestination(&mut t, &p, base, b"//b.test/docs"))
 }
 
+test "review wraps a long redirect at the query without losing bytes or splitting the host" {
+    let p = protocol.DefaultPolicy()
+    let url = b"https://b.test/find?q=search&lang=en"
+    let first = AddressLine(url, DestinationWidth)
+    assert(first > 0 && url[..first].as_str() == "https://b.test/find" && url[first..].as_str() == "?q=search&lang=en")
+    assert(protocol.Measure(url[..first], 5, false) <= DestinationWidth && protocol.Measure(url[first..], 5, false) <= DestinationWidth)
+    var t: Trial
+    assert(ReviewDestination(&mut t, &p, b"https://a.test/", b"/go"))
+    assert(ReviewRedirect(&mut t, &p, 302, url) && text.Equal(t.url[..t.urlLen], url))
+    let long = b"https://b.test/a/path/and/a/query?part=1&second=123456789"
+    assert(!ReviewRedirect(&mut t, &p, 302, long) && text.Equal(t.url[..t.urlLen], url))
+    assert(!ReviewDestination(&mut t, &p, b"https://a.test/", b"https://too-long-for-row.example/path"))
+}
+
 test "POST review pins serialized bytes and checks both origins against public hosts" {
     var policy = protocol.DefaultPolicy()
     let base = b"https://a.test/form"

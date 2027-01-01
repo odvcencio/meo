@@ -1,0 +1,125 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+// Read metadata from the current document only. A submit handler can still
+// cancel or change the submission, so review always checks the final packet.
+func inspectForm(doc: &Document, graph: &AXGraph, base: []u8, query: []u8, mut out: []mut u8) -> usize {
+    guard query.len == 8 && out.len >= 512 else {
+        return 0
+    }
+    let target = FindDomByRef(graph, protocol.GetU32Le(query, 0))
+    if target <= 0 || target as usize >= doc.node_count {
+        return 0
+    }
+    var form = target
+    if !text.Equal(NodeTag(doc, target), b"form") {
+        if !publicControl(doc, target) {
+            return 0
+        }
+        form = formOwner(doc, target)
+    }
+    if form <= 0 || !connected(doc, form) {
+        return 0
+    }
+    let route = formRoute(doc, form, target, true)
+    if route.is_none() || route.val.managed || (form != target && !route.val.owns(doc, target)) {
+        return 0
+    }
+    var url: [2048]u8
+    let size = route.val.resolve(base, url[..])
+    var parts: protocol.UrlParts
+    if !protocol.ParseUrl(url[..size], &mut parts) || parts.path_off > 272 {
+        return 0
+    }
+    let origin = url[..parts.path_off]
+    for i in 0..origin.len {
+        origin[i] = protocol.asciiLower(origin[i])
+    }
+    if !protocol.corsOrigin(origin) {
+        return 0
+    }
+    var p = text.Put(out, 0, b"{\"taint\":\"untrusted_web\",\"origin\":\"")
+    p = text.Put(out, p, origin)
+    p = text.Put(out, p, if protocol.ClientOrigin(origin, base) {
+        b"\",\"cross_origin\":false"
+    } else {
+        b"\",\"cross_origin\":true"
+    })
+    p = text.Put(out, p, if route.val.post {
+        b",\"method\":\"POST\""
+    } else {
+        b",\"method\":\"GET\""
+    })
+    p = text.Put(out, p, if route.val.multi {
+        b",\"encoding\":\"multipart/form-data\""
+    } else {
+        b",\"encoding\":\"application/x-www-form-urlencoded\""
+    })
+    p = text.Put(out, p, b",\"controls\":[")
+    let offset = protocol.GetU32Le(query, 4)
+    var seen: u32
+    var more = false
+    for i in 0..graph.count {
+        let node = &graph.nodes[i]
+        let idx = node.dom_node as i32
+        if !route.val.owns(doc, idx) {
+            continue
+        }
+        if seen < offset {
+            seen += 1
+            continue
+        }
+        if seen - offset == 24 {
+            more = true
+            break
+        }
+        let role = graph.pool[node.role_off as usize..(node.role_off + node.role_len) as usize]
+        let label = graph.pool[node.name_off as usize..(node.name_off + node.name_len) as usize]
+        let key = GetAttr(doc, idx, b"name") ?? b""
+        if key.len > 256 || p + 256 + 6 * (key.len + label.len + role.len) > out.len {
+            return 0
+        }
+        if seen != offset {
+            p = text.Put(out, p, b",")
+        }
+        seen += 1
+        p = text.Put(out, p, b"{\"ref\":\"e")
+        p = protocol.appendU32Ascii(out, p, node.ref_id)
+        p = text.Put(out, p, b"\",\"role\":\"")
+        p = protocol.AppendJsonEscaped(out, p, role)
+        p = text.Put(out, p, b"\",\"name\":\"")
+        p = protocol.AppendJsonEscaped(out, p, key)
+        p = text.Put(out, p, b"\"")
+        // An input[type=submit] can use its value as its accessible name.
+        if label.len > 0 && !text.Equal(label, GetAttr(doc, idx, b"value") ?? b"") {
+            p = text.Put(out, p, b",\"label\":\"")
+            p = protocol.AppendJsonEscaped(out, p, label)
+            p = text.Put(out, p, b"\"")
+        }
+        if GetAttr(doc, idx, b"required").is_some() {
+            p = text.Put(out, p, b",\"required\":true")
+        }
+        if formInput(doc, idx, true) {
+            p = text.Put(out, p, b",\"type\":\"")
+            p = protocol.AppendJsonEscaped(out, p, GetAttr(doc, idx, b"type") ?? b"text")
+            p = text.Put(out, p, b"\"")
+        }
+        if GetAttr(doc, idx, b"readonly").is_some() || protocol.eqAsciiCI(GetAttr(doc, idx, b"aria-readonly") ?? b"", b"true") {
+            p = text.Put(out, p, b",\"readonly\":true")
+        }
+        if submitButton(doc, idx) {
+            p = text.Put(out, p, b",\"submitter\":true")
+        }
+        p = text.Put(out, p, b"}")
+    }
+    p = text.Put(out, p, b"]")
+    if more {
+        p = text.Put(out, p, b",\"next_offset\":")
+        p = protocol.appendU32Ascii(out, p, seen)
+    }
+    return text.Put(out, p, b"}")
+}

@@ -1,0 +1,102 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "review inspects public controls and stages only the chosen button's destination and owner" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<input form=f id=q name=query title='Search &quot;terms&quot;' value=orchid required><form id=f action='/local?omit'><input type=hidden name=omit value=opaque><input type=password name=omit><input disabled name=omit><input type=file name=omit><input form=elsewhere name=omit><input type=submit value=opaque></form><form id=f><input name=omit><button id=other>Other</button></form><button form=f id=go name=mode value=public formmethod=POST formaction='//LOOKUP.example/search?omit' formenctype='application/x-www-form-urlencoded'>Search</button>")
+    ApplyStyles(&mut doc)
+    var graph: AXGraph
+    BuildAXGraph(&doc, &mut graph)
+    let base = b"https://source.example/index"
+    let field = FindById(&doc, b"q")
+    let button = FindById(&doc, b"go")
+    var query: [8]u8
+    var out: [8192]u8
+    protocol.PutU32Le(query[..], 0, field as u32)
+    let n = inspectForm(&doc, &graph, base, query[..], out[..])
+    let info = out[..n].as_str()
+    assert(str.contains(info, "\"method\":\"GET\"") && str.contains(info, "\"cross_origin\":false"))
+    assert(str.contains(info, "\"name\":\"query\",\"label\":\"Search \\\"terms\\\"\",\"required\":true") && str.contains(info, "\"submitter\":true"), "{}", info)
+    assert(!str.contains(info, "omit") && !str.contains(info, "orchid") && !str.contains(info, "opaque") && !str.contains(info, "public") && !str.contains(info, "Other"))
+    protocol.PutU32Le(query[..], 0, button as u32)
+    let m = inspectForm(&doc, &graph, base, query[..], out[..])
+    assert(str.contains(out[..m].as_str(), "\"origin\":\"https://lookup.example\",\"cross_origin\":true,\"method\":\"POST\"") && !str.contains(out[..m].as_str(), "omit"))
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(Submit(&mut st, &mut doc, button, false, base, out[..]) == 0)
+    let size = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    var start: usize
+    let action = protocol.ReadField(out[..size], 1, &mut start)
+    assert(action.is_some() && out[0] == protocol.PAGE_POST && protocol.eqAsciiCI(action.val, b"https://lookup.example/search?omit"))
+    assert(out[start] == 0 && out[start + 1..size].as_str() == "query=orchid&mode=public")
+    assert(SetAttr(&mut doc, button, b"formenctype", b"multipart/form-data"))
+    let multi = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    assert(multi > size && out[start] == 1 && str.contains(out[..multi].as_str(), "name=\"query\""))
+    assert(SetAttr(&mut doc, button, b"formmethod", b"DELETE"))
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
+    assert(inspectForm(&doc, &graph, base, query[..], out[..]) == 0)
+    assert(SetAttr(&mut doc, button, b"formmethod", b"get") && SetAttr(&mut doc, button, b"formaction", b"http://lookup.example/"))
+    assert(inspectForm(&doc, &graph, base, query[..], out[..]) == 0)
+    assert(SetAttr(&mut doc, button, b"form", b"missing"))
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
+}
+
+test "review includes numeric and date controls but excludes fields hidden outside the form" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form id=t action='/tickets' method=post><input type=date name=day value=2027-01-01 readonly><input name=qty type=number id=n value=2><input type=time name=time value='14:00'><button id=s>Find</button></form><aside hidden><input form=t name=omit value=test></aside><input aria-hidden=true name=omit value=test form=t>")
+    ApplyStyles(&mut doc)
+    var graph: AXGraph
+    BuildAXGraph(&doc, &mut graph)
+    var query: [8]u8
+    var out: [4096]u8
+    let base = b"https://source.example/"
+    let field = FindById(&doc, b"n")
+    let button = FindById(&doc, b"s")
+    protocol.PutU32Le(query[..], 0, field as u32)
+    let n = inspectForm(&doc, &graph, base, query[..], out[..])
+    let info = out[..n].as_str()
+    assert(str.contains(info, "\"type\":\"number\"") && str.contains(info, "\"type\":\"date\",\"readonly\":true"))
+    assert(!str.contains(info, "omit") && !str.contains(info, "2027") && !str.contains(info, "14:00"))
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(replaceField(&mut doc, field, b"4"))
+    let reviewed = SubmitInput(&mut st, &mut doc, field, true, true, base, out[..])
+    var offset: usize
+    let action = protocol.ReadField(out[..reviewed], 1, &mut offset)
+    assert(action.is_some() && out[offset + 1..reviewed].as_str() == "day=2027-01-01&qty=4&time=14%3A00")
+    let direct = Submit(&mut st, &mut doc, button, false, base, out[..])
+    assert(direct == offset + 1)
+}
+
+test "form inspection pages visible controls and rejects stale and unrelated references" {
+    var html: [2048]u8
+    var p = text.Put(html[..], 0, b"<p id=outside>Outside</p><form id=fields><input aria-hidden=true name=skip>")
+    for i in 0..24 {
+        p = text.Put(html[..], p, b"<input type=checkbox name=box>")
+    }
+    p = text.Put(html[..], p, b"<select name=last><option>private text</option></select></form>")
+    var doc: Document
+    ParseHtml(&mut doc, html[..p])
+    ApplyStyles(&mut doc)
+    var graph: AXGraph
+    BuildAXGraph(&doc, &mut graph)
+    var query: [8]u8
+    var out: [8192]u8
+    let base = b"https://source.example/secret"
+    protocol.PutU32Le(query[..], 0, FindById(&doc, b"fields") as u32)
+    let first = inspectForm(&doc, &graph, base, query[..], out[..])
+    let page = out[..first].as_str()
+    assert(str.contains(page, "\"next_offset\":24") && !str.contains(page, "last") && !str.contains(page, "skip") && !str.contains(page, "secret"))
+    protocol.PutU32Le(query[..], 4, 24)
+    let last = inspectForm(&doc, &graph, base, query[..], out[..])
+    let tail = out[..last].as_str()
+    assert(str.contains(tail, "last") && !str.contains(tail, "private text") && !str.contains(tail, "\"name\":\"box\"") && !str.contains(tail, "next_offset"))
+    protocol.PutU32Le(query[..], 0, FindById(&doc, b"outside") as u32)
+    assert(inspectForm(&doc, &graph, base, query[..], out[..]) == 0)
+    protocol.PutU32Le(query[..], 0, 99999)
+    assert(inspectForm(&doc, &graph, base, query[..], out[..]) == 0 && inspectForm(&doc, &graph, base, query[..7], out[..]) == 0)
+}

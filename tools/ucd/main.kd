@@ -1,0 +1,102 @@
+// Run with the two Unicode 17.0.0 data files from https://www.unicode.org/Public/17.0.0/ucd/
+// kuda run tools/ucd -- extracted/DerivedGeneralCategory.txt emoji/emoji-data.txt
+pkg main
+
+import (
+    std.fs as files
+    std.text
+)
+
+var properties: [0x110000]u16
+
+var output: [131072]u8
+
+func number(data: []u8) -> usize {
+    return match text.ParseHex(data) {
+        Result.Ok(n) => n as usize,
+        _ => properties.len,
+    }
+}
+
+func property(name: str, emoji: bool) -> u16 {
+    if emoji {
+        let names = ["Emoji", "Emoji_Presentation", "Emoji_Modifier", "Emoji_Modifier_Base", "Emoji_Component", "Extended_Pictographic"]
+        for i in 0..names.len {
+            if names[i] == name {
+                return 32u16 << i
+            }
+        }
+    } else {
+        let names = ["Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn"]
+        for i in 0..names.len {
+            if names[i] == name {
+                return (i + 1) as u16
+            }
+        }
+    }
+    return 0
+}
+
+func readData(path: str, digest: str, emoji: bool) uses /fs:ro {
+    var sha: [64]u8
+    assert(files.Sha256File(path, sha[..]).err == 0 && sha[..].as_str() == digest)
+    let map = fs.mmap_ro(path)
+    assert(map.err == 0)
+    defer fs.munmap(map.val)
+    var pos: usize
+    while pos < map.val.len {
+        let end = text.SplitNextEnd(map.val, pos, 10)
+        let row = map.val[pos..end]
+        pos = end + 1
+        let line = text.TrimAscii(row[..text.SplitNextEnd(row, 0, 35)])
+        if line.len == 0 {
+            continue
+        }
+        let sep = text.SplitNextEnd(line, 0, 59)
+        assert(sep < line.len)
+        let span = text.TrimAscii(line[..sep])
+        let dot = text.SplitNextEnd(span, 0, 46)
+        let lo = number(span[..dot])
+        let hi = if dot == span.len {
+            lo
+        } else {
+            number(span[dot + 2..])
+        }
+        let mask = property(text.TrimAscii(line[sep + 1..]).as_str(), emoji)
+        assert(lo <= hi && hi < properties.len && mask != 0)
+        for i in lo..hi + 1 {
+            assert(emoji || properties[i] == 0)
+            properties[i] |= mask
+        }
+    }
+}
+
+func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo {
+    assert(os.argc() == 3)
+    readData(os.argv(1), "d62e5bab70ca74f099343f71224fa051cb1fdd61a1ab45c0488c44cfc0b6102e", false)
+    readData(os.argv(2), "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b", true)
+    var count: usize
+    for i in 0..properties.len {
+        assert((properties[i] & 31) != 0)
+        if i == 0 || properties[i] != properties[i - 1] {
+            count += 1
+        }
+    }
+    var buf = text.NewStringBuilder(output[..])
+    assert(buf.Append("// Unicode 17.0.0. See tools/ucd and LICENSE-UNICODE.\npkg meo.engine\n\n"))
+    assert(buf.Append("// Range start in the high 21 bits, six emoji flags and a five-bit category.\n"))
+    assert(buf.Append("const unicodeRanges: [") && buf.AppendU64(count as u64) && buf.Append("]u32 = ["))
+    for i in 0..properties.len {
+        if i > 0 && properties[i] == properties[i - 1] {
+            continue
+        }
+        if i > 0 {
+            assert(buf.Append(", "))
+        }
+        assert(buf.Append("0x") && buf.AppendHex((i as u64 << 11) | properties[i] as u64))
+    }
+    assert(buf.Append("]\n"))
+    assert(files.WriteFileAtomic("engine/unicode_ranges.kd", buf.Bytes()).err == 0)
+    println("{} Unicode ranges", count)
+    return 0
+}

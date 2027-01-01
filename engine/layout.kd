@@ -4,6 +4,7 @@ pkg meo.engine
 import (
     meo.protocol
     std.text
+    std.textlayout
 )
 
 func lineHeight(scale: u8) -> i32 {
@@ -13,27 +14,35 @@ func lineHeight(scale: u8) -> i32 {
     return protocol.GlyphHeight(scale) + 8i32
 }
 
-// Break at the last space that fits, or split a long word. The painter
-// consumes exactly the same slices as layout.
+// Layout and paint share break opportunities and emergency cluster breaks.
 func lineEnd(t: []u8, start: usize, width: i32, scale: u8) -> usize {
     return breakLine(t, start, width, scale, false)
 }
 
 func breakLine(t: []u8, start: usize, width: i32, scale: u8, bold: bool) -> usize {
-    var end = start + protocol.Fit(t[start..t.len], width, scale, bold)
+    let end = start + protocol.Fit(t[start..t.len], width, scale, bold)
     if end == t.len {
         return end
     }
     if end == start {
-        let _ch = protocol.ReadChar(t, &mut end)
-        return end
+        return protocol.ClusterEnd(t, start)
     }
     var i = end
     while i > start {
         if isWs(t[i]) {
             return i
         }
-        i -= 1
+        let prev = protocol.ClusterStart(t, i)
+        if t[i] >= 128 || t[prev] >= 128 {
+            var p = prev
+            let a = protocol.ReadChar(t, &mut p)
+            p = i
+            let b = protocol.ReadChar(t, &mut p)
+            if a == 0x200b || ((textlayout.IsIdeographicBreakable(a) || textlayout.IsIdeographicBreakable(b)) && !textlayout.IsLineEndProhibited(a) && !textlayout.IsLineStartProhibited(b)) {
+                return i
+            }
+        }
+        i = prev
     }
     return end
 }
@@ -44,6 +53,33 @@ func skipSpaces(t: []u8, pos: usize) -> usize {
         i += 1
     }
     return i
+}
+
+struct TextLine {
+    end: usize,
+    next: usize,
+    hard: bool,
+}
+
+// A preserved newline ends the current row even when the next visible
+// text belongs to a different span. Only consume the line ending itself.
+func textLine(t: []u8, start: usize, width: i32, scale: u8, bold: bool, preserve: bool) -> TextLine {
+    let end = breakLine(t, start, width, scale, bold)
+    if !preserve {
+        return TextLine.{ end: end, next: skipSpaces(t, end) }
+    }
+    var i = start
+    while i <= end && i < t.len {
+        if t[i] == 10 || t[i] == 13 {
+            var next = i + 1
+            if t[i] == 13 && next < t.len && t[next] == 10 {
+                next += 1
+            }
+            return TextLine.{ end: i, next: next, hard: true }
+        }
+        i += 1
+    }
+    return TextLine.{ end: end, next: end }
 }
 
 func span(doc: &Document, cell: i32) -> usize {
@@ -93,7 +129,7 @@ func columns(doc: &mut Document, group: i32, width: i32) {
                 var cell = r.first_child
                 while cell >= 0 {
                     let node = &doc.nodes[cell as usize]
-                    if node.display != DISP_NONE {
+                    if node.display != DISP_NONE && !node.position.absolute {
                         let n = span(doc, cell)
                         if pos + n > sizes.len {
                             return
@@ -181,7 +217,7 @@ func inlineWidth(doc: &Document, idx: i32) -> i32 {
     var c = node.first_child
     while c >= 0 {
         let child = &doc.nodes[c as usize]
-        if child.display != DISP_NONE {
+        if child.display != DISP_NONE && !child.position.absolute {
             if content > 0 && child.spaceBefore {
                 content += protocol.Advance(32u32, node.font_scale, node.bold)
             }
@@ -246,16 +282,19 @@ func flowText(doc: &mut Document, idx: i32, left: i32, width: i32, y: &mut i32, 
     node.firstLineHeight = *row
     var pos: usize
     while pos < t.len {
-        let end = breakLine(t, pos, width - *cursor, scale, parent.bold)
-        let next = skipSpaces(t, end)
-        if next >= t.len {
-            *cursor += protocol.Measure(t[pos..end], scale, parent.bold)
+        let line = textLine(t, pos, width - *cursor, scale, parent.bold, parent.preserveLines)
+        if !line.hard && line.next >= t.len {
+            *cursor += protocol.Measure(t[pos..line.end], scale, parent.bold)
             break
         }
         * y += *row
-        * row = height
+        * row = if line.next == t.len {
+            0i32
+        } else {
+            height
+        }
         * cursor = 0
-        pos = next
+        pos = line.next
     }
     node.lh = *y + *row - node.ly
 }
@@ -282,7 +321,8 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         var pos: usize
         var totalH: i32
         while pos < t.len {
-            pos = skipSpaces(t, breakLine(t, pos, avail_w, sc, doc.nodes[parentIdx as usize].bold))
+            let parent = &doc.nodes[parentIdx as usize]
+            pos = textLine(t, pos, avail_w, sc, parent.bold, parent.preserveLines).next
             totalH += lineHeight(sc)
         }
         doc.nodes[idx as usize].lx = x
@@ -409,7 +449,7 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         var fixedWidth: i32
         var c0 = nd.first_child
         while c0 >= 0i32 {
-            if doc.nodes[c0 as usize].display != DISP_NONE {
+            if doc.nodes[c0 as usize].display != DISP_NONE && !doc.nodes[c0 as usize].position.absolute {
                 childCount += 1i32
                 let item = &doc.nodes[c0 as usize]
                 let natural = inlineWidth(doc, c0)
@@ -441,7 +481,7 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
             var maxH: i32
             var c = nd.first_child
             while c >= 0i32 {
-                if doc.nodes[c as usize].display != DISP_NONE {
+                if doc.nodes[c as usize].display != DISP_NONE && !doc.nodes[c as usize].position.absolute {
                     let assigned = doc.nodes[c as usize].columnWidth
                     var w = cellW
                     if assigned > 0 {
@@ -492,7 +532,7 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         var c = nd.first_child
         while c >= 0i32 {
             let child = doc.nodes[c as usize]
-            if child.display != DISP_NONE {
+            if child.display != DISP_NONE && !child.position.absolute {
                 if child.floatSide != 0 {
                     var width = inlineWidth(doc, c)
                     if width < 1 || width > innerW {
@@ -530,9 +570,15 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
                     continue
                 }
                 var w = innerW
-                let inlineRun = child.display == DISP_INLINE
+                let inlineRun = child.display == DISP_INLINE || child.inlineBox
                 if inlineRun {
-                    let need = inlineWidth(doc, c)
+                    var need = inlineWidth(doc, c)
+                    if child.req_w < 0 {
+                        need = resolveWidth(child.req_w, innerW) + child.margin + child.marginRight
+                    }
+                    if child.minWidth > 0 && need < child.minWidth {
+                        need = child.minWidth
+                    }
                     if need == 0 && child.first_child < 0 && child.req_h <= 0 {
                         doc.nodes[c as usize].lw = 0
                         doc.nodes[c as usize].lh = 0
@@ -551,7 +597,11 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
                     cursor = 0i32
                     rowHeight = 0i32
                 }
-                let ch = layoutNode(doc, c, innerX + cursor, cy, w)
+                let ch = layoutNode(doc, c, innerX + cursor, cy, if inlineRun && child.req_w < 0 {
+                    innerW
+                } else {
+                    w
+                })
                 if inlineRun {
                     if ch > rowHeight {
                         rowHeight = ch
@@ -564,6 +614,16 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
             c = child.next_sibling
         }
         usedH = cy + rowHeight - innerY
+        if nd.align != 0 && cy == innerY && cursor > 0 && cursor < innerW && nd.first_child >= 0 && (nd.first_child != nd.last_child || doc.nodes[nd.first_child as usize].kind != NODE_TEXT) {
+            let offset = (innerW - cursor) * nd.align / 2
+            var item = nd.first_child
+            while item >= 0 {
+                if !doc.nodes[item as usize].position.absolute {
+                    moveBox(doc, item, offset, 0)
+                }
+                item = doc.nodes[item as usize].next_sibling
+            }
+        }
     }
     if text.Equal(tag, b"button") && usedH < lineHeight(nd.font_scale) {
         usedH = lineHeight(nd.font_scale)
@@ -583,7 +643,9 @@ func Layout(doc: &mut Document, viewport_w: i32) -> i32 {
     for i in 0..doc.node_count {
         doc.nodes[i].columnWidth = 0
     }
-    return layoutNode(doc, 0i32, 0i32, 0i32, viewport_w)
+    let height = layoutNode(doc, 0i32, 0i32, 0i32, viewport_w)
+    positionChildren(doc, 0, 0)
+    return height
 }
 
 // A fragment refers to the current document. Decode percent escapes

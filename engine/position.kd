@@ -1,0 +1,109 @@
+pkg meo.engine
+
+import std.text
+
+struct Inset {
+    value: i32,
+    specified: bool,
+    negative: bool,
+}
+
+struct Position {
+    absolute: bool,
+    container: bool,
+    centerX: bool,
+    centerY: bool,
+    left: Inset,
+    right: Inset,
+    top: Inset,
+    bottom: Inset,
+}
+
+func inset(raw: []u8, em: i32) -> Inset {
+    let s = text.TrimAscii(raw)
+    let neg = s.len > 0 && s[0] == 45
+    let length = if neg {
+        s[1..]
+    } else {
+        s
+    }
+    let value = widthRequest(length, em)
+    let valid = value != 0 || cssLength(length, em) == 0 || text.Equal(length, b"0%")
+    return Inset.{ value: value, specified: valid, negative: neg }
+}
+
+func offsetPx(edge: Inset, size: i32) -> i32 {
+    let n = resolveWidth(edge.value, size)
+    return if edge.negative {
+        -n
+    } else {
+        n
+    }
+}
+
+func moveBox(doc: &mut Document, idx: i32, x: i32, y: i32) {
+    let nd = &mut doc.nodes[idx as usize]
+    nd.lx += x
+    nd.ly += y
+    var c = nd.first_child
+    while c >= 0 {
+        if !doc.nodes[c as usize].position.absolute {
+            moveBox(doc, c, x, y)
+        }
+        c = doc.nodes[c as usize].next_sibling
+    }
+}
+
+// Absolute children do not contribute to line, flex or grid sizes. Resolve
+// percentage insets once the nearest positioned ancestor has both dimensions.
+func positionChildren(doc: &mut Document, parent: i32, block: i32) {
+    var c = doc.nodes[parent as usize].first_child
+    while c >= 0 {
+        let item = &doc.nodes[c as usize]
+        let p = item.position
+        if item.display != DISP_NONE && item.kind == NODE_ELEM {
+            if p.absolute {
+                let box = &doc.nodes[block as usize]
+                let left = offsetPx(p.left, box.lw)
+                let right = offsetPx(p.right, box.lw)
+                var width = box.lw - left - right
+                if item.req_w < 0 {
+                    width = box.lw
+                } else if item.req_w == 0 && !(p.left.specified && p.right.specified) {
+                    let natural = inlineWidth(doc, c)
+                    if natural > 0 && natural < width {
+                        width = natural
+                    }
+                }
+                if width < 1 {
+                    width = 1
+                }
+                let _height = layoutNode(doc, c, box.lx + left, box.ly + offsetPx(p.top, box.lh), width)
+                var dx: i32
+                var dy: i32
+                if !p.left.specified && p.right.specified {
+                    dx = box.lx + box.lw - right - item.lx - item.lw - item.marginRight
+                }
+                if !p.top.specified && p.bottom.specified {
+                    dy = box.ly + box.lh - offsetPx(p.bottom, box.lh) - item.ly - item.lh - item.marginBottom
+                }
+                if p.centerX {
+                    dx -= item.lw / 2
+                }
+                if p.centerY {
+                    dy -= item.lh / 2
+                }
+                if dx != 0 || dy != 0 {
+                    moveBox(doc, c, dx, dy)
+                }
+            }
+            let container = if p.container {
+                c
+            } else {
+                block
+            }
+            positionChildren(doc, c, container)
+        }
+        c = item.next_sibling
+    }
+}

@@ -1,0 +1,78 @@
+pkg meo.compositor
+
+import (
+    meo.protocol
+    std.textlayout
+)
+
+// The compositor consumes one bounded display-list run at a time. Keep
+// byte offsets into the logical text so selection and agent output stay
+// in source order. Unidirectional labels bypass the scratch arrays.
+struct VisualPoint {
+    offset: usize,
+    mirror: bool,
+}
+
+var bidiRuns: [protocol.DL_MAX_TEXT_LEN]textlayout.BidiRun
+
+var runOrder: [protocol.DL_MAX_TEXT_LEN]usize
+
+var clusterOffsets: [protocol.DL_MAX_TEXT_LEN]usize
+
+var visual: [protocol.DL_MAX_TEXT_LEN]VisualPoint
+
+func needsBidi(s: []u8) -> bool {
+    for i in 0..s.len {
+        let b = s[i]
+        if (b >= 0xd6 && b <= 0xdf) || b == 0xe0 || b == 0xe2 || b == 0xef || b >= 0xf0 {
+            let dir = textlayout.CodepointBidiClass(textlayout.DecodeUtf8(s, i).cp)
+            if dir == textlayout.BIDI_R || dir == textlayout.BIDI_AL || dir == textlayout.BIDI_RLI || dir == textlayout.BIDI_AN {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func visualOrder(s: []u8) -> usize {
+    if s.len > visual.len || !needsBidi(s) {
+        return 0
+    }
+    let paragraph = textlayout.ResolveBidiParagraph(s, textlayout.DIR_AUTO, bidiRuns[..])
+    if paragraph.truncated {
+        return 0
+    }
+    let count = textlayout.ReorderBidiRunsVisual(bidiRuns[..], paragraph.run_count, runOrder[..])
+    var out: usize
+    for i in 0..count {
+        let run = bidiRuns[runOrder[i]]
+        let rtl = run.dir == textlayout.DIR_RTL
+        let line = s[..run.byte_end]
+        var n: usize
+        var pos = run.byte_start
+        while pos < run.byte_end {
+            clusterOffsets[n] = pos
+            n += 1
+            pos = protocol.ClusterEnd(line, pos)
+        }
+        for j in 0..n {
+            let k = if rtl {
+                n - j - 1
+            } else {
+                j
+            }
+            pos = clusterOffsets[k]
+            let end = if k + 1 < n {
+                clusterOffsets[k + 1]
+            } else {
+                run.byte_end
+            }
+            while pos < end {
+                visual[out] = VisualPoint.{ offset: pos, mirror: rtl }
+                out += 1
+                let _cp = protocol.ReadChar(line, &mut pos)
+            }
+        }
+    }
+    return out
+}

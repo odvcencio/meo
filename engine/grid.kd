@@ -268,7 +268,7 @@ func layoutGrid(doc: &mut Document, idx: i32, x: i32, y: i32, width: i32) -> i32
     var child = node.first_child
     while child >= 0 {
         let nd = &doc.nodes[child as usize]
-        if nd.display != DISP_NONE {
+        if nd.display != DISP_NONE && !nd.position.absolute {
             let a = areas[nd.gridArea as usize]
             let slot = if a.first > 0 {
                 a.left as usize
@@ -310,7 +310,7 @@ func layoutGrid(doc: &mut Document, idx: i32, x: i32, y: i32, width: i32) -> i32
         while child >= 0 {
             let nd = &doc.nodes[child as usize]
             let a = areas[nd.gridArea as usize]
-            if nd.display != DISP_NONE && ((auto && a.first == 0) || a.first as usize == row) {
+            if nd.display != DISP_NONE && !nd.position.absolute && ((auto && a.first == 0) || a.first as usize == row) {
                 let left = if auto {
                     col
                 } else {
@@ -321,12 +321,23 @@ func layoutGrid(doc: &mut Document, idx: i32, x: i32, y: i32, width: i32) -> i32
                 } else {
                     a.right as usize
                 }
-                let w = edges[right] - edges[left] - gap
-                let h = layoutNode(doc, child, edges[left], top, if w > 0 {
+                var w = edges[right] - edges[left] - gap
+                var x = edges[left]
+                if node.centerTracks {
+                    let natural = inlineWidth(doc, child)
+                    if natural > 0 && natural < w {
+                        x += (w - natural) / 2
+                        w = natural
+                    }
+                }
+                let h = layoutNode(doc, child, x, top, if w > 0 {
                     w
                 } else {
                     1i32
                 })
+                if node.centerItems && node.first_child == node.last_child && node.req_h > h + node.padTop + node.padBottom {
+                    moveDown(doc, child, (node.req_h - node.padTop - node.padBottom - h) / 2)
+                }
                 if auto {
                     if top + h > bottom {
                         bottom = top + h

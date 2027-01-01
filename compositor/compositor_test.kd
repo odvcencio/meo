@@ -7,6 +7,19 @@ import (
     std.window
 )
 
+test "bidirectional order preserves embedded digits and combining marks" {
+    assert(visualOrder(b"ASCII shortcut") == 0)
+    let s = "אב 12 ג".bytes()
+    assert(visualOrder(s) == 7)
+    let expected = [8usize, 7usize, 5usize, 6usize, 4usize, 2usize, 0usize]
+    for i in 0..expected.len {
+        assert(visual[i].offset == expected[i], "index {} got {}", i, visual[i].offset)
+    }
+    let marked = "בּג".bytes()
+    assert(visualOrder(marked) == 3)
+    assert(visual[0].offset == 4 && visual[1].offset == 0 && visual[2].offset == 2)
+}
+
 test "DisplayList rasterizes and encodes valid PNG header and IEND" {
     var cmds: [3]protocol.DrawCmd
     cmds[0] = protocol.DrawCmd.{ kind: protocol.CMD_FILL_RECT, scale: 0u8, bold: false, underline: false, x: 0i32, y: 0i32, w: 64i32, h: 48i32, color: 0x00102030u32, text_off: 0u32, text_len: 0u32 }

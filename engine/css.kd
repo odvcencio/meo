@@ -110,12 +110,46 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         }
     } else if protocol.eqAsciiCI(prop, b"position") {
         node.fixed = text.Equal(val, b"fixed")
+        node.position.absolute = text.Equal(val, b"absolute")
+        node.position.container = node.position.absolute || node.fixed || text.Equal(val, b"relative") || text.Equal(val, b"sticky")
+    } else if protocol.eqAsciiCI(prop, b"direction") {
+        node.rtl = protocol.eqAsciiCI(val, b"rtl")
+    } else if protocol.eqAsciiCI(prop, b"white-space") {
+        if protocol.eqAsciiCI(val, b"pre") || protocol.eqAsciiCI(val, b"pre-wrap") || protocol.eqAsciiCI(val, b"break-spaces") {
+            node.preserveLines = true
+        } else if protocol.eqAsciiCI(val, b"normal") || protocol.eqAsciiCI(val, b"nowrap") {
+            node.preserveLines = false
+        }
+    } else if protocol.eqAsciiCI(prop, b"inset-inline-start") || protocol.eqAsciiCI(prop, b"inset-inline-end") {
+        if protocol.eqAsciiCI(prop, b"inset-inline-end") != node.rtl {
+            node.position.right = inset(val, em)
+            node.rightEdge = cssLength(val, em) == 0
+        } else {
+            node.position.left = inset(val, em)
+        }
+    } else if protocol.eqAsciiCI(prop, b"top") || protocol.eqAsciiCI(prop, b"inset-block-start") {
+        node.position.top = inset(val, em)
+    } else if protocol.eqAsciiCI(prop, b"bottom") || protocol.eqAsciiCI(prop, b"inset-block-end") {
+        node.position.bottom = inset(val, em)
+    } else if protocol.eqAsciiCI(prop, b"left") {
+        node.position.left = inset(val, em)
     } else if protocol.eqAsciiCI(prop, b"right") {
+        node.position.right = inset(val, em)
         node.rightEdge = cssLength(val, em) == 0
+    } else if protocol.eqAsciiCI(prop, b"text-align") {
+        node.align = if text.Equal(val, b"center") {
+            1i32
+        } else if text.Equal(val, b"right") || (text.Equal(val, b"end") && !node.rtl) || (text.Equal(val, b"start") && node.rtl) {
+            2i32
+        } else {
+            0i32
+        }
     } else if protocol.eqAsciiCI(prop, b"clip") {
         node.clipped = text.Equal(val, b"rect(0,0,0,0)") || text.Equal(val, b"rect(0 0 0 0)") || text.Equal(val, b"rect(0, 0, 0, 0)")
     } else if protocol.eqAsciiCI(prop, b"transform") {
         node.shift = 0
+        node.position.centerY = protocol.eqAsciiCI(val, b"translateY(-50%)") || protocol.eqAsciiCI(val, b"translate(-50%, -50%)") || protocol.eqAsciiCI(val, b"translate(-50%,-50%)")
+        node.position.centerX = protocol.eqAsciiCI(val, b"translateX(-50%)") || protocol.eqAsciiCI(val, b"translate(-50%, -50%)") || protocol.eqAsciiCI(val, b"translate(-50%,-50%)")
         if val.len >= 12 && val.as_str().starts_with("translateX(") && val[val.len - 1] == 41 {
             let amount = val[11..val.len - 1]
             if text.Equal(amount, b"100%") {
@@ -136,19 +170,25 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         } else {
             0i32
         }
+    } else if protocol.eqAsciiCI(prop, b"place-items") {
+        node.centerItems = text.Equal(val, b"center")
+        node.centerTracks = node.centerItems
+    } else if protocol.eqAsciiCI(prop, b"justify-items") {
+        node.centerTracks = text.Equal(val, b"center")
     } else if protocol.eqAsciiCI(prop, b"align-items") {
         node.centerItems = text.Equal(val, b"center")
     } else if protocol.eqAsciiCI(prop, b"display") {
+        node.inlineBox = protocol.eqAsciiCI(val, b"inline-flex") || protocol.eqAsciiCI(val, b"inline-grid")
         if protocol.eqAsciiCI(val, b"none") {
             doc.nodes[idx as usize].display = DISP_NONE
         } else if protocol.eqAsciiCI(val, b"flex") || protocol.eqAsciiCI(val, b"inline-flex") {
             doc.nodes[idx as usize].display = DISP_FLEX
-        } else if protocol.eqAsciiCI(val, b"grid") {
+        } else if protocol.eqAsciiCI(val, b"grid") || protocol.eqAsciiCI(val, b"inline-grid") {
             doc.nodes[idx as usize].display = DISP_GRID
             if doc.nodes[idx as usize].grid_cols == 0u8 {
-                doc.nodes[idx as usize].grid_cols = 2u8
+                doc.nodes[idx as usize].grid_cols = 1u8
             }
-        } else if protocol.eqAsciiCI(val, b"inline") {
+        } else if protocol.eqAsciiCI(val, b"inline") || protocol.eqAsciiCI(val, b"inline-block") {
             doc.nodes[idx as usize].display = DISP_INLINE
         } else if protocol.eqAsciiCI(val, b"block") {
             doc.nodes[idx as usize].display = DISP_BLOCK
@@ -251,6 +291,16 @@ func hasClass(clsAttr: []u8, want: []u8) -> bool {
     return false
 }
 
+func inlineElement(tag: []u8) -> bool {
+    let tags = ["span", "b", "i", "strong", "em", "code", "small", "u", "abbr", "bdi", "bdo", "big", "cite", "data", "del", "dfn", "ins", "kbd", "mark", "q", "s", "samp", "strike", "sub", "sup", "time", "tt", "var", "wbr"]
+    for i in 0..tags.len {
+        if tag.as_str() == tags[i] {
+            return true
+        }
+    }
+    return false
+}
+
 func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
     let tag = NodeTag(doc, idx)
     if text.Equal(tag, b"head") || text.Equal(tag, b"style") || text.Equal(tag, b"script") || text.Equal(tag, b"title") || text.Equal(tag, b"meta") || text.Equal(tag, b"link") {
@@ -264,6 +314,8 @@ func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
         doc.nodes[idx as usize].fg = 0x00e2e8f0u32
         doc.nodes[idx as usize].bg = 0x000b1120u32
         doc.nodes[idx as usize].has_bg = true
+    } else if text.Equal(tag, b"pre") || text.Equal(tag, b"textarea") {
+        doc.nodes[idx as usize].preserveLines = true
     } else if text.Equal(tag, b"h1") {
         doc.nodes[idx as usize].font_scale = 2u8
         doc.nodes[idx as usize].bold = true
@@ -275,6 +327,10 @@ func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
     } else if text.Equal(tag, b"p") {
         doc.nodes[idx as usize].margin = 6i32
     } else if text.Equal(tag, b"button") {
+        if linked {
+            doc.nodes[idx as usize].display = DISP_INLINE
+            doc.nodes[idx as usize].align = 1
+        }
         doc.nodes[idx as usize].bg = 0x002563ebu32
         doc.nodes[idx as usize].has_bg = true
         doc.nodes[idx as usize].fg = 0x00ffffffu32
@@ -282,6 +338,9 @@ func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
         doc.nodes[idx as usize].bold = true
         doc.nodes[idx as usize].margin = 4i32
     } else if text.Equal(tag, b"input") || selectControl(doc, idx) {
+        if linked {
+            doc.nodes[idx as usize].display = DISP_INLINE
+        }
         doc.nodes[idx as usize].bg = if linked {
             0x00ffffffu32
         } else {
@@ -305,8 +364,11 @@ func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
         }
         doc.nodes[idx as usize].underline = true
         doc.nodes[idx as usize].display = DISP_INLINE
-    } else if text.Equal(tag, b"b") || text.Equal(tag, b"i") || text.Equal(tag, b"small") || text.Equal(tag, b"span") || text.Equal(tag, b"strong") || text.Equal(tag, b"em") || text.Equal(tag, b"code") {
+    } else if inlineElement(tag) {
         doc.nodes[idx as usize].display = DISP_INLINE
+        if text.Equal(tag, b"u") || text.Equal(tag, b"ins") {
+            doc.nodes[idx as usize].underline = true
+        }
         if text.Equal(tag, b"b") || text.Equal(tag, b"strong") {
             doc.nodes[idx as usize].bold = true
         }
@@ -384,6 +446,24 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         node.centerBox = false
         node.clipped = false
         node.fixed = false
+        node.position = Position.{  }
+        node.inlineBox = false
+        node.align = parent.align
+        node.preserveLines = parent.preserveLines
+        node.centerTracks = false
+        let direction = GetAttr(doc, i as i32, b"dir") ?? b""
+        node.rtl = if direction.len > 0 {
+            protocol.eqAsciiCI(direction, b"rtl")
+        } else {
+            parent.rtl
+        }
+        if node.rtl != parent.rtl {
+            node.align = if node.rtl {
+                2i32
+            } else {
+                0i32
+            }
+        }
         node.shift = 0
         node.centerItems = false
         node.floatSide = 0

@@ -95,10 +95,21 @@ func resolveWidth(request: i32, available: i32) -> i32 {
 
 func spacing(node: &mut DomNode, prop: []u8, val: []u8, em: i32) {
     let padding = prop.as_str().starts_with("padding")
-    let side = if padding {
+    var side = if padding {
         prop[7..]
     } else {
         prop[6..]
+    }
+    if text.Equal(side, b"-inline-start") || text.Equal(side, b"-inline-end") {
+        side = if text.Equal(side, b"-inline-end") != node.rtl {
+            b"-right"
+        } else {
+            b"-left"
+        }
+    } else if text.Equal(side, b"-block-start") {
+        side = b"-top"
+    } else if text.Equal(side, b"-block-end") {
+        side = b"-bottom"
     }
     var values: [4]i32
     var auto: [4]bool

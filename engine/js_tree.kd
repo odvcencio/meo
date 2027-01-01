@@ -146,6 +146,47 @@ func newText(doc: &mut Document, bytes: []u8) -> i32 {
     return n as i32
 }
 
+// Script references can outlive their old parent. Detach children so a
+// fragment builder can move them again after clearing its scratch element.
+func replaceDomText(vm: &mut Runtime, doc: &mut Document, idx: i32, bytes: []u8) -> bool {
+    let node = &doc.nodes[idx as usize]
+    // Reuse a sole text slot for repeated label updates. Clearing an
+    // element completely must still leave it with no children.
+    if node.kind == NODE_TEXT || (bytes.len > 0 && node.first_child > 0 && node.first_child == node.last_child && doc.nodes[node.first_child as usize].kind == NODE_TEXT) {
+        return SetNodeText(doc, idx, bytes)
+    }
+    var child = -1i32
+    if bytes.len > 0 {
+        child = newText(doc, bytes)
+        if child < 0 || !canAttach(doc, idx, child) {
+            return false
+        }
+    }
+    while doc.nodes[idx as usize].first_child > 0 {
+        let old = doc.nodes[idx as usize].first_child
+        if !detachChild(doc, idx, old) {
+            return false
+        }
+        childChange(vm, doc, idx, old, false)
+    }
+    if child > 0 {
+        if !attachPassive(doc, idx, child) {
+            return false
+        }
+        childChange(vm, doc, idx, child, true)
+    }
+    let tag = NodeTag(doc, idx)
+    if text.Equal(tag, b"style") {
+        doc.styleVersion = 0
+    } else if text.Equal(tag, b"title") {
+        doc.title_len = bytes.len as u32
+        if child > 0 {
+            doc.title_off = doc.nodes[child as usize].text_off
+        }
+    }
+    return true
+}
+
 // A clone gets fresh attributes and children. No handler, private field,
 // loaded resource, framework binding or JS expando crosses into the copy.
 func clonePassive(st: &mut ScriptState, doc: &mut Document, idx: i32, deep: bool) -> Value {

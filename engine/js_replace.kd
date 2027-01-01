@@ -3,8 +3,11 @@ pkg meo.engine
 import std.text
 
 // A bounded matcher for literal strings and simple regular expressions.
-// Each successful atom consumes one byte. No backtracking is needed.
+// Each successful atom consumes one code point or one UTF-16 code unit.
 func regexChar(pattern: []u8, at: &mut usize) -> i32 {
+    if pattern[*at] >= 128 {
+        return stringPoint(pattern, at) as i32
+    }
     let c = pattern[*at]
     * at += 1
     if c != 92 || *at >= pattern.len {
@@ -37,6 +40,10 @@ func regexChar(pattern: []u8, at: &mut usize) -> i32 {
         10i32
     } else if mark == 116 {
         9i32
+    } else if mark == 102 {
+        12i32
+    } else if mark == 118 {
+        11i32
     } else if mark == 114 {
         13i32
     } else {
@@ -44,38 +51,55 @@ func regexChar(pattern: []u8, at: &mut usize) -> i32 {
     }
 }
 
-func atomMatches(pattern: []u8, at: &mut usize, c: u8, ignoreCase: bool) -> bool {
-    let i = *at
-    let other = if ignoreCase && c >= 65 && c <= 90 {
-        c as i32 + 32
-    } else if ignoreCase && c >= 97 && c <= 122 {
-        c as i32 - 32
+func regexCategory(esc: u8, c: u32) -> bool {
+    let digit = c >= 48 && c <= 57
+    let kind = text.LowerASCII(esc)
+    let hit = if kind == 115 {
+        jsSpace(c)
+    } else if kind == 100 {
+        digit
     } else {
-        c as i32
+        digit || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    }
+    return hit == (esc == kind)
+}
+
+func atomMatches(pattern: []u8, at: &mut usize, c: u32, flags: u16) -> bool {
+    let i = *at
+    let ignoreCase = (flags & 1) != 0
+    let unicode = (flags & 2) != 0
+    if unicode && pattern[i] == 92 {
+        let hit = propertyEscape(pattern, at, c, ignoreCase)
+        if hit.is_some() {
+            return hit.val
+        }
+    }
+    var other = c as i32
+    if ignoreCase {
+        other = text.LowerUnicode(c) as i32
+        if other == c as i32 {
+            other = text.UpperUnicode(c) as i32
+        }
     }
     let ch = pattern[i]
     * at += 1
     if ch == 92 && *at < pattern.len {
         let escaped = pattern[*at]
         * at += 1
-        if escaped == 119 {
-            return nameByte(c) || (c >= 48 && c <= 57)
-        }
-        if escaped == 100 {
-            return c >= 48 && c <= 57
-        }
-        if escaped == 115 {
-            return isWs(c)
+        if escaped == 119 || escaped == 100 || escaped == 115 || escaped == 87 || escaped == 68 || escaped == 83 {
+            return regexCategory(escaped, c)
         }
         * at = i
         let literal = regexChar(pattern, at)
         return c as i32 == literal || other == literal
     }
     if ch == 46 {
-        return c != 10 && c != 13
+        return c != 10 && c != 13 && c != 0x2028 && c != 0x2029
     }
     if ch != 91 {
-        return ch == c || ch as i32 == other
+        *at = i
+        let literal = regexChar(pattern, at)
+        return literal == c as i32 || literal == other
     }
     var hit = false
     let neg = *at < pattern.len && pattern[*at] == 94
@@ -84,18 +108,17 @@ func atomMatches(pattern: []u8, at: &mut usize, c: u8, ignoreCase: bool) -> bool
     }
     while *at < pattern.len && pattern[*at] != 93 {
         if pattern[*at] == 92 && *at + 1 < pattern.len {
+            if unicode {
+                let found = propertyEscape(pattern, at, c, ignoreCase)
+                if found.is_some() {
+                    hit = hit || found.val
+                    continue
+                }
+            }
             let esc = pattern[*at + 1]
             if esc == 115 || esc == 119 || esc == 100 || esc == 83 || esc == 87 || esc == 68 {
                 *at += 2
-                let digit = c >= 48 && c <= 57
-                let matchChar = if esc == 115 || esc == 83 {
-                    isWs(c)
-                } else if esc == 100 || esc == 68 {
-                    digit
-                } else {
-                    nameByte(c) || digit
-                }
-                if matchChar == (esc >= 97) {
+                if regexCategory(esc, c) {
                     hit = true
                 }
                 continue
@@ -121,40 +144,49 @@ func atomMatches(pattern: []u8, at: &mut usize, c: u8, ignoreCase: bool) -> bool
 
 func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, pattern: Value, replace: Value) -> Value {
     let vm = &mut st.vm
-    let s = rawValue(vm, value)
-    let pat = jsText(vm, pattern)
+    let units = regexUnits(vm, pattern, value)
+    let s = rawValue(vm, units)
+    let pat = jsText(vm, regexUnits(vm, pattern, pattern))
     // A global single character class can filter a long string in one pass.
     if pattern.kind == JRegex && pattern.globalMatch && replace.kind == JString && replace.size == 0 && pat.len > 2 && pat.len <= 256 && pat[0] == 91 {
-        var drop: [256]bool
+        var drop: [128]bool
         var end: usize
         for i in 0..drop.len {
             end = 0
-            drop[i] = atomMatches(pat, &mut end, i as u8, pattern.status != 0)
+            drop[i] = atomMatches(pat, &mut end, i as u32, pattern.status)
         }
         if end == pat.len {
             let start = vm.used
-            for i in 0..s.len {
-                if drop[s[i] as usize] {
+            var pos: usize
+            while pos < s.len {
+                let i = pos
+                let cp = stringPoint(s, &mut pos)
+                var at: usize
+                let skip = if cp < 128 {
+                    drop[cp as usize]
+                } else {
+                    atomMatches(pat, &mut at, cp, pattern.status)
+                }
+                if skip {
                     continue
                 }
-                if vm.used >= vm.arena.len {
+                if pos - i > vm.arena.len - vm.used {
                     vm.used = start
                     return jsFail(vm)
                 }
-                vm.arena[vm.used] = s[i]
-                vm.used += 1
+                vm.used = text.Put(vm.arena[..], vm.used, s[i..pos])
             }
             if vm.used - start == s.len {
                 vm.used = start
                 return value
             }
-            return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+            return joinSurrogates(vm, Value.{ kind: JString, n: start as i32, size: vm.used - start })
         }
     }
     if pat.len > 512 || s.len > 8192 {
         return jsFail(vm)
     }
-    var program = RxProgram.{ pattern: pat, ignoreCase: pattern.status != 0 }
+    var program = RxProgram.{ pattern: pat, flags: pattern.status }
     if pattern.kind == JRegex {
         let _entry = rxBranch(&mut program, 0)
         if program.bad || program.pos != pat.len {
@@ -190,11 +222,11 @@ func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, patte
             let a = state.marks[2 * i]
             let b = state.marks[2 * i + 1]
             if a > 0 && b >= a {
-                groups[i] = Value.{ kind: JString, n: value.n + a as i32 - 1, size: (b - a) as usize }
+                groups[i] = joinSurrogates(vm, stringPart(units, a as usize - 1, b as usize - 1))
             }
         }
         if replace.kind == JFunction || replace.kind == JBound {
-            groups[program.groups + 1] = num(start as i32)
+            groups[program.groups + 1] = num(stringUnits(s[..start]) as i32)
             groups[program.groups + 2] = value
             let result = invokeJs(st, doc, replace, groups[..program.groups + 3], Value.{  })
             let bytes = jsText(vm, result)
@@ -255,5 +287,5 @@ func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, patte
         return jsFail(vm)
     }
     used = text.Put(out[..], used, s[previous..])
-    return jsString(vm, out[..used])
+    return joinSurrogates(vm, jsString(vm, out[..used]))
 }

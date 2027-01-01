@@ -413,7 +413,7 @@ func same(vm: &Runtime, a: Value, b: Value) -> bool {
     if a.kind != b.kind {
         return false
     }
-    if a.kind == JString {
+    if a.kind == JString || a.kind == JNative {
         return text.Equal(rawValue(vm, a), rawValue(vm, b))
     }
     return a.n == b.n && a.size == b.size
@@ -422,6 +422,17 @@ func same(vm: &Runtime, a: Value, b: Value) -> bool {
 func joinStrings(vm: &mut Runtime, left: Value, right: Value) -> Value {
     let a = jsText(vm, left)
     let b = jsText(vm, right)
+    let pair = pairedPoint(a, b)
+    if pair != 0 {
+        if a.len + b.len - 2 > vm.arena.len - vm.used {
+            return jsFail(vm)
+        }
+        let start = vm.used
+        vm.used = text.Put(vm.arena[..], start, a[..a.len - 3])
+        vm.used += encodeScalar(pair, vm.arena[vm.used..])
+        vm.used = text.Put(vm.arena[..], vm.used, b[3..])
+        return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+    }
     if left.kind == JString && right.kind == JString && left.n as usize + a.len == right.n as usize {
         return Value.{ kind: JString, n: left.n, size: a.len + b.len }
     }

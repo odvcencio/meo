@@ -1,0 +1,37 @@
+pkg main
+
+import (
+    meo.compositor
+    meo.protocol
+)
+
+// A nonzero cmap entry can still name an empty or unsupported outline.
+// Exercise the same fallback lookup and coverage rasterizer as GPU labels.
+func checkFonts() -> bool uses /fs:ro, /io/stdout:wo {
+    compositor.LoadFonts()
+    defer compositor.CloseFonts()
+    let sample = "Mèoệ東京日本語한국어中文РоссияΑθήναالعربيةשלום".bytes()
+    var mask: compositor.Glyph
+    var count: usize
+    for weight in 0..2 {
+        var i: usize
+        while i < sample.len {
+            let start = i
+            let raw = protocol.ReadChar(sample, &mut i)
+            let cp = protocol.Contextual(sample, start, raw)
+            let glyph = compositor.findGlyph(weight, cp)
+            compositor.rasterGlyph(&mut mask, glyph, protocol.FontSize(1))
+            var coverage: usize
+            for j in 0..(mask.width * mask.height) as usize {
+                coverage += mask.mask[j] as usize
+            }
+            if glyph.id == 0 || coverage == 0 {
+                println("Missing outline for {} code point {} weight {}", sample[start..i].as_str(), cp, weight)
+                return false
+            }
+            count += 1
+        }
+    }
+    println("PASS {} multilingual glyphs with nonempty masks across {} system faces", count, compositor.faceCount)
+    return true
+}

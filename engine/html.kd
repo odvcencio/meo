@@ -38,6 +38,7 @@ struct DomNode {
     text_len: u32,
     textCapacity: u32,
     spaceBefore: bool,
+    preserveLines: bool,
     bindingHidden: bool,
     sheetStart: usize,
     sheetSize: usize,
@@ -66,6 +67,11 @@ struct DomNode {
     centerBox: bool,
     clipped: bool,
     fixed: bool,
+    position: Position,
+    inlineBox: bool,
+    rtl: bool,
+    centerTracks: bool,
+    align: i32,
     shift: i32,
     rightEdge: bool,
     centerItems: bool,
@@ -891,6 +897,17 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                 continue
             }
             if !selfClose && !isVoidTag(tag) && depth + 1 < protocol.MAX_DOM_DEPTH {
+                let pre = text.Equal(tag, b"pre") || text.Equal(tag, b"textarea")
+                doc.nodes[el as usize].preserveLines = pre || doc.nodes[cur as usize].preserveLines
+                // HTML discards just the first line ending after the start tag.
+                if pre && i < html.len {
+                    if html[i] == 13 {
+                        i += 1
+                    }
+                    if i < html.len && html[i] == 10 {
+                        i += 1
+                    }
+                }
                 cur = el
                 depth += 1
             }
@@ -900,16 +917,24 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                 i += 1
             }
             let dn = decodeEntities(html[ts..i], tmp[..])
-            if dn > 0 && isWs(tmp[0]) {
+            let preserve = doc.nodes[cur as usize].preserveLines
+            if preserve {
+                pendingSpace = false
+            } else if dn > 0 && isWs(tmp[0]) {
                 pendingSpace = true
             }
-            let trimmed = text.TrimAscii(tmp[0..dn])
-            if trimmed.len > 0 {
+            let raw: []u8 = tmp[..dn]
+            let content = if !preserve {
+                text.TrimAscii(raw)
+            } else {
+                raw
+            }
+            if content.len > 0 {
                 let tn = appendNode(doc, cur, NODE_TEXT)
                 if tn >= 0i32 {
                     var xo: u32
                     var xl: u32
-                    let _px = poolAdd(doc, trimmed, &mut xo, &mut xl)
+                    let _px = poolAdd(doc, content, &mut xo, &mut xl)
                     doc.nodes[tn as usize].text_off = xo
                     doc.nodes[tn as usize].text_len = xl
                     // A space before the first word of a nested inline lives
@@ -923,7 +948,7 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                         }
                         first = parent
                     }
-                    pendingSpace = isWs(tmp[dn - 1])
+                    pendingSpace = !preserve && isWs(tmp[dn - 1])
                     if cur > 0i32 && text.Equal(NodeTag(doc, cur), b"title") && doc.title_len == 0u32 {
                         doc.title_off = xo
                         doc.title_len = xl

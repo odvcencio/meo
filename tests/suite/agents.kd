@@ -89,8 +89,8 @@ func agents(tasks: bool) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
     }
     let agentUrls = ["https://example.com/", "https://docs.rs/", "https://hn.algolia.com/", "https://www.wikipedia.org/"]
     let agentShots = ["modules.png", "agent-docs.png", "agent-search.png", "agent-wiki.png"]
-    let taskUrls = ["https://www.rapidtables.com/convert/temperature/celsius-to-fahrenheit.html", "https://requests.readthedocs.io/en/latest/search/", "https://docs.python.org/3/search.html", "https://www.epochconverter.com/", "https://webaim.org/resources/contrastchecker/", "https://www.urlencoder.org/"]
-    let taskShots = ["task-temperature.png", "task-timeouts.png", "task-itertools.png", "task-epoch.png", "task-contrast.png", "task-encoder.png"]
+    let taskUrls = ["https://www.rapidtables.com/convert/temperature/celsius-to-fahrenheit.html", "https://requests.readthedocs.io/en/latest/search/", "https://docs.python.org/3/search.html", "https://www.epochconverter.com/", "https://webaim.org/resources/contrastchecker/", "https://www.urlencoder.org/", "https://www.charactercountonline.com/"]
+    let taskShots = ["task-temperature.png", "task-timeouts.png", "task-itertools.png", "task-epoch.png", "task-contrast.png", "task-encoder.png", "task-count.png"]
     let urls = if tasks {
         taskUrls[..]
     } else {

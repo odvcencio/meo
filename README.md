@@ -38,12 +38,12 @@ On **macOS and Windows**, enable web navigation with `--agent`, `--web-resources
 
 ### Build from source
 
-Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/c3dcdd82e6da185f6cb65428bb21804f6589320b) for direct display, desktop cells, Windows supervisor pipes, DNS in outbound-only Mac cells and isolated engine tests. The build driver passes `--direct-display` when compiling the Linux browser.
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/2169529e4be11109eede7788c39aa70b75b0bef7) for TrueType collections, direct display, desktop cells, Windows supervisor pipes, DNS in outbound-only Mac cells and isolated engine tests. The build driver passes `--direct-display` when compiling the Linux browser.
 
 ```sh
 git clone https://github.com/odvcencio/kuda.git
 cd kuda
-git checkout c3dcdd82e6da185f6cb65428bb21804f6589320b
+git checkout 2169529e4be11109eede7788c39aa70b75b0bef7
 mkdir -p dist
 kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
 export KUDA_BIN="$PWD/dist/kuda"
@@ -206,6 +206,16 @@ Open an HTML page normally. Mèo resolves linked stylesheets, images, external s
 - Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
 - Mèo runs page JavaScript in the renderer cell. External classic scripts and modules can each be up to 6 MiB. For scripts over 4 KiB the interpreter compiles function bodies on first call. Each load or input action has a budget of 150,000 steps, or 10 million once the page loads a script over 128 KiB. The renderer reserves 16 MiB for source and strings, 262,143 syntax nodes, 131,071 objects including scopes, 524,287 properties and 64 pending jobs.
 - Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default, namespace or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to 24 modules per page. Place an inline `<script type="importmap">` before the first module to map exact names or slash-terminated prefixes under `imports`. Map targets resolve relative to the document. Mèo uses the first map and supports up to 16 KiB of entries. Use `await import(name)` to load a module on demand. Dynamic imports share the page’s URL cache, import map, live bindings and network policy. A module can read its own URL with `import.meta.url`. Cyclic dependencies remain unsupported.
+
+### Read and enter multilingual text
+
+Try entering `Mèo 東京 한글 العربية שלום 42` in [URL Encoder](https://www.urlencoder.org/) with live mode on. The page receives the text in logical order. Mèo applies bidirectional ordering and Arabic joining when it paints each text run. Wrapping keeps grapheme clusters together and respects common East Asian punctuation. JavaScript indexes strings by UTF-16 code unit and iterates by code point.
+
+JavaScript regular expressions in Unicode mode can match general categories such as `\p{Letter}` and emoji properties such as `\p{Emoji_Presentation}`. The [Kuda generator](tools/ucd/main.kd) builds the lookup table from the [Unicode 17.0 data files](https://www.unicode.org/Public/17.0.0/ucd/). Each archive includes the [Unicode license](LICENSE-UNICODE).
+
+The supervisor looks up missing glyphs in installed TrueType fonts and collections. Cells receive widths only. On Linux, install DejaVu Sans and WenQuanYi Zen Hei or Droid Sans Fallback for East Asian coverage. The Mac and Windows builds use system fonts. Support depends on available outlines. Color emoji, full Indic shaping and bidirectional ordering across separate inline elements remain limited.
+
+CSS supports inline formatting elements, inline blocks, absolute children of positioned containers, percentage insets and logical padding and margin edges. Use `dir="rtl"` on a container to reverse the inline start and end edges.
 
 ### Search across origins
 
@@ -473,6 +483,10 @@ The [package readers](tests/identity/bundles.kd) run on a local HTTPS origin wit
 
 The [hosted app check](#test-live-https-browsing) uses the sites’ own HTML, styles and scripts.
 
+### Run all eight suites
+
+After staging the pinned bundles, run `./e2e --all` in the extracted test directory. On Windows use `.\e2e.exe --all --dns 1.1.1.1 --ca-file .\roots.pem` with your trusted DNS resolver and CA bundle. The Kuda driver runs each suite in a separate process and prints a combined count. It needs network access for the live sites. Run `./e2e --fonts` alone to check installed glyphs offline. It verifies that regular and bold text produce nonempty masks, including joined Arabic and East Asian characters.
+
 ### Verify a physical Linux console
 
 The Linux test archive includes a separate interactive check. Extract it on a machine with a supported Vulkan display, switch to a foreground virtual console and choose the event node for a relative mouse with a wheel.
@@ -509,9 +523,10 @@ The `--tasks` check finds controls by role and accessible name with direct agent
 - [Requests](https://requests.readthedocs.io/en/latest/search/) and [Python](https://docs.python.org/3/search.html) search for `timeout` and `itertools.batched`. The agent follows a generated result and checks the URL and article text.
 - [Epoch Converter](https://www.epochconverter.com/) converts timestamps in seconds and milliseconds. The agent checks the UTC date and time for each.
 - [WebAIM](https://webaim.org/resources/contrastchecker/) calculates the contrast of black text on black and white backgrounds. The agent tabs out of each field and checks the ratio and accessibility ratings.
-- [URL Encoder](https://www.urlencoder.org/) encodes two strings in live mode. The agent checks UTF-8 output in the page text and accessibility tree.
+- [URL Encoder](https://www.urlencoder.org/) encodes three strings in live mode. The agent checks the mixed-language input and percent-encoded UTF-8 output in the page text and accessibility tree.
+- [Character Count Online](https://www.charactercountonline.com/) recalculates characters, words and spaces when the agent replaces `Hello world` with `Mèo 東京 hello.`.
 
-A successful run prints `MEO_TASKS_OK` and saves `task-temperature.png`, `task-timeouts.png`, `task-itertools.png`, `task-epoch.png`, `task-contrast.png` and `task-encoder.png`.
+A successful run prints `MEO_TASKS_OK` and saves `task-temperature.png`, `task-timeouts.png`, `task-itertools.png`, `task-epoch.png`, `task-contrast.png`, `task-encoder.png` and `task-count.png`.
 
 The `--agents` check searches docs.rs, HN Search and Wikipedia through MCP with direct evaluation off. It selects Tiếng Việt, searches for Mèo, reads through the article footer and scrolls to a heading. A separate session on example.com uses `eval_module` to fetch a public Hacker News item from Firebase, run a read-only Countries GraphQL query with a JSON preflight, dynamically import clsx, edit Unicode text with Monaco’s piece-tree buffer, transpile TypeScript with Sucrase and render a component to escaped HTML with Preact’s server renderer. It exercises the text buffer and transpiler only. The full Monaco widget, the TypeScript language service and an external SSR server are outside this check. A successful run prints `MEO_AGENTS_OK` and saves three captures (`agent-docs.png`, `agent-search.png`, `agent-wiki.png`).
 

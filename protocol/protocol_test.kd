@@ -168,11 +168,26 @@ test "display list validates dimensions and each RGBA byte range" {
     assert(!ValidateDisplayList(wire[..n], &mut count, &mut off, &mut size))
 }
 
-test "Vietnamese tone marks use the same metric slots in the renderer and supervisor" {
+test "proportional alphabets and joined Arabic use the same metrics on both sides of IPC" {
     for column in 0..FONT_COLUMNS {
         assert(fontColumn(FontCodepoint(column)) == column)
     }
     assert(fontColumn(0x1ea1u32) < FONT_COLUMNS && fontColumn(0x1f600u32) == FONT_COLUMNS)
+    assert(fontColumn(0x416) < FONT_COLUMNS && fontColumn(0x3c2) < FONT_COLUMNS && fontColumn(0x5d4) < FONT_COLUMNS)
+    let s = "بب".bytes()
+    assert(Contextual(s, 0, 0x628) == 0xfe91 && Contextual(s, 2, 0x628) == 0xfe90)
+    assert(fontColumn(0xfe91) < FONT_COLUMNS)
+}
+
+test "fit keeps a grapheme together and does not advance invisible characters" {
+    let cluster = "é".bytes()
+    let s = "éx".bytes()
+    let w = Measure(b"e", 1, false)
+    assert(w == Measure(cluster, 1, false))
+    assert(Fit(s, w, 1, false) == cluster.len && ClusterStart(s, cluster.len) == 0)
+    let joined = "👩‍💻".bytes()
+    assert(Fit(joined, w, 1, false) == 0 && ClusterEnd(joined, 0) == joined.len)
+    assert(Measure("A​B".bytes(), 1, false) == Measure(b"AB", 1, false))
 }
 
 test "POST framing keeps the body separate from the URL and rejects invalid encodings" {

@@ -29,10 +29,21 @@ func emitText(ps: &mut PaintState, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: 
         return
     }
     var off: usize
+    var advance: i32
     while off < txt.len {
         var chunk = txt.len - off
         if chunk > protocol.DL_MAX_TEXT_LEN {
             chunk = protocol.DL_MAX_TEXT_LEN
+            while chunk > 0 && (txt[off + chunk] & 192) == 128 {
+                chunk -= 1
+            }
+            let start = protocol.ClusterStart(txt, off + chunk)
+            if protocol.ClusterEnd(txt, start) > off + chunk {
+                chunk = start - off
+            }
+            if chunk == 0 {
+                return
+            }
         }
         if ps.cmd_count >= ps.cmds.len || ps.pool_len + chunk > ps.pool.len {
             return
@@ -40,12 +51,12 @@ func emitText(ps: &mut PaintState, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: 
         let pOff = ps.pool_len
         let _end = text.Put(ps.pool[..], pOff, txt[off..off + chunk])
         ps.pool_len += chunk
-        let cw = if w > protocol.DL_MAX_DIM {
+        let cw = if w - advance > protocol.DL_MAX_DIM {
             protocol.DL_MAX_DIM
-        } else if w < 0i32 {
+        } else if w < advance {
             0i32
         } else {
-            w
+            w - advance
         }
         let ch = if h > protocol.DL_MAX_DIM {
             protocol.DL_MAX_DIM
@@ -54,7 +65,13 @@ func emitText(ps: &mut PaintState, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: 
         } else {
             h
         }
-        emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_TEXT_RUN, scale: scale, bold: bold, underline: underline, x: x, y: y, w: cw, h: ch, color: color, text_off: pOff as u32, text_len: chunk as u32 })
+        emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_TEXT_RUN, scale: scale, bold: bold, underline: underline, x: x + advance, y: y, w: cw, h: ch, color: color, text_off: pOff as u32, text_len: chunk as u32 })
+        if off + chunk < txt.len {
+            advance += protocol.Measure(txt[off..off + chunk], scale, bold)
+            if advance >= w || x + advance >= vw {
+                return
+            }
+        }
         off += chunk
     }
 }
@@ -188,10 +205,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
                 var start = shown.len
                 var used: i32
                 while start > 0 {
-                    var prev = start - 1
-                    while prev > 0 && (shown[prev] & 192u8) == 128u8 {
-                        prev -= 1
-                    }
+                    let prev = protocol.ClusterStart(shown, start)
                     used += protocol.Measure(shown[prev..start], 1u8, false)
                     if used + 2i32 > width {
                         break
@@ -223,6 +237,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
         var sc: u8 = 1u8
         var bold = false
         var underline = false
+        var preserve = false
         if parentIdx >= 0i32 {
             fg = doc.nodes[parentIdx as usize].fg
             sc = if doc.nodes[parentIdx as usize].font_scale > 0u8 {
@@ -232,6 +247,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             }
             bold = doc.nodes[parentIdx as usize].bold
             underline = doc.nodes[parentIdx as usize].underline
+            preserve = doc.nodes[parentIdx as usize].preserveLines
         }
         let t = NodeText(doc, idx)
         var pos: usize
@@ -247,10 +263,21 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             } else {
                 lineHeight(sc)
             }
-            let end = breakLine(t, pos, nd.lw - indent, sc, bold)
-            emitText(ps, vw, vh, nd.lx + indent, y, nd.lw - indent, height, sc, bold, underline, fg, t[pos..end])
+            let line = textLine(t, pos, nd.lw - indent, sc, bold, preserve)
+            let end = line.end
+            var left = indent
+            if parentIdx >= 0 {
+                let parent = &doc.nodes[parentIdx as usize]
+                if parent.align != 0 && parent.first_child == parent.last_child {
+                    let spare = nd.lw - indent - protocol.Measure(t[pos..end], sc, bold)
+                    if spare > 0 {
+                        left += spare * parent.align / 2
+                    }
+                }
+            }
+            emitText(ps, vw, vh, nd.lx + left, y, nd.lw - left, height, sc, bold, underline, fg, t[pos..end])
             y += height
-            pos = skipSpaces(t, end)
+            pos = line.next
         }
         return
     }

@@ -862,6 +862,11 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
                             "values"
                         }, empty[..])
                     }
+                    if source.kind == JString {
+                        stringItems(vm, source, obj, false)
+                        item = entry.next
+                        continue
+                    }
                     if source.kind != JArray {
                         return jsFail(vm)
                     }
@@ -1230,10 +1235,20 @@ func runLoop(st: &mut ScriptState, doc: &mut Document, scope: usize, saved: Resu
     while !vm.failed && !vm.returning && !vm.paused {
         var local = scope
         if node.op == Iterate || node.op == Enumerate {
-            if frame.index >= sequenceLength(vm, frame.seq) || !tick(st) {
-                return
+            var val: Value
+            if frame.seq.kind == JString {
+                if frame.index >= frame.seq.size || !tick(st) {
+                    return
+                }
+                let start = frame.index
+                let _cp = stringPoint(rawValue(vm, frame.seq), &mut frame.index)
+                val = stringPart(frame.seq, start, frame.index)
+            } else {
+                if frame.index >= sequenceLength(vm, frame.seq) || !tick(st) {
+                    return
+                }
+                val = jsGet(st, doc, frame.seq, num(frame.index as i32))
             }
-            let val = jsGet(st, doc, frame.seq, num(frame.index as i32))
             if node.c != 0 && vm.code[node.c].c == 0 {
                 let block = allocObject(vm, JObject, scope)
                 if vm.failed {
@@ -1262,7 +1277,9 @@ func runLoop(st: &mut ScriptState, doc: &mut Document, scope: usize, saved: Resu
                 return
             }
         }
-        frame.index += 1
+        if frame.seq.kind != JString {
+            frame.index += 1
+        }
         runStatements(st, doc, local, node.b)
         if local != scope {
             dropFrame(vm, local)

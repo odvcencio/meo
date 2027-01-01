@@ -1,29 +1,41 @@
 pkg meo.protocol
 
-import std.text
+import (
+    std.text
+    std.textlayout
+)
 
 // Send advances, never the font file, to a renderer. Rows are keyed by
 // weight and scale. An all-zero row selects the built-in bitmap fallback.
-// The first 512 entries cover Latin-1 and the extended Latin letters
-// used in Vietnamese. The last 256 cover U+1E00 through U+1EFF, including
-// precomposed tone marks. Keep the IPC payload independent of the font.
-const FONT_COLUMNS: usize = 768
+// Keep proportional Latin, Greek, Cyrillic, Hebrew, Arabic, punctuation
+// and math in compact ranges. CJK glyphs use a full em.
+const (
+    ExtendedColumn: usize = 0x800
+    ArabicColumn: usize = ExtendedColumn + 0x500
+    FONT_COLUMNS: usize = ArabicColumn + 0x90
+)
 
 var advances: [12 * FONT_COLUMNS]u8
 
 func FontCodepoint(column: usize) -> u32 {
-    if column >= 512 {
-        return (column - 512 + 0x1e00) as u32
+    if column >= ArabicColumn {
+        return (column - ArabicColumn + 0xfe70) as u32
+    }
+    if column >= ExtendedColumn {
+        return (column - ExtendedColumn + 0x1e00) as u32
     }
     return column as u32
 }
 
 func fontColumn(cp: u32) -> usize {
-    if cp < 512 {
+    if cp < 0x800 {
         return cp as usize
     }
-    if cp >= 0x1e00 && cp < 0x1f00 {
-        return (cp - 0x1e00 + 512) as usize
+    if cp >= 0x1e00 && cp < 0x2300 {
+        return ExtendedColumn + (cp - 0x1e00) as usize
+    }
+    if cp >= 0xfe70 && cp < 0xff00 {
+        return ArabicColumn + (cp - 0xfe70) as usize
     }
     return FONT_COLUMNS
 }
@@ -61,6 +73,9 @@ func ReadChar(s: []u8, pos: &mut usize) -> u32 {
 }
 
 func Advance(cp: u32, scale: u8, bold: bool) -> i32 {
+    if cp >= 0xad && (textlayout.IsZeroWidthCodepoint(cp) || textlayout.IsCombiningMark(cp)) {
+        return 0
+    }
     let row = FontRow(scale, bold)
     if advances[row + 32] == 0u8 {
         return GlyphAdvance(scale)
@@ -72,11 +87,57 @@ func Advance(cp: u32, scale: u8, bold: bool) -> i32 {
     return advances[row + column] as i32
 }
 
+// Use the logical neighbours even when the compositor paints right to left.
+// Joining marks are transparent. Include the preceding base and skip its
+// marks when asking Kuda which form the current letter takes.
+func Contextual(s: []u8, start: usize, cp: u32) -> u32 {
+    if cp < 0x621 || cp > 0x64a {
+        return cp
+    }
+    var prev = start
+    var index: usize
+    var forms: [16]i32
+    while prev > 0 && index + 1 < forms.len {
+        prev -= 1
+        while prev > 0 && (s[prev] & 192) == 128 {
+            prev -= 1
+        }
+        index += 1
+        var at = prev
+        if textlayout.ArabicJoinType(ReadChar(s, &mut at)) != textlayout.JOIN_TRANSPARENT {
+            break
+        }
+    }
+    if textlayout.ResolveArabicJoining(s[prev..], forms[..index + 1]) <= index {
+        return cp
+    }
+    return textlayout.ArabicPresentationForm(cp, forms[index])
+}
+
+func ClusterEnd(s: []u8, start: usize) -> usize {
+    if start >= s.len {
+        return s.len
+    }
+    if s[start] < 128 && (start + 1 == s.len || s[start + 1] < 128) {
+        return start + 1
+    }
+    return textlayout.NextGraphemeEnd(s, start)
+}
+
+func ClusterStart(s: []u8, end: usize) -> usize {
+    if end > 0 && end <= s.len && s[end - 1] < 128 && (end == 1 || s[end - 2] < 128) {
+        return end - 1
+    }
+    return textlayout.PrevGraphemeStart(s, end)
+}
+
 func Measure(s: []u8, scale: u8, bold: bool) -> i32 {
     var width: i32
     var pos: usize
     while pos < s.len {
-        width += Advance(ReadChar(s, &mut pos), scale, bold)
+        let start = pos
+        let cp = ReadChar(s, &mut pos)
+        width += Advance(Contextual(s, start, cp), scale, bold)
     }
     return width
 }
@@ -86,7 +147,12 @@ func Fit(s: []u8, width: i32, scale: u8, bold: bool) -> usize {
     var used: i32
     while pos < s.len {
         let before = pos
-        used += Advance(ReadChar(s, &mut pos), scale, bold)
+        let end = ClusterEnd(s, pos)
+        while pos < end {
+            let begin = pos
+            let cp = ReadChar(s, &mut pos)
+            used += Advance(Contextual(s, begin, cp), scale, bold)
+        }
         if used > width {
             return before
         }

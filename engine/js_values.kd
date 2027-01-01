@@ -85,7 +85,10 @@ func sequenceLength(vm: &Runtime, obj: Value) -> usize {
     if obj.kind == JArray {
         return vm.objects[obj.n as usize].length
     }
-    if obj.kind == JString || (obj.kind >= JBytes && obj.kind <= JSignedBytes) {
+    if obj.kind == JString {
+        return stringUnits(rawValue(vm, obj))
+    }
+    if obj.kind >= JBytes && obj.kind <= JSignedBytes {
         return obj.size
     }
     return 0
@@ -176,7 +179,10 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return Value.{ kind: JString, n: obj.n, size: obj.size }
         }
         if field == "ignoreCase" {
-            return boolean(obj.status != 0)
+            return boolean((obj.status & 1) != 0)
+        }
+        if field == "unicode" {
+            return boolean((obj.status & 2) != 0)
         }
         if field == "global" {
             return boolean(obj.globalMatch)
@@ -274,7 +280,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
     }
     if obj.kind == JString && key.kind == JString {
         let name = rawValue(vm, key).as_str()
-        if name == "trim" || name == "slice" || name == "split" || name == "charAt" || name == "charCodeAt" || name == "indexOf" || name == "replace" || name == "replaceAll" {
+        if name == "trim" || name == "slice" || name == "substring" || name == "substr" || name == "split" || name == "at" || name == "charAt" || name == "charCodeAt" || name == "codePointAt" || name == "indexOf" || name == "replace" || name == "replaceAll" || name == "toLowerCase" || name == "toUpperCase" || name == "isWellFormed" || name == "toWellFormed" {
             return makeNative(vm, name.bytes())
         }
     }
@@ -285,7 +291,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         if key.n < 0 || key.n as usize >= obj.size {
             return Value.{  }
         }
-        return Value.{ kind: JString, n: obj.n + key.n, size: 1 }
+        return stringAt(vm, obj, key.n, "index")
     }
     let name = jsText(vm, key).as_str()
     if obj.kind == JArray && key.kind == JSymbol && key.n == -1 {
@@ -521,6 +527,9 @@ func stringCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Val
     if method == "toString" || method == "valueOf" {
         return obj
     }
+    if method == "isWellFormed" || method == "toWellFormed" {
+        return wellFormedString(vm, obj, method == "toWellFormed")
+    }
     if method == "concat" {
         var result = obj
         for i in 0..args.len {
@@ -528,28 +537,8 @@ func stringCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Val
         }
         return result
     }
-    if method == "padStart" && args.len > 0 {
-        let len = args[0].n
-        if len <= 0 || len as usize <= s.len {
-            return obj
-        }
-        let fill = if args.len > 1 {
-            jsText(vm, args[1])
-        } else {
-            b" "
-        }
-        if fill.len == 0 {
-            return obj
-        }
-        if len as usize > vm.arena.len - vm.used {
-            return jsFail(vm)
-        }
-        let start = vm.used
-        for i in 0..len as usize - s.len {
-            vm.arena[start + i] = fill[i % fill.len]
-        }
-        vm.used = text.Put(vm.arena[..], start + len as usize - s.len, s)
-        return Value.{ kind: JString, n: start as i32, size: len as usize }
+    if method == "padStart" || method == "padEnd" {
+        return padString(vm, obj, args, method == "padStart")
     }
     if method == "repeat" && args.len > 0 && args[0].kind == JNumber {
         let times = args[0].n
@@ -568,124 +557,65 @@ func stringCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Val
         }
         return Value.{ kind: JString, n: start as i32, size: vm.used - start }
     }
-    if method == "trim" {
-        return jsString(vm, text.TrimAscii(s))
+    if method == "trim" || method == "trimStart" || method == "trimEnd" {
+        return trimString(vm, obj, method)
     }
-    if method == "toUpperCase" || method == "toLowerCase" {
-        let copy = jsString(vm, s)
-        if vm.failed {
-            return Value.{  }
-        }
-        for i in 0..s.len {
-            if method == "toUpperCase" && s[i] >= 97 && s[i] <= 122 {
-                vm.arena[copy.n as usize + i] = s[i] - 32
-            } else if method == "toLowerCase" && s[i] >= 65 && s[i] <= 90 {
-                vm.arena[copy.n as usize + i] = s[i] + 32
-            }
-        }
-        return copy
+    if method == "toUpperCase" || method == "toLowerCase" || method == "toLocaleUpperCase" || method == "toLocaleLowerCase" {
+        return stringCase(vm, s, method == "toUpperCase" || method == "toLocaleUpperCase")
     }
-    if args.len == 0 {
-        return jsFail(vm)
-    }
-    if method == "charAt" || method == "charCodeAt" {
-        let n = args[0].n as usize
-        if method == "charAt" {
-            return if n >= s.len {
-                jsString(vm, b"")
-            } else {
-                Value.{ kind: JString, n: obj.n + n as i32, size: 1 }
-            }
-        }
-        return if n < s.len {
-            num(s[n] as i32)
+    if method == "charAt" || method == "charCodeAt" || method == "codePointAt" || method == "at" {
+        let index = if args.len > 0 {
+            stringIndex(vm, args[0], 0)
         } else {
-            Value.{  }
+            0i32
         }
-    }
-    let part = jsText(vm, args[0])
-    if method == "lastIndexOf" {
-        if part.len > s.len {
-            return num(-1)
-        }
-        var offset = s.len - part.len + 1
-        while offset > 0 {
-            offset -= 1
-            if text.Equal(s[offset..offset + part.len], part) {
-                return num(offset as i32)
-            }
-        }
-        return num(-1)
-    }
-    if method == "indexOf" {
-        let found = text.Find(s, part)
-        return num(if found.is_some() {
-            found.val as i32
-        } else {
-            -1i32
-        })
-    }
-    if method == "includes" {
-        return boolean(text.Find(s, part).is_some())
-    }
-    if method == "startsWith" {
-        return boolean(s.as_str().starts_with(part.as_str()))
-    }
-    if method == "endsWith" {
-        return boolean(s.as_str().ends_with(part.as_str()))
+        return stringAt(vm, obj, index, method)
     }
     if method == "substring" || method == "slice" || method == "substr" {
-        var start = args[0].n as usize
-        if args[0].n < 0 {
-            let back = (-(args[0].n as i64)) as usize
-            start = if method == "substring" || back > s.len {
-                0usize
-            } else {
-                s.len - back
-            }
-        }
-        if start >= s.len {
-            return jsString(vm, b"")
-        }
-        var end = s.len
-        if args.len > 1 && method == "substr" {
-            if args[1].n <= 0 {
-                return jsString(vm, b"")
-            }
-            if args[1].n as usize < s.len - start {
-                end = start + args[1].n as usize
-            }
-        } else if args.len > 1 && method == "slice" && args[1].n < 0 {
-            let back = (-(args[1].n as i64)) as usize
-            end = if back > s.len {
-                0usize
-            } else {
-                s.len - back
-            }
-        } else if args.len > 1 && args[1].n as usize < end {
-            end = args[1].n as usize
-        }
-        if end < start {
-            return jsString(vm, b"")
-        }
-        return jsString(vm, s[start..end])
+        return stringSlice(vm, obj, method, args)
     }
-    if method == "split" && part.len == 0 {
-        let list = allocObject(vm, JArray, 0)
-        for i in 0..s.len {
-            if vm.failed {
-                break
-            }
-            jsPush(vm, list, Value.{ kind: JString, n: obj.n + i as i32, size: 1 })
-        }
-        return list
+    var part = if args.len > 0 {
+        jsText(vm, args[0])
+    } else {
+        b"undefined"
     }
-    if method == "split" && part.len > 0 {
+    var input = obj
+    if !text.ValidUTF8(part) {
+        input = expandUnits(vm, obj)
+        part = rawValue(vm, expandUnits(vm, jsString(vm, part)))
+    }
+    let src = rawValue(vm, input)
+    if method == "lastIndexOf" || method == "indexOf" || method == "includes" || method == "startsWith" || method == "endsWith" {
+        return stringSearch(vm, src, part, method, args)
+    }
+    if method == "split" {
         let list = allocObject(vm, JArray, 0)
+        let limit = splitLimit(vm, args)
+        if limit == 0 {
+            return list
+        }
+        if args.len == 0 || args[0].kind == JUndefined {
+            jsPush(vm, list, obj)
+            return list
+        }
+        if part.len == 0 {
+            let prefix = if limit < obj.size {
+                unitSlice(vm, obj, 0, limit)
+            } else {
+                obj
+            }
+            stringItems(vm, prefix, list, true)
+            return list
+        }
         var pos: usize
-        while pos <= s.len && !vm.failed {
-            let end = pos + (text.Find(s[pos..], part) ?? (s.len - pos))
-            jsPush(vm, list, Value.{ kind: JString, n: obj.n + pos as i32, size: end - pos })
+        while pos <= src.len && sequenceLength(vm, list) < limit && !vm.failed {
+            let end = pos + (text.Find(src[pos..], part) ?? (src.len - pos))
+            let field = stringPart(input, pos, end)
+            jsPush(vm, list, if input.n == obj.n {
+                field
+            } else {
+                joinSurrogates(vm, field)
+            })
             pos = end + part.len
         }
         return list
@@ -1035,6 +965,9 @@ func sliceIndex(index: i32, size: usize) -> usize {
 }
 
 func encodeUri(vm: &mut Runtime, src: []u8, reserved: bool) -> Value {
+    if !text.ValidUTF8(src) {
+        return jsFail(vm)
+    }
     let start = vm.used
     let hex = b"0123456789ABCDEF"
     for i in 0..src.len {
@@ -1196,7 +1129,14 @@ func appendArrayText(vm: &mut Runtime, out: &mut ArrayText, arr: Value, sep: []u
             if raw.len > out.bytes.len - out.n {
                 return false
             }
-            out.n = text.Put(out.bytes[..], out.n, raw)
+            let pair = pairedPoint(out.bytes[..out.n], raw)
+            if pair != 0 {
+                out.n -= 3
+                out.n += encodeScalar(pair, out.bytes[out.n..])
+                out.n = text.Put(out.bytes[..], out.n, raw[3..])
+            } else {
+                out.n = text.Put(out.bytes[..], out.n, raw)
+            }
         }
         if vm.failed {
             return false

@@ -1,0 +1,102 @@
+pkg meo.engine
+
+test "Unicode properties classify mixed scripts, digits, combining marks and emoji" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    console.log('Mèo.東京:١٢٣-😺'.split(/[^\\p{L}\\p{N}_\\p{Emoji_Presentation}]+/u).join('|'));
+    console.log('にほん数字३abc'.match(/\\p{Letter}+/gu).join('/'),/\\p{Decimal_Number}/u.test('۳'));
+    console.log('É ①a'.replace(/[\\P{General_Category=Letter}]/gu,''),/\\p{Mark}/u.test('é'));
+    console.log(/\\p{Emoji}/u.test('7'),/\\p{Emoji_Presentation}/u.test('7'),/\\p{Extended_Pictographic}/u.test('😺'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "Mèo|東京|١٢٣|😺\nにほん数字/abc true\nÉa true\ntrue false true\n", "{}", log)
+}
+
+test "splitting respects regex captures, empty matches, UTF-16 and limits" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const sep=/(,)|;/g; sep.lastIndex=2;
+    const fields='猫,è;東京'.split(sep);
+    console.log(fields.length,fields[1],fields[3]===undefined,fields.join('|'),sep.lastIndex);
+    console.log('Mèo　東京  hello'.split(/\\s+/).join('/'),'Mèo　東京  hello'.split(/(\\s+)/,3).join('/'));
+    console.log('😺A'.split(/(?:)/).length,'😺A'.split(/(?:)/u).join(':'),'abc'.split(/(?=b)/).join(':'));
+    console.log(''.split(/(?:)/).length,''.split(/x/).length,',a,'.split(/,/).join('|'));
+    console.log('猫:東:京'.split(':',2).join(' '),'A😺'.split('',2)[1].charCodeAt(0),'foo'.split(undefined,0).length);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "5 , true 猫|,|è||東京 2\nMèo/東京/hello Mèo/　/東京\n3 😺:A a:bc\n0 1 |a|\n猫 東 55357 0\n", "{}", log)
+}
+
+test "search can address either half of a supplementary character" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const s='😺x😺',hi=s[0],lo=s[1];
+    console.log(s.indexOf(lo),s.lastIndexOf(hi),s.startsWith(lo,1),s.endsWith(hi,4),s.includes(hi+'x'));
+    console.log(s.at('2'),s.slice('2','3'),s.charCodeAt(1.9),s.split(lo).length);
+    console.log(s.isWellFormed(),hi.isWellFormed(),(hi+'a'+lo).toWellFormed(),(hi+lo).toWellFormed());
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "1 3 true true false\nx x 56890 3\ntrue false �a� 😺\n", "{}", log)
+}
+
+test "Unicode literals, padding and regular expressions preserve whole characters" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const cat='\\u{1f63a}';
+    console.log(cat,cat===String.fromCharCode(55357,56890),'猫'.padStart(4,'🙂!'),'日'.padEnd(3,'月'));
+    console.log('　Mèo '.trim(),'\\uD83D'.charCodeAt(0),String.fromCharCode('233'));
+    console.log('東京è😺'.match(/./gu).join(' '),/^[А-Я]+$/iu.test('Москва'),/東+/u.test('東東'));
+    console.log('猫 È 汉字 È'.replace(/[È ]/g,''),'A　B C'.replace(/\\s/g,''),'猫é猫'.replace(/猫/g,(m,i)=>i));
+    console.log('猫😺ab'.match(/[猫😺]/gu).length,/./u.unicode,/./u.ignoreCase);
+    console.log(cat.match(/./g).length,cat.match(/./gu).length,cat.match(/../g)[0]===cat,cat.replace(/./g,'x'),cat.replace(/./gu,'x'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "😺 true 🙂!猫 日月月\nMèo 55357 é\n東 京 è 😺 true true\n猫汉字 ABC 0é2\n2 true false\n2 1 true xx x\n", "{}", log)
+    assert(!runClassic(&mut st, &mut doc, b"encodeURIComponent('\\ud800')"))
+}
+
+test "JS string indexing uses UTF-16 and iteration uses complete code points" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const s='Mèo😺東京';
+    console.log(s.length,s[1],s['5'],s.charAt(),s.at(-1),s[7]===undefined);
+    console.log(s.charCodeAt(3),s.charCodeAt(4),s.codePointAt(3),s.codePointAt(4),isNaN(s.charCodeAt(7)));
+    console.log(s.substring(5,1),s.slice(-4,-1),s.substr(3,2),s.slice(3,4)+s[4]);
+    console.log(String.fromCharCode(77,232,111,55357,56890),String.fromCodePoint(128570));
+    console.log(s.split('').length,s.split('').join(''),[...s].length,Array.from(s).join(' '));
+    let copy=''; for (const c of s) {copy+=c+'|';} console.log(copy);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "7 è 東 M 京 true\n55357 56890 128570 56890 true\nèo😺 😺東 😺 😺\nMèo😺 😺\n7 Mèo😺東京 6 M è o 😺 東 京\nM|è|o|😺|東|京|\n", "{}", log)
+}
+
+test "Unicode case conversion and search positions in multilingual strings" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const s='è😺A東A';
+    console.log(s.indexOf('A'),s.indexOf('A',4),s.lastIndexOf('A',4),s.includes('東',5),s.startsWith('東',4),s.endsWith('A',4));
+    const rx=/A/g;
+    console.log(rx.exec(s).index,rx.lastIndex,rx.exec(s).index,rx.lastIndex,s.search(/A/));
+    console.log('mèo tiếng Việt straße'.toUpperCase(),'ПРИВЕТ ΜΈΛΙ'.toLowerCase());
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "3 5 3 false true true\n3 4 5 6 3\nMÈO TIẾNG VIỆT STRASSE привет μέλι\n", "{}", log)
+}

@@ -234,6 +234,29 @@ func stringBytes(s: &mut Scanner, mut buf: []mut u8, q: u8) -> ?usize {
             c = s.src[s.pos]
             s.pos += 1
             if c == 117 || c == 120 {
+                if c == 117 && s.pos < s.src.len && s.src[s.pos] == 123 {
+                    s.pos += 1
+                    let first = s.pos
+                    var scalar: i32
+                    while s.pos < s.src.len && s.src[s.pos] != 125 {
+                        let digit = hexNibble(s.src[s.pos])
+                        if digit < 0 || scalar > 0x10fff {
+                            return none
+                        }
+                        scalar = scalar * 16 + digit
+                        s.pos += 1
+                    }
+                    if s.pos == s.src.len || first == s.pos || scalar > 0x10ffff {
+                        return none
+                    }
+                    s.pos += 1
+                    let count = encodeStringPoint(scalar, buf[n..])
+                    if count == 0 {
+                        return none
+                    }
+                    n += count
+                    continue
+                }
                 let digits = if c == 117 {
                     4usize
                 } else {
@@ -265,7 +288,7 @@ func stringBytes(s: &mut Scanner, mut buf: []mut u8, q: u8) -> ?usize {
                         s.pos += 6
                     }
                 }
-                let count = encodeScalar(point, buf[n..])
+                let count = encodeStringPoint(point, buf[n..])
                 if count == 0 {
                     return none
                 }

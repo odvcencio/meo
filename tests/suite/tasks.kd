@@ -44,6 +44,19 @@ func checkContrast(b: &Browser, background: str, ratio: str, rating: str) uses /
 }
 
 func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
+    if i == 6 {
+        let input = taskRef(b, "textbox", "Start typing or paste")
+        taskType(b, input, "Hello world")
+        let first = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":560}}\n")
+        assert(str.contains(first, "Characters\\n11\\n\\n- words\\n2") && str.contains(first, "Spaces\\n1"))
+        taskType(b, input, "Mèo 東京 hello.")
+        let next = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":560}}\n")
+        assert(str.contains(next, "Characters\\n13\\n\\n- words\\n3") && str.contains(next, "Spaces\\n2"))
+        var buf: [128]u8
+        let _view = ask(b, format(buf[..], "{{\"name\":\"scroll_to\",\"arguments\":{{\"ref\":\"e{}\"}}}}\n", input) ?? "")
+        println("PASS Character Count Online recalculated characters, words and spaces after a multilingual edit")
+        return
+    }
     if i == 5 {
         clickRef(b, taskRef(b, "button", "Live mode OFF"))
         let input = taskRef(b, "textbox", "Simply enter your string")
@@ -54,7 +67,14 @@ func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
         assert(str.contains(result, "M%C3%A8o%20%26%20Kuda") && !str.contains(result, "a%2Bb%20%2F%20c"))
         let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
         assert(str.contains(tree, "\"value\":\"M%C3%A8o%20%26%20Kuda\""))
-        println("PASS URL Encoder live UTF-8 output in page text and accessibility tree")
+        let sample = "Mèo 東京 한글 العربية שלום 42 Россия 中文 Café"
+        let encoded = "M%C3%A8o%20%E6%9D%B1%E4%BA%AC%20%ED%95%9C%EA%B8%80%20%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9%20%D7%A9%D7%9C%D7%95%D7%9D%2042%20%D0%A0%D0%BE%D1%81%D1%81%D0%B8%D1%8F%20%E4%B8%AD%E6%96%87%20Cafe%CC%81"
+        taskType(b, input, sample)
+        let mixed = ask(b, "{\"name\":\"get_page_text\"}\n")
+        assert(str.contains(mixed, sample) && str.contains(mixed, encoded))
+        let fields = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+        assert(str.contains(fields, sample) && str.contains(fields, encoded))
+        println("PASS URL Encoder live UTF-8 with mixed directions and decomposed accents in page text and accessibility tree")
         return
     }
     if i == 3 {

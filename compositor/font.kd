@@ -16,12 +16,59 @@ struct Glyph {
     key: usize,
     width: i32,
     height: i32,
+    center: i32,
     mask: [5184]u8,
 }
 
-var faces: [2]Face
+var faces: [10]Face
+
+var faceCount: usize
 
 var cache: [768]Glyph
+
+func loadFace(path: str) -> bool uses /fs:ro {
+    if faceCount == faces.len {
+        return false
+    }
+    let file = fs.mmap_ro(path)
+    guard file.err == 0 else {
+        return false
+    }
+    let parsed = textlayout.ParseFontFace(file.val, 0)
+    if parsed.err != 0 || parsed.face.glyf_len == 0 {
+        fs.munmap(file.val)
+        return false
+    }
+    faces[faceCount] = Face.{ data: file.val, font: parsed.face }
+    faceCount += 1
+    return true
+}
+
+func fallback(path: str) uses /fs:ro {
+    let _loaded = loadFace(path)
+}
+
+struct FontGlyph {
+    index: usize,
+    id: u16,
+}
+
+func findGlyph(weight: usize, cp: u32) -> FontGlyph {
+    let gid = textlayout.LookupGlyph(&faces[weight].font, faces[weight].data, cp)
+    if gid != 0 {
+        return FontGlyph.{ index: weight, id: gid }
+    }
+    for i in 0..faceCount {
+        if i == weight {
+            continue
+        }
+        let other = textlayout.LookupGlyph(&faces[i].font, faces[i].data, cp)
+        if other != 0 {
+            return FontGlyph.{ index: i, id: other }
+        }
+    }
+    return FontGlyph.{ index: weight }
+}
 
 func LoadFonts() uses /fs:ro {
     var paths = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
@@ -32,25 +79,37 @@ func LoadFonts() uses /fs:ro {
         paths[0] = "/System/Library/Fonts/Supplemental/Arial.ttf"
         paths[1] = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
     }
-    for i in 0..2 {
-        let f = fs.mmap_ro(paths[i])
-        if f.err != 0 {
-            return
-        }
-        let parsed = textlayout.ParseFont(f.val)
-        if parsed.err != 0 {
-            fs.munmap(f.val)
-            return
-        }
-        faces[i].data = f.val
-        faces[i].font = parsed.face
+    if faceCount != 0 || !loadFace(paths[0]) || !loadFace(paths[1]) {
+        return
+    }
+    if os.windows() {
+        fallback("C:/Windows/Fonts/msyh.ttc")
+        fallback("C:/Windows/Fonts/malgun.ttf")
+        fallback("C:/Windows/Fonts/YuGothM.ttc")
+        fallback("C:/Windows/Fonts/seguisym.ttf")
+        fallback("C:/Windows/Fonts/seguiemj.ttf")
+        fallback("C:/Windows/Fonts/Nirmala.ttf")
+    } else if os.darwin() {
+        fallback("/System/Library/Fonts/STHeiti Light.ttc")
+        fallback("/System/Library/Fonts/AppleSDGothicNeo.ttc")
+        fallback("/System/Library/Fonts/GeezaPro.ttc")
+        fallback("/System/Library/Fonts/Supplemental/Arial Unicode.ttf")
+        fallback("/Library/Fonts/Arial Unicode.ttf")
+        fallback("/System/Library/Fonts/Apple Symbols.ttf")
+    } else {
+        fallback("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc")
+        fallback("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf")
+        fallback("/usr/share/fonts/truetype/fonts-japanese-gothic.ttf")
+        fallback("/usr/share/fonts/truetype/freefont/FreeSans.ttf")
+        fallback("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf")
     }
     for i in 0..2 {
-        for sc in 1..7 {
-            let row = protocol.FontRow(sc as u8, i == 1)
-            for column in 0..protocol.FONT_COLUMNS {
-                let gid = textlayout.LookupGlyph(&faces[i].font, faces[i].data, protocol.FontCodepoint(column))
-                let em = textlayout.GlyphAdvanceEm(&faces[i].font, faces[i].data, gid)
+        for column in 0..protocol.FONT_COLUMNS {
+            let glyph = findGlyph(i, protocol.FontCodepoint(column))
+            let face = &faces[glyph.index]
+            let em = textlayout.GlyphAdvanceEm(&face.font, face.data, glyph.id)
+            for sc in 1..7 {
+                let row = protocol.FontRow(sc as u8, i == 1)
                 let advance = (em * (protocol.FontSize(sc as u8) as f64) + 0.5) as i32
                 if advance > 0 && advance < 72 {
                     protocol.advances[row + column] = advance as u8
@@ -63,21 +122,29 @@ func LoadFonts() uses /fs:ro {
 }
 
 func CloseFonts() uses /fs:ro {
-    for i in 0..2 {
+    for i in 0..faceCount {
         if faces[i].data.len > 0 {
             fs.munmap(faces[i].data)
+            faces[i] = Face.{  }
         }
+    }
+    faceCount = 0
+    for i in 0..protocol.advances.len {
+        protocol.advances[i] = 0
+    }
+    for i in 0..cache.len {
+        cache[i].key = 0
     }
 }
 
 // Sort contour crossings at four vertical samples per pixel. Accumulate
 // horizontal coverage at quarter-pixel resolution inside each span.
-func rasterGlyph(g: &mut Glyph, face: &Face, cp: u32, size: i32) {
+func rasterGlyph(g: &mut Glyph, glyph: FontGlyph, size: i32) {
     var pts: [1024]textlayout.OutlinePoint
     var contours: [64]textlayout.OutlineContour
-    let gid = textlayout.LookupGlyph(&face.font, face.data, cp)
+    let face = &faces[glyph.index]
     let scale = (size as f64) / (face.font.units_per_em as f64)
-    let shape = textlayout.ExtractGlyphOutline(&face.font, face.data, gid, scale, 5, pts[..], contours[..])
+    let shape = textlayout.ExtractGlyphOutline(&face.font, face.data, glyph.id, scale, 5, pts[..], contours[..])
     g.width = 0i32
     g.height = 0i32
     if shape.err != 0 || shape.empty {
@@ -88,6 +155,14 @@ func rasterGlyph(g: &mut Glyph, face: &Face, cp: u32, size: i32) {
     let h = size + size / 4i32 + 2i32
     g.width = w
     g.height = h
+    let left = (shape.x_min as f64) * scale
+    let right = (shape.x_max as f64) * scale
+    let shift = if left < -3.0 {
+        -left
+    } else {
+        3.0
+    }
+    g.center = (shift + (left + right) / 2.0) as i32
     for i in 0..((w * h) as usize) {
         g.mask[i] = 0u8
     }
@@ -107,7 +182,7 @@ func rasterGlyph(g: &mut Glyph, face: &Face, cp: u32, size: i32) {
                 let b = pts[j]
                 if (a.y > y) != (b.y > y) && count < crosses.len {
                     let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)
-                    let ix = ((x + 3.0) * 4.0 + 0.5) as i32
+                    let ix = ((x + shift) * 4.0 + 0.5) as i32
                     var z = count
                     while z > 0 && crosses[z - 1] > ix {
                         crosses[z] = crosses[z - 1]
@@ -176,25 +251,54 @@ func Label(fb: &mut Framebuffer, x: i32, y: i32, width: i32, sc: u8, bold: bool,
     } else {
         0
     }
+    let count = visualOrder(s)
+    var index: usize
     var pos: usize
     var cursor = x
-    while pos < s.len {
-        let cp = protocol.ReadChar(s, &mut pos)
+    var base = x
+    while (count == 0 && pos < s.len) || index < count {
+        var mirror = false
+        if count > 0 {
+            pos = visual[index].offset
+            mirror = visual[index].mirror
+            index += 1
+        }
+        let start = pos
+        let raw = protocol.ReadChar(s, &mut pos)
+        if raw >= 0xad && (textlayout.IsZeroWidthCodepoint(raw) || (raw >= 0xfe00 && raw <= 0xfe0f) || (raw >= 0xe0100 && raw <= 0xe01ef)) {
+            continue
+        }
+        var cp = protocol.Contextual(s, start, raw)
+        if mirror {
+            cp = textlayout.BidiMirrorCodepoint(cp)
+        }
         let advance = protocol.Advance(cp, sc, bold)
         if cursor + advance > x + width {
             break
+        }
+        if advance > 0 {
+            base = cursor
         }
         if cp != 32u32 {
             let key = (cp as usize) * 16 + (sc as usize) + weight * 8
             let slot = ((cp as usize) + ((sc as usize) * 113) + weight * 347) % cache.len
             if cache[slot].key != key {
-                rasterGlyph(&mut cache[slot], &faces[weight], cp, protocol.FontSize(sc))
+                var glyph = findGlyph(weight, cp)
+                if glyph.id == 0 && cp != raw {
+                    glyph = findGlyph(weight, raw)
+                }
+                rasterGlyph(&mut cache[slot], glyph, protocol.FontSize(sc))
                 cache[slot].key = key
             }
-            if scene.recording {
-                queueGlyph(fb, cursor - 3i32, y, slot, color)
+            let origin = if advance == 0 {
+                base + (cursor - base) / 2 - cache[slot].center + 3
             } else {
-                drawGlyph(fb, cursor, y, &cache[slot], color)
+                cursor
+            }
+            if scene.recording {
+                queueGlyph(fb, origin - 3i32, y, slot, color)
+            } else {
+                drawGlyph(fb, origin, y, &cache[slot], color)
             }
         }
         cursor += advance

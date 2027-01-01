@@ -1,0 +1,564 @@
+pkg meo.engine
+
+import (
+    std.sci
+    std.text
+    std.textlayout
+)
+
+func jsSpace(cp: u32) -> bool {
+    return cp == 0xa0 || cp == 0x202f || cp == 0xfeff || (cp != 0x85 && textlayout.IsWhiteSpaceRune(cp))
+}
+
+// String positions are bounded by the arena. Clamp before narrowing a
+// double so a very large positive offset never wraps around to the end.
+func stringIndex(vm: &mut Runtime, v: Value, whenNaN: i32) -> i32 {
+    let n = asNumber(vm, v)
+    if n.kind == JNumber {
+        return n.n
+    }
+    if n.kind == JInfinity {
+        return n.n * 2147483647
+    }
+    if n.kind != JFraction {
+        return whenNaN
+    }
+    let x = realValue(n)
+    if x > 2147483647.0 {
+        return 2147483647
+    }
+    if x < -2147483647.0 {
+        return -2147483647
+    }
+    return x as i32
+}
+
+func splitLimit(vm: &mut Runtime, args: []Value) -> usize {
+    if args.len < 2 || args[1].kind == JUndefined {
+        return 0xffffffffusize
+    }
+    let v = asNumber(vm, args[1])
+    if !isNumeric(v) {
+        return 0
+    }
+    if v.kind == JNumber {
+        return v.n as u32 as usize
+    }
+    return sci.ModF64(realValue(v), 4294967296.0) as i64 as u32 as usize
+}
+
+func wellFormedString(vm: &mut Runtime, v: Value, repair: bool) -> Value {
+    let s = rawValue(vm, v)
+    if text.ValidUTF8(s) {
+        return if repair {
+            v
+        } else {
+            boolean(true)
+        }
+    }
+    if !repair {
+        return boolean(false)
+    }
+    let start = vm.used
+    var pos: usize
+    while pos < s.len {
+        var cp = stringPoint(s, &mut pos)
+        if cp >= 0xd800 && cp <= 0xdfff {
+            cp = 0xfffdu32
+        }
+        let count = encodeScalar(cp as i32, vm.arena[vm.used..])
+        if count == 0 {
+            return jsFail(vm)
+        }
+        vm.used += count
+    }
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+func trimString(vm: &Runtime, v: Value, method: str) -> Value {
+    let s = rawValue(vm, v)
+    var start: usize
+    var end = s.len
+    if method != "trimEnd" {
+        var p: usize
+        while p < s.len && jsSpace(stringPoint(s, &mut p)) {
+            start = p
+        }
+    }
+    if method != "trimStart" {
+        while end > start {
+            var last = end - 1
+            while last > start && (s[last] & 192) == 128 {
+                last -= 1
+            }
+            var p = last
+            if !jsSpace(stringPoint(s, &mut p)) {
+                break
+            }
+            end = last
+        }
+    }
+    return stringPart(v, start, end)
+}
+
+func padString(vm: &mut Runtime, v: Value, args: []Value, left: bool) -> Value {
+    let s = rawValue(vm, v)
+    let len = stringUnits(s)
+    if args.len == 0 {
+        return v
+    }
+    let width = stringIndex(vm, args[0], 0)
+    if width <= 0 || width as usize <= len {
+        return v
+    }
+    let missing = width as usize - len
+    let fill = if args.len > 1 && args[1].kind != JUndefined {
+        jsText(vm, args[1])
+    } else {
+        b" "
+    }
+    if fill.len == 0 {
+        return v
+    }
+    let step = stringUnits(fill)
+    let count = missing / step
+    let cut = stringPosition(fill, missing % step)
+    let remaining = vm.arena.len - vm.used
+    if count > remaining / fill.len || count * fill.len + cut.offset + (if cut.low {
+        3usize
+    } else {
+        0usize
+    }
+    ) + s.len > remaining {
+        return jsFail(vm)
+    }
+    let start = vm.used
+    if !left {
+        vm.used = text.Put(vm.arena[..], vm.used, s)
+    }
+    for i in 0..count {
+        vm.used = text.Put(vm.arena[..], vm.used, fill)
+    }
+    vm.used = text.Put(vm.arena[..], vm.used, fill[..cut.offset])
+    if cut.low {
+        var offset = cut.offset
+        let high = stringHalf(stringPoint(fill, &mut offset), false)
+        vm.used += encodeStringPoint(high as i32, vm.arena[vm.used..])
+    }
+    if left {
+        vm.used = text.Put(vm.arena[..], vm.used, s)
+    }
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+// Strings live in the UTF-8 arena. JavaScript indexes UTF-16 units, but
+// iteration yields whole code points. Only a cut through a surrogate pair
+// needs new storage. Preserve a lone half internally until it is rejoined.
+struct StringPosition {
+    offset: usize,
+    low: bool,
+}
+
+func stringPoint(s: []u8, at: &mut usize) -> u32 {
+    let i = *at
+    if s[i] < 128 {
+        *at += 1
+        return s[i] as u32
+    }
+    if s[i] == 0xed && i + 2 < s.len && s[i + 1] >= 0xa0 && s[i + 1] < 0xc0 && (s[i + 2] & 0xc0) == 0x80 {
+        *at += 3
+        return 0xd000u32 + ((s[i + 1] as u32 & 63) << 6) + (s[i + 2] as u32 & 63)
+    }
+    let r = text.NextCodepoint(s, i)
+    if r.err != 0 {
+        *at += 1
+        return 0xfffdu32
+    }
+    * at = r.val.next
+    return r.val.value
+}
+
+func encodeStringPoint(point: i32, mut out: []mut u8) -> usize {
+    if point >= 0xd800 && point <= 0xdfff && out.len >= 3 {
+        out[0] = 0xedu8
+        out[1] = 0x80u8 | ((point >> 6 & 63) as u8)
+        out[2] = 0x80u8 | ((point & 63) as u8)
+        return 3
+    }
+    return encodeScalar(point, out)
+}
+
+func stringUnits(s: []u8) -> usize {
+    var count: usize
+    var i: usize
+    while i < s.len {
+        if s[i] < 128 {
+            i += 1
+        } else if stringPoint(s, &mut i) > 0xffff {
+            count += 1
+        }
+        count += 1
+    }
+    return count
+}
+
+func stringPosition(s: []u8, units: usize) -> StringPosition {
+    var i: usize
+    var n: usize
+    while n < units && i < s.len {
+        let start = i
+        if s[i] < 128 {
+            i += 1
+        } else if stringPoint(s, &mut i) > 0xffff {
+            n += 1
+            if n == units {
+                return StringPosition.{ offset: start, low: true }
+            }
+        }
+        n += 1
+    }
+    return StringPosition.{ offset: i }
+}
+
+func stringHalf(cp: u32, low: bool) -> u32 {
+    if cp <= 0xffff {
+        return cp
+    }
+    if low {
+        return 0xdc00u32 + (cp & 1023)
+    }
+    return 0xd800u32 + ((cp - 65536) >> 10)
+}
+
+func stringPart(v: Value, begin: usize, end: usize) -> Value {
+    return Value.{ kind: JString, n: v.n + begin as i32, size: end - begin }
+}
+
+func pairedPoint(a: []u8, b: []u8) -> i32 {
+    if a.len < 3 || b.len < 3 || a[a.len - 3] != 0xed || b[0] != 0xed {
+        return 0
+    }
+    var i = a.len - 3
+    let high = stringPoint(a, &mut i)
+    i = 0
+    let low = stringPoint(b, &mut i)
+    if high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff {
+        return (65536 + (high - 0xd800) * 1024 + low - 0xdc00) as i32
+    }
+    return 0
+}
+
+func regexUnits(vm: &mut Runtime, rx: Value, v: Value) -> Value {
+    if rx.kind != JRegex || (rx.status & 2) != 0 {
+        return v
+    }
+    return expandUnits(vm, v)
+}
+
+// Keep BMP inputs as views. Expand supplementary characters only for
+// non-Unicode expressions and literal searches for a surrogate half.
+func expandUnits(vm: &mut Runtime, v: Value) -> Value {
+    let s = rawValue(vm, v)
+    var i: usize
+    while i < s.len && s[i] < 0xf0 {
+        i += 1
+    }
+    if i == s.len {
+        return v
+    }
+    let start = vm.used
+    if i > vm.arena.len - start {
+        return jsFail(vm)
+    }
+    vm.used = text.Put(vm.arena[..], start, s[..i])
+    while i < s.len {
+        let before = i
+        let cp = stringPoint(s, &mut i)
+        if cp <= 0xffff {
+            if i - before > vm.arena.len - vm.used {
+                return jsFail(vm)
+            }
+            vm.used = text.Put(vm.arena[..], vm.used, s[before..i])
+        } else {
+            if vm.arena.len - vm.used < 6 {
+                return jsFail(vm)
+            }
+            vm.used += encodeStringPoint(stringHalf(cp, false) as i32, vm.arena[vm.used..])
+            vm.used += encodeStringPoint(stringHalf(cp, true) as i32, vm.arena[vm.used..])
+        }
+    }
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+func joinSurrogates(vm: &mut Runtime, v: Value) -> Value {
+    let s = rawValue(vm, v)
+    let start = vm.used
+    var begin: usize
+    var i: usize
+    while i + 6 <= s.len {
+        if s[i] == 0xed && s[i + 3] == 0xed {
+            let cp = pairedPoint(s[..i + 3], s[i + 3..])
+            if cp != 0 {
+                if s.len > vm.arena.len - start {
+                    return jsFail(vm)
+                }
+                vm.used = text.Put(vm.arena[..], vm.used, s[begin..i])
+                vm.used += encodeScalar(cp, vm.arena[vm.used..])
+                i += 6
+                begin = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if begin == 0 {
+        return v
+    }
+    vm.used = text.Put(vm.arena[..], vm.used, s[begin..])
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+func stringSearch(vm: &mut Runtime, s: []u8, part: []u8, method: str, args: []Value) -> Value {
+    let backward = method == "lastIndexOf"
+    var offset: usize
+    if backward || method == "endsWith" {
+        offset = s.len
+    }
+    if args.len > 1 && args[1].kind != JUndefined {
+        let index = stringIndex(vm, args[1], if backward {
+            2147483647i32
+        } else {
+            0i32
+        })
+        let n = if index > 0 {
+            index as usize
+        } else {
+            0usize
+        }
+        let pos = stringPosition(s, n)
+        offset = pos.offset
+        if pos.low && part.len == 0 {
+            return if backward || method == "indexOf" {
+                num(n as i32)
+            } else {
+                boolean(true)
+            }
+        }
+        if pos.low && (method == "startsWith" || method == "endsWith") {
+            return boolean(false)
+        }
+        if pos.low && !backward {
+            offset += 4
+        }
+    }
+    if method == "startsWith" {
+        return boolean(s[offset..].as_str().starts_with(part.as_str()))
+    }
+    if method == "endsWith" {
+        return boolean(s[..offset].as_str().ends_with(part.as_str()))
+    }
+    if backward {
+        if part.len > s.len {
+            return num(-1)
+        }
+        if offset > s.len - part.len {
+            offset = s.len - part.len
+        }
+        while !text.Equal(s[offset..offset + part.len], part) {
+            if offset == 0 {
+                return num(-1)
+            }
+            offset -= 1
+        }
+        return num(stringUnits(s[..offset]) as i32)
+    }
+    let found = text.Find(s[offset..], part)
+    if method == "includes" {
+        return boolean(found.is_some())
+    }
+    if found.is_none() {
+        return num(-1)
+    }
+    return num(stringUnits(s[..offset + found.val]) as i32)
+}
+
+func pointString(vm: &mut Runtime, cp: u32) -> Value {
+    var buf: [4]u8
+    let size = encodeStringPoint(cp as i32, buf[..])
+    return jsString(vm, buf[..size])
+}
+
+func stringAt(vm: &mut Runtime, v: Value, index: i32, method: str) -> Value {
+    let s = rawValue(vm, v)
+    var n = index
+    if n < 0 && method == "at" {
+        n += stringUnits(s) as i32
+    }
+    let pos = stringPosition(s, n as usize)
+    if n < 0 || pos.offset >= s.len {
+        if method == "charAt" {
+            return jsString(vm, b"")
+        }
+        if method == "charCodeAt" {
+            return Value.{ kind: JNaN }
+        }
+        return Value.{  }
+    }
+    var end = pos.offset
+    let cp = stringPoint(s, &mut end)
+    if method == "codePointAt" && !pos.low {
+        return num(cp as i32)
+    }
+    let unit = stringHalf(cp, pos.low)
+    if method == "charCodeAt" || method == "codePointAt" {
+        return num(unit as i32)
+    }
+    if cp == unit {
+        return stringPart(v, pos.offset, end)
+    }
+    return pointString(vm, unit)
+}
+
+func unitSlice(vm: &mut Runtime, v: Value, start: usize, end: usize) -> Value {
+    if start >= end {
+        return jsString(vm, b"")
+    }
+    let s = rawValue(vm, v)
+    let a = stringPosition(s, start)
+    let b = stringPosition(s, end)
+    if !a.low && !b.low {
+        return stringPart(v, a.offset, b.offset)
+    }
+    if b.offset - a.offset + 6 > vm.arena.len - vm.used {
+        return jsFail(vm)
+    }
+    let begin = vm.used
+    var i = a.offset
+    if a.low {
+        let low = stringHalf(stringPoint(s, &mut i), true)
+        vm.used += encodeStringPoint(low as i32, vm.arena[vm.used..])
+    }
+    vm.used = text.Put(vm.arena[..], vm.used, s[i..b.offset])
+    if b.low {
+        i = b.offset
+        let high = stringHalf(stringPoint(s, &mut i), false)
+        vm.used += encodeStringPoint(high as i32, vm.arena[vm.used..])
+    }
+    return Value.{ kind: JString, n: begin as i32, size: vm.used - begin }
+}
+
+func stringSlice(vm: &mut Runtime, v: Value, method: str, args: []Value) -> Value {
+    let length = stringUnits(rawValue(vm, v))
+    var start: usize
+    if args.len > 0 {
+        let first = stringIndex(vm, args[0], 0)
+        if method != "substring" || first > 0 {
+            start = sliceIndex(first, length)
+        }
+    }
+    var end = length
+    if args.len > 1 && args[1].kind != JUndefined {
+        let n = stringIndex(vm, args[1], 0)
+        if method == "substr" {
+            if n <= 0 {
+                end = start
+            } else if n as usize < length - start {
+                end = start + n as usize
+            }
+        } else if method == "substring" && n < 0 {
+            end = 0
+        } else {
+            end = sliceIndex(n, length)
+        }
+    }
+    if method == "substring" && start > end {
+        return unitSlice(vm, v, end, start)
+    }
+    return unitSlice(vm, v, start, end)
+}
+
+func stringItems(vm: &mut Runtime, v: Value, list: Value, units: bool) {
+    let s = rawValue(vm, v)
+    var pos: usize
+    while pos < s.len && !vm.failed {
+        let start = pos
+        let cp = stringPoint(s, &mut pos)
+        if units && cp > 65535 {
+            jsPush(vm, list, pointString(vm, stringHalf(cp, false)))
+            jsPush(vm, list, pointString(vm, stringHalf(cp, true)))
+        } else {
+            jsPush(vm, list, stringPart(v, start, pos))
+        }
+    }
+}
+
+func fromStringCodes(vm: &mut Runtime, args: []Value, units: bool) -> Value {
+    var codes: [64]i32
+    if args.len > codes.len {
+        return jsFail(vm)
+    }
+    for j in 0..args.len {
+        let value = asNumber(vm, args[j])
+        if units {
+            codes[j] = if isNumeric(value) {
+                (realValue(value) as i64 & 65535) as i32
+            } else {
+                0i32
+            }
+        } else if value.kind == JNumber && value.n >= 0 && value.n <= 0x10ffff {
+            codes[j] = value.n
+        } else {
+            return jsFail(vm)
+        }
+    }
+    let start = vm.used
+    var i: usize
+    while i < args.len {
+        var cp = codes[i]
+        i += 1
+        if cp >= 0xd800 && cp <= 0xdbff && i < args.len {
+            let next = codes[i]
+            if next >= 0xdc00 && next <= 0xdfff {
+                cp = 65536 + (cp - 0xd800) * 1024 + next - 0xdc00
+                i += 1
+            }
+        }
+        let count = encodeStringPoint(cp, vm.arena[vm.used..])
+        if count == 0 {
+            return jsFail(vm)
+        }
+        vm.used += count
+    }
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+func stringCase(vm: &mut Runtime, s: []u8, upper: bool) -> Value {
+    let start = vm.used
+    var i: usize
+    while i < s.len {
+        let cp = stringPoint(s, &mut i)
+        if (upper && cp == 0xdf) || (!upper && cp == 0x130) {
+            let expanded = if upper {
+                b"SS"
+            } else {
+                b"i̇"
+            }
+            if expanded.len > vm.arena.len - vm.used {
+                return jsFail(vm)
+            }
+            vm.used = text.Put(vm.arena[..], vm.used, expanded)
+            continue
+        }
+        let mapped = if upper {
+            text.UpperUnicode(cp)
+        } else {
+            text.LowerUnicode(cp)
+        }
+        let n = encodeStringPoint(mapped as i32, vm.arena[vm.used..])
+        if n == 0 {
+            return jsFail(vm)
+        }
+        vm.used += n
+    }
+    return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}

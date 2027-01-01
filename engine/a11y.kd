@@ -221,7 +221,7 @@ func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
     }
     if nd.kind == NODE_ELEM {
         let tag = NodeTag(doc, idx)
-        let block = text.Equal(tag, b"div") || text.Equal(tag, b"section") || text.Equal(tag, b"article") || text.Equal(tag, b"nav") || text.Equal(tag, b"br")
+        let block = text.Equal(tag, b"div") || text.Equal(tag, b"section") || text.Equal(tag, b"article") || text.Equal(tag, b"nav") || text.Equal(tag, b"br") || text.Equal(tag, b"pre")
         if (block || text.Equal(tag, b"li") || text.Equal(tag, b"p")) && p > 0 && out[p - 1] != 10u8 {
             p = text.Put(out, p, b"\n")
         }

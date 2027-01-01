@@ -2,6 +2,59 @@ pkg meo.engine
 
 import meo.protocol
 
+test "libraries can reattach nodes after clearing a fragment staging element" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<main></main><select id='single'><option>A</option></select><select multiple id='many'></select>")
+    let code = """
+    const frag=document.createDocumentFragment(), box=document.createElement('div');
+    frag.appendChild(box);
+    box.innerHTML='<div><span>one</span></div><i>two</i>';
+    const a=box.firstChild,b=box.lastChild;
+    box.textContent=''; frag.textContent='';
+    console.log(a.parentNode===null,b.parentNode===null,frag.firstChild===null);
+    frag.appendChild(a); frag.appendChild(b);
+    document.querySelector('main').appendChild(frag);
+    console.log(a.isConnected,a.textContent,b.textContent);
+    console.log(document.getElementById('single').type,document.getElementById('many').type);
+    console.log(Object.prototype.toString.call(parseInt),Object.prototype.toString.call(Math));
+    console.log('hello'.replace('x'),'hello'.replace('lo'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "true true true\ntrue one two\nselect-one select-multiple\n[object Function] [object Math]\nhello helundefined\n", "{}", log)
+}
+
+test "XHR accepts absent optional credentials and rejects user info and synchronous requests" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"let req=new XMLHttpRequest();req.open('GET','/api',true,undefined,null);console.log(req.readyState)"))
+    assert(st.console_buf[..st.console_len].as_str() == "1\n")
+    assert(!runClassic(&mut st, &mut doc, b"req.open('GET','/api',true,'name',undefined)"))
+    assert(!runClassic(&mut st, &mut doc, b"req.open('GET','/api',true,null,'value')"))
+    assert(!runClassic(&mut st, &mut doc, b"req.open('GET','/api',false,null,null)"))
+}
+
+test "native globals have stable identity and class changes preserve order" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<div class='a b c'></div>")
+    let code = """
+    const e=document.querySelector('div'), list=e.classList;
+    console.log(window.Math===Math,window.Array===Array,Array===String);
+    console.log(list.replace('missing','x'),list.replace('b','x'),e.className);
+    list.add('y','x','z'); list.remove('a','y');
+    console.log(e.className,list.replace('z','x'),e.className);
+    try {list.add('extra','no spaces');} catch (err) {console.log(e.className);}
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "true true false\nfalse true a x c\nx c z true x c\nx c\n", "{}", log)
+}
+
 test "fragments move their children and passive clones keep independent state" {
     var doc: Document
     var st: ScriptState

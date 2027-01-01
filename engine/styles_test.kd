@@ -169,6 +169,67 @@ test "table sections share columns and an anchored sidebar leaves room for the a
     assert(FragmentOffset(&doc, b"missing").is_none())
 }
 
+test "highlighted code preserves line endings and indentation between spans" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<pre id='box'>\n<span>one</span>\r\n  <span id='token'>two</span>\n\nthree\n</pre><div style='white-space:pre-wrap' id='lines'>four\nfive</div>")
+    ApplyStyles(&mut doc)
+    let _h = Layout(&mut doc, 480)
+    let box = doc.nodes[FindById(&doc, b"box") as usize]
+    let token = doc.nodes[FindById(&doc, b"token") as usize]
+    let lines = doc.nodes[FindById(&doc, b"lines") as usize]
+    assert(token.ly == box.ly + lineHeight(1) && token.lx == box.lx + protocol.Measure(b"  ", 1, false))
+    assert(box.lh == 4 * lineHeight(1) && lines.lh == 2 * lineHeight(1))
+    var buf: [256]u8
+    let n = ExtractMarkdown(&doc, buf[..])
+    assert(text.Equal(buf[..n], b"one\r\n  two\n\nthree\nfour\nfive\n"), "{}", buf[..n].as_str())
+}
+
+test "inline decoration does not split a shortcut or push the next button down" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>button { display:inline-block; padding:0; margin:0 }</style><div><button id='open'>Op<u id='key'>e</u>n <kbd>file</kbd></button><button id='two'>Cancel</button></div>")
+    ApplyStyles(&mut doc)
+    let _h = Layout(&mut doc, 400)
+    let key = doc.nodes[FindById(&doc, b"key") as usize]
+    let open = doc.nodes[FindById(&doc, b"open") as usize]
+    let two = doc.nodes[FindById(&doc, b"two") as usize]
+    assert(key.underline && key.ly == open.ly && key.lx > open.lx)
+    assert(open.lh == lineHeight(1) && two.ly == open.ly && two.lx >= open.lx + open.lw)
+}
+
+test "absolute controls use the positioned ancestor and leave grid and flex tracks intact" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>section{position:relative;width:300px;height:80px}aside{position:absolute;right:10%;top:50%;width:40px;height:20px;transform:translateY(-50%)}div{display:flex}main{display:grid;grid-template-columns:1fr 1fr}</style><section><div><span id='one'>a</span><aside id='badge'>b</aside><span id='two'>c</span></div><main><aside id='next'></aside><p id='track'>d</p></main></section>")
+    ApplyStyles(&mut doc)
+    let _h = Layout(&mut doc, 600)
+    let badge = doc.nodes[FindById(&doc, b"badge") as usize]
+    let next = doc.nodes[FindById(&doc, b"next") as usize]
+    let two = doc.nodes[FindById(&doc, b"two") as usize]
+    let track = doc.nodes[FindById(&doc, b"track") as usize]
+    assert(badge.lx == 230 && badge.ly == 40 - badge.lh / 2 && badge.lw == 40, "{} {} {}", badge.lx, badge.ly, badge.lw)
+    assert(next.lx == 230 && next.ly == 30 && two.lx == 150 && track.lx < 10)
+}
+
+test "logical insets and padding reserve opposite edges for RTL and LTR fields" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>section {position:relative; width:200px; height:36px; padding-inline-end:30px}span{position:absolute;inset-inline-end:3px;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:24px;height:24px}</style><section id='en'><span id='a'><i>x</i></span></section><section id='he' dir='rtl'><span id='b'><i>x</i></span></section>")
+    ApplyStyles(&mut doc)
+    let _h = Layout(&mut doc, 600)
+    let a = doc.nodes[FindById(&doc, b"a") as usize]
+    let b = doc.nodes[FindById(&doc, b"b") as usize]
+    let en = doc.nodes[FindById(&doc, b"en") as usize]
+    let he = doc.nodes[FindById(&doc, b"he") as usize]
+    assert(a.lx == 173 && a.ly == 6 && b.lx == 3 && b.ly == 42)
+    assert(en.padRight == 30 && en.pad == 0 && he.pad == 30 && he.padRight == 0)
+    assert(doc.nodes[a.first_child as usize].lx > a.lx && doc.nodes[b.first_child as usize].lx > b.lx)
+}
+
+test "line breaking keeps clusters and avoids leading closing punctuation" {
+    assert(lineEnd("éx".bytes(), 0, 1, 1) == 3)
+    assert(lineEnd("👩‍💻abc".bytes(), 0, 1, 1) == 11)
+    assert(lineEnd("中文。测试".bytes(), 0, protocol.Measure("中文".bytes(), 1, false), 1) == 3)
+    assert(lineEnd("a 日本語".bytes(), 0, protocol.Measure("a 日本".bytes(), 1, false), 1) == 8)
+}
+
 test "spaces follow the source across nested inline boundaries" {
     var doc: Document
     ParseHtml(&mut doc, b"<div>one <strong id='prefix'><span>ser</span></strong>ializing <span id='end'>two</span><span id='dot'>.</span></div>")

@@ -34,10 +34,17 @@ func xhrCall(st: &mut ScriptState, doc: &mut Document, xhr: Value, method: str, 
         xhrField(vm, xhr, b"readyState", num(0))
         return Value.{  }
     }
-    if method == "open" && args.len >= 2 && args.len <= 3 && args[0].kind == JString && args[1].kind == JString {
+    if method == "open" && args.len >= 2 && args.len <= 5 && args[0].kind == JString && args[1].kind == JString {
+        // Libraries pass the full signature even for anonymous requests.
+        // Reject credentials before recording the URL or scheduling I/O.
+        for i in 3..args.len {
+            if args[i].kind != JUndefined && args[i].kind != JNull {
+                return jsFail(vm)
+            }
+        }
         let verb = rawValue(vm, args[0])
         let post = protocol.eqAsciiCI(verb, b"POST")
-        if (!post && !protocol.eqAsciiCI(verb, b"GET")) || (args.len == 3 && !truth(args[2])) || args[1].size > 2048 || args[1].size == 0 {
+        if (!post && !protocol.eqAsciiCI(verb, b"GET")) || (args.len >= 3 && args[2].kind != JUndefined && !truth(args[2])) || args[1].size > 2048 || args[1].size == 0 {
             return jsFail(vm)
         }
         let current = allocObject(vm, JObject, 0)

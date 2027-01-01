@@ -1,0 +1,94 @@
+pkg meo.engine
+
+import std.text
+
+// The table stores changes in the combined property value. No text,
+// locale files or character data has to cross the cell boundary.
+func unicodeProperties(cp: u32) -> u32 {
+    var lo: usize
+    var hi = unicodeRanges.len
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if unicodeRanges[mid] >> 11 <= cp {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return unicodeRanges[lo] & 2047
+}
+
+func matchesProperty(name: str, cp: u32) -> bool {
+    let bits = unicodeProperties(cp)
+    let cat = bits & 31
+    let field = text.TrimPrefix(text.TrimPrefix(name.bytes(), b"General_Category="), b"gc=").as_str()
+    return match field {
+        "L" | "Letter" => cat <= 5,
+        "LC" | "Cased_Letter" => cat <= 3,
+        "M" | "Mark" | "Combining_Mark" => cat >= 6 && cat <= 8,
+        "N" | "Number" => cat >= 9 && cat <= 11,
+        "P" | "Punctuation" | "punct" => cat >= 12 && cat <= 18,
+        "S" | "Symbol" => cat >= 19 && cat <= 22,
+        "Z" | "Separator" => cat >= 23 && cat <= 25,
+        "C" | "Other" => cat >= 26,
+        "Lu" | "Uppercase_Letter" => cat == 1,
+        "Ll" | "Lowercase_Letter" => cat == 2,
+        "Lt" | "Titlecase_Letter" => cat == 3,
+        "Lm" | "Modifier_Letter" => cat == 4,
+        "Lo" | "Other_Letter" => cat == 5,
+        "Mn" | "Nonspacing_Mark" => cat == 6,
+        "Mc" | "Spacing_Mark" => cat == 7,
+        "Me" | "Enclosing_Mark" => cat == 8,
+        "Nd" | "Decimal_Number" | "digit" => cat == 9,
+        "Nl" | "Letter_Number" => cat == 10,
+        "No" | "Other_Number" => cat == 11,
+        "Pc" | "Connector_Punctuation" => cat == 12,
+        "Pd" | "Dash_Punctuation" => cat == 13,
+        "Ps" | "Open_Punctuation" => cat == 14,
+        "Pe" | "Close_Punctuation" => cat == 15,
+        "Pi" | "Initial_Punctuation" => cat == 16,
+        "Pf" | "Final_Punctuation" => cat == 17,
+        "Po" | "Other_Punctuation" => cat == 18,
+        "Sm" | "Math_Symbol" => cat == 19,
+        "Sc" | "Currency_Symbol" => cat == 20,
+        "Sk" | "Modifier_Symbol" => cat == 21,
+        "So" | "Other_Symbol" => cat == 22,
+        "Zs" | "Space_Separator" => cat == 23,
+        "Zl" | "Line_Separator" => cat == 24,
+        "Zp" | "Paragraph_Separator" => cat == 25,
+        "Cc" | "Control" | "cntrl" => cat == 26,
+        "Cf" | "Format" => cat == 27,
+        "Cs" | "Surrogate" => cat == 28,
+        "Co" | "Private_Use" => cat == 29,
+        "Cn" | "Unassigned" => cat == 30,
+        "Assigned" => cat != 30,
+        "ASCII" => cp <= 127,
+        "Any" => true,
+        "White_Space" | "WSpace" | "space" => (cat >= 23 && cat <= 25) || (cp >= 9 && cp <= 13) || cp == 0x85,
+        "Emoji" => (bits & 32) != 0,
+        "Emoji_Presentation" | "EPres" => (bits & 64) != 0,
+        "Emoji_Modifier" | "EMod" => (bits & 128) != 0,
+        "Emoji_Modifier_Base" | "EBase" => (bits & 256) != 0,
+        "Emoji_Component" | "EComp" => (bits & 512) != 0,
+        "Extended_Pictographic" | "ExtPict" => (bits & 1024) != 0,
+        _ => false,
+    }
+}
+
+func propertyEscape(pattern: []u8, pos: &mut usize, cp: u32, ignoreCase: bool) -> ?bool {
+    let i = *pos
+    if i + 4 >= pattern.len || pattern[i] != 92 || (pattern[i + 1] != 112 && pattern[i + 1] != 80) || pattern[i + 2] != 123 {
+        return none
+    }
+    let end = text.SplitNextEnd(pattern, i + 3, 125)
+    if end == pattern.len || end == i + 3 {
+        return none
+    }
+    * pos = end + 1
+    let name = pattern[i + 3..end].as_str()
+    let positive = pattern[i + 1] == 112
+    if matchesProperty(name, cp) == positive {
+        return some(true)
+    }
+    return some(ignoreCase && (matchesProperty(name, text.LowerUnicode(cp)) == positive || matchesProperty(name, text.UpperUnicode(cp)) == positive))
+}

@@ -9,7 +9,7 @@ import (
 // lookahead. Compile a bounded instruction list, then search iteratively.
 // Pattern size, pending alternatives and work per call are independent caps.
 const (
-    RxByte: u8 = 1
+    RxChar: u8 = 1
     RxStart: u8 = 2
     RxEnd: u8 = 3
     RxSplit: u8 = 4
@@ -29,7 +29,7 @@ struct RxInst {
 
 struct RxProgram {
     pattern: []u8,
-    ignoreCase: bool,
+    flags: u16,
     items: [192]RxInst,
     count: usize,
     pos: usize,
@@ -144,13 +144,13 @@ func rxBranch(p: &mut RxProgram, depth: usize) -> usize {
                 }, 0)
             } else {
                 var next = offset
-                let _sample = atomMatches(p.pattern, &mut next, 0, p.ignoreCase)
+                let _sample = atomMatches(p.pattern, &mut next, 0, p.flags)
                 if next <= offset || (c == 91 && p.pattern[next - 1] != 93) {
                     p.bad = true
                     break
                 }
                 p.pos = next
-                first = rxEmit(p, RxByte, offset)
+                first = rxEmit(p, RxChar, offset)
             }
             last = first
         }
@@ -215,12 +215,9 @@ func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result
             let op = p.items[state.pc]
             state.pc = op.next
             var ok = true
-            if op.op == RxByte {
+            if op.op == RxChar {
                 var cursor = op.arg
-                ok = state.pos < src.len && atomMatches(p.pattern, &mut cursor, src[state.pos], p.ignoreCase)
-                if ok {
-                    state.pos += 1
-                }
+                ok = state.pos < src.len && atomMatches(p.pattern, &mut cursor, stringPoint(src, &mut state.pos), p.flags)
             } else if op.op == RxNegative {
                 // Continue only when every alternative inside (?!...) fails.
                 if count == pending.len {
@@ -245,7 +242,7 @@ func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result
                         fuel -= n
                         let captured = src[lo as usize - 1..hi as usize - 1]
                         let next = src[state.pos..state.pos + n]
-                        ok = if p.ignoreCase {
+                        ok = if (p.flags & 1) != 0 {
                             protocol.eqAsciiCI(captured, next)
                         } else {
                             text.Equal(captured, next)
@@ -285,7 +282,10 @@ func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result
                 return true
             }
         }
-        offset += 1
+        if offset == src.len {
+            break
+        }
+        let _cp = stringPoint(src, &mut offset)
     }
     return false
 }
@@ -378,15 +378,18 @@ func regexFlags(rx: &mut Value, flags: []u8) {
     } else {
         0u16
     }
+    if text.FindByte(flags, 117).is_some() {
+        rx.status |= 2u16
+    }
 }
 
 func globalMatches(st: &mut ScriptState, rx: Value, input: Value) -> Value {
     let vm = &mut st.vm
-    let pattern = rawValue(vm, rx)
+    let pattern = rawValue(vm, regexUnits(vm, rx, rx))
     if pattern.len > 512 {
         return jsFail(vm)
     }
-    var p = RxProgram.{ pattern: pattern, ignoreCase: rx.status != 0 }
+    var p = RxProgram.{ pattern: pattern, flags: rx.status }
     let _entry = rxBranch(&mut p, 0)
     if p.bad || p.pos != pattern.len {
         return Value.{ kind: JNull }
@@ -394,7 +397,8 @@ func globalMatches(st: &mut ScriptState, rx: Value, input: Value) -> Value {
     let fields = nativeProperties(vm, rx)
     putMember(vm, fields.n as usize, jsString(vm, b"lastIndex"), num(0))
     let list = allocObject(vm, JArray, 0)
-    let src = rawValue(vm, input)
+    let data = regexUnits(vm, rx, input)
+    let src = rawValue(vm, data)
     var pos: usize
     while pos <= src.len && !vm.failed {
         var state: RxState
@@ -402,10 +406,13 @@ func globalMatches(st: &mut ScriptState, rx: Value, input: Value) -> Value {
             break
         }
         let begin = state.marks[0] as usize - 1
-        jsPush(vm, list, Value.{ kind: JString, n: input.n + begin as i32, size: state.pos - begin })
+        jsPush(vm, list, joinSurrogates(vm, stringPart(data, begin, state.pos)))
         pos = state.pos
         if pos == begin {
-            pos += 1
+            if pos == src.len {
+                break
+            }
+            let _cp = stringPoint(src, &mut pos)
         }
     }
     return if sequenceLength(vm, list) > 0 {
@@ -415,6 +422,70 @@ func globalMatches(st: &mut ScriptState, rx: Value, input: Value) -> Value {
     }
 }
 
+func capture(vm: &mut Runtime, input: Value, state: &RxState, group: usize) -> Value {
+    let lo = state.marks[group * 2]
+    let hi = state.marks[group * 2 + 1]
+    if lo == 0 || hi < lo {
+        return Value.{  }
+    }
+    return joinSurrogates(vm, stringPart(input, lo as usize - 1, hi as usize - 1))
+}
+
+// Split consumes captures as fields. Keep its own cursor so the caller's
+// lastIndex survives, including when the separator has the global flag.
+func regexSplit(st: &mut ScriptState, input: Value, rx: Value, limit: usize) -> Value {
+    let vm = &mut st.vm
+    let list = allocObject(vm, JArray, 0)
+    if limit == 0 {
+        return list
+    }
+    let pattern = rawValue(vm, regexUnits(vm, rx, rx))
+    if pattern.len > 512 {
+        return jsFail(vm)
+    }
+    var p = RxProgram.{ pattern: pattern, flags: rx.status }
+    let _entry = rxBranch(&mut p, 0)
+    if p.bad || p.pos != pattern.len {
+        return jsFail(vm)
+    }
+    let units = regexUnits(vm, rx, input)
+    let src = rawValue(vm, units)
+    var state: RxState
+    if src.len == 0 {
+        if !rxFind(st, &p, src, 0, &mut state) {
+            jsPush(vm, list, input)
+        }
+        return list
+    }
+    var start: usize
+    var cursor: usize
+    while cursor < src.len && !vm.failed && rxFind(st, &p, src, cursor, &mut state) {
+        let begin = state.marks[0] as usize - 1
+        if begin == src.len {
+            break
+        }
+        if state.pos == start {
+            // A zero-width match on the previous boundary yields no field.
+            let _cp = stringPoint(src, &mut cursor)
+            continue
+        }
+        jsPush(vm, list, joinSurrogates(vm, stringPart(units, start, begin)))
+        if sequenceLength(vm, list) == limit {
+            return list
+        }
+        for i in 0..p.groups {
+            jsPush(vm, list, capture(vm, units, &state, i + 1))
+            if sequenceLength(vm, list) == limit {
+                return list
+            }
+        }
+        start = state.pos
+        cursor = start
+    }
+    jsPush(vm, list, joinSurrogates(vm, stringPart(units, start, src.len)))
+    return list
+}
+
 func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Value {
     let vm = &mut st.vm
     let data = if input.kind == JString {
@@ -422,10 +493,11 @@ func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Val
     } else {
         jsString(vm, jsText(vm, input))
     }
-    let src = rawValue(vm, data)
-    let pattern = rawValue(vm, rx)
+    let units = regexUnits(vm, rx, data)
+    let src = rawValue(vm, units)
+    let pattern = rawValue(vm, regexUnits(vm, rx, rx))
     var state: RxState
-    var p = RxProgram.{ pattern: pattern, ignoreCase: rx.status != 0 }
+    var p = RxProgram.{ pattern: pattern, flags: rx.status }
     var start: usize
     var fields: Value
     var key: Value
@@ -434,11 +506,19 @@ func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Val
         key = jsString(vm, b"lastIndex")
         let prev = readMember(vm, fields.n as usize, key)
         if prev.kind == JNumber && prev.n > 0 {
-            start = prev.n as usize
+            start = stringPosition(src, prev.n as usize).offset
+            if start == src.len && prev.n as usize > stringUnits(src) {
+                putMember(vm, fields.n as usize, key, num(0))
+                return if test {
+                    boolean(false)
+                } else {
+                    Value.{ kind: JNull }
+                }
+            }
         }
     }
     if test && !rx.globalMatch && pattern.len <= 4096 && (pattern.as_str().starts_with("[\\u") || pattern.as_str().starts_with("(?:[\\u")) {
-        let found = unicodeClassTest(st, pattern, src)
+        let found = unicodeClassTest(st, pattern, rawValue(vm, data))
         if found.is_some() {
             return boolean(found.val)
         }
@@ -450,7 +530,7 @@ func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Val
     let hit = !p.bad && p.pos == pattern.len && rxFind(st, &p, src, start, &mut state)
     if rx.globalMatch {
         putMember(vm, fields.n as usize, key, num(if hit {
-            state.pos as i32
+            stringUnits(src[..state.pos]) as i32
         } else {
             0i32
         }))
@@ -463,16 +543,10 @@ func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Val
     }
     let list = allocObject(vm, JArray, 0)
     for i in 0..p.groups + 1 {
-        let lo = state.marks[i * 2]
-        let hi = state.marks[i * 2 + 1]
-        if lo == 0 || hi < lo {
-            jsPush(vm, list, Value.{  })
-        } else {
-            jsPush(vm, list, Value.{ kind: JString, n: data.n + lo as i32 - 1, size: (hi - lo) as usize })
-        }
+        jsPush(vm, list, capture(vm, units, &state, i))
     }
     let index = jsString(vm, b"index")
-    putMember(vm, list.n as usize, index, num(state.marks[0] as i32 - 1))
+    putMember(vm, list.n as usize, index, num(stringUnits(src[..state.marks[0] as usize - 1]) as i32))
     let name = jsString(vm, b"input")
     putMember(vm, list.n as usize, name, data)
     return list

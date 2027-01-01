@@ -21,6 +21,10 @@ func run(name: str, args: []str, input: []u8, want: str) -> bool uses /proc:exec
     var n: usize
     let status = proc.run(bin, args, input, output[..], &mut n, 90000)
     if status.err != 0 || status.val != 0 || !str.contains(output[..n].as_str(), want) {
+        // Preserve the last completed checkpoint without dumping agent replies.
+        if name == "journey" && n > 0 && n <= output.len {
+            eprintln("{}", output[..n].as_str())
+        }
         eprintln("{} failed (error {}, exit {}, {} bytes, expected {})", name, status.err, status.val, n, want)
         return false
     }
@@ -315,8 +319,61 @@ func checkPagination(file: str) -> bool uses /fs:ro, /io/stdout:wo {
     return first == 0 && second > 2000 && idle > 6000
 }
 
+// Keep every suite in its own process so captures and child handles are
+// released before starting the next group. Pages only run in meo-origin.
+func allSuites() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let suites = ["--fonts", "--tasks", "--agents", "--hosted", "--bundles", "", "--browse", "--web"]
+    let extra = os.argc() - 2
+    if extra > 4 || extra % 2 != 0 {
+        return 2
+    }
+    let bin = if os.windows() {
+        ".\\e2e.exe"
+    } else {
+        "./e2e"
+    }
+    var failures: usize
+    for i in 0..suites.len {
+        let suite = suites[i]
+        var args = [suite, "", "", "", ""]
+        var count = if suite == "" {
+            0usize
+        } else {
+            1usize
+        }
+        if suite == "--tasks" || suite == "--agents" || suite == "--hosted" || suite == "--browse" || suite == "--web" {
+            for j in 0..extra {
+                args[1 + j] = os.argv(2 + j)
+            }
+            count += extra
+        }
+        println("Running e2e {}", suite)
+        let result = proc.spawn(bin, args[..count])
+        if result.err != 0 || result.val != 0 {
+            eprintln("e2e {} failed (error {}, exit {})", suite, result.err, result.val)
+            failures += 1
+        }
+    }
+    println("suites={} passed={} failed={}", suites.len, suites.len - failures, failures)
+    return if failures == 0 {
+        0i32
+    } else {
+        1i32
+    }
+}
+
 func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if os.argc() > 1 {
+        if os.argv(1) == "--all" {
+            return allSuites()
+        }
+        if os.argv(1) == "--fonts" {
+            return if checkFonts() {
+                0i32
+            } else {
+                1i32
+            }
+        }
         if os.argv(1) == "--bundles" && os.argc() == 2 {
             let args = ["--beside", "--bundles"]
             guard run("identity", args[..], b"", "MEO production bundles passed vue3.png") && checkPagination("react.png") && checkPagination("vue.png") && checkPagination("vue3.png") else {
@@ -337,7 +394,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--web" {
             return web()
         }
-        eprintln("usage: e2e [--tasks|--agents|--bundles|--hosted|--web|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

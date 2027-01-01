@@ -285,6 +285,23 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     if key == "type" && text.Equal(NodeTag(doc, idx), b"input") {
         return jsString(vm, GetAttr(doc, idx, b"type") ?? b"text")
     }
+    if (key == "type" || key == "multiple") && text.Equal(NodeTag(doc, idx), b"select") {
+        let multiple = GetAttr(doc, idx, b"multiple").is_some()
+        if key == "multiple" {
+            return boolean(multiple)
+        }
+        return jsString(vm, if multiple {
+            b"select-multiple"
+        } else {
+            b"select-one"
+        })
+    }
+    if key == "type" && text.Equal(NodeTag(doc, idx), b"textarea") {
+        return jsString(vm, b"textarea")
+    }
+    if key == "type" && text.Equal(NodeTag(doc, idx), b"button") {
+        return jsString(vm, GetAttr(doc, idx, b"type") ?? b"submit")
+    }
     if (key == "value" || key == "selectedIndex" || key == "options" || key == "length") && selectControl(doc, idx) {
         return selectProperty(vm, doc, idx, key)
     }
@@ -650,7 +667,7 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
     } else if name == "media" && (text.Equal(NodeTag(doc, obj.n), b"link") || text.Equal(NodeTag(doc, obj.n), b"style")) {
         ok = SetAttr(doc, obj.n, b"media", val)
     } else if name == "textContent" || name == "innerText" || (name == "text" && text.Equal(NodeTag(doc, obj.n), b"option")) || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
-        ok = SetNodeText(doc, obj.n, val)
+        ok = replaceDomText(vm, doc, obj.n, val)
     } else if name == "value" && text.Equal(NodeTag(doc, obj.n), b"textarea") {
         // The accessibility tree reads the value attribute. Layout and
         // page text use the text node, as they do for a user edit.
@@ -703,31 +720,130 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
 }
 
 func classCall(vm: &mut Runtime, doc: &mut Document, idx: i32, method: str, args: []Value) -> Value {
+    let classes = GetAttr(doc, idx, b"class") ?? b""
+    if method == "toString" {
+        return jsString(vm, classes)
+    }
+    if method == "add" || method == "remove" {
+        return changeClassList(vm, doc, idx, classes, args, method == "add")
+    }
     if args.len == 0 {
         return jsFail(vm)
     }
     let token = jsText(vm, args[0])
-    if token.len == 0 || text.FindByte(token, 32).is_some() {
-        return jsFail(vm)
-    }
-    let classes = GetAttr(doc, idx, b"class") ?? b""
-    let has = hasClass(classes, token)
     if method == "contains" {
-        return boolean(has)
+        return boolean(hasClass(classes, token))
     }
-    if method != "add" && method != "remove" && method != "toggle" {
+    if !validClass(token) {
         return jsFail(vm)
     }
-    let want = method == "add" || (method == "toggle" && (if args.len > 1 {
+    let has = hasClass(classes, token)
+    if method == "replace" && args.len >= 2 {
+        let next = jsText(vm, args[1])
+        if !validClass(next) {
+            return jsFail(vm)
+        }
+        if !has || text.Equal(token, next) {
+            return boolean(has)
+        }
+        var out: [4096]u8
+        var n: usize
+        var i = skipSpaces(classes, 0)
+        while i < classes.len {
+            let begin = i
+            while i < classes.len && !isWs(classes[i]) {
+                i += 1
+            }
+            let existing = classes[begin..i]
+            let item = if text.Equal(existing, token) {
+                next
+            } else {
+                existing
+            }
+            if !addUniqueClass(out[..], &mut n, item) {
+                return jsFail(vm)
+            }
+            i = skipSpaces(classes, i)
+        }
+        if !changeAttr(doc, idx, "class", out[..n], false) {
+            return jsFail(vm)
+        }
+        return boolean(true)
+    }
+    if method != "toggle" {
+        return jsFail(vm)
+    }
+    let want = if args.len > 1 {
         truth(args[1])
     } else {
         !has
     }
-    ))
     if has != want && !setClassToken(doc, idx, token, want) {
         return jsFail(vm)
     }
     return boolean(want)
+}
+
+func validClass(token: []u8) -> bool {
+    for i in 0..token.len {
+        if isWs(token[i]) {
+            return false
+        }
+    }
+    return token.len != 0
+}
+
+func addUniqueClass(mut out: []mut u8, n: &mut usize, item: []u8) -> bool {
+    if hasClass(out[..* n], item) {
+        return true
+    }
+    if *n + item.len + 1 > out.len {
+        return false
+    }
+    if *n > 0 {
+        out[*n] = 32
+        * n += 1
+    }
+    * n = text.Put(out, *n, item)
+    return true
+}
+
+// Validate every argument before updating the attribute. An invalid
+// trailing token must leave the previous value intact.
+func changeClassList(vm: &mut Runtime, doc: &mut Document, idx: i32, classes: []u8, args: []Value, add: bool) -> Value {
+    var requested: [4096]u8
+    var count: usize
+    for i in 0..args.len {
+        let token = jsText(vm, args[i])
+        if !validClass(token) || !addUniqueClass(requested[..], &mut count, token) {
+            return jsFail(vm)
+        }
+    }
+    var out: [4096]u8
+    var n: usize
+    var i = skipSpaces(classes, 0)
+    while i < classes.len {
+        let start = i
+        while i < classes.len && !isWs(classes[i]) {
+            i += 1
+        }
+        let token = classes[start..i]
+        if (add || !hasClass(requested[..count], token)) && !addUniqueClass(out[..], &mut n, token) {
+            return jsFail(vm)
+        }
+        i = skipSpaces(classes, i)
+    }
+    if add {
+        for j in 0..args.len {
+            if !addUniqueClass(out[..], &mut n, jsText(vm, args[j])) {
+                return jsFail(vm)
+            }
+        }
+    }
+    if !text.Equal(classes, out[..n]) && !changeAttr(doc, idx, "class", out[..n], false) {
+        return jsFail(vm)
+    }
+    return Value.{  }
 }
 
 func setClassToken(doc: &mut Document, idx: i32, token: []u8, want: bool) -> bool {

@@ -65,17 +65,8 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Date" && method == "UTC" {
         return epoch(vm, args, true)
     }
-    if method == "fromCodePoint" {
-        var bytes: [128]u8
-        var count: usize
-        for i in 0..args.len {
-            let n = encodeScalar(args[i].n, bytes[count..])
-            if n == 0 {
-                return jsFail(vm)
-            }
-            count += n
-        }
-        return jsString(vm, bytes[..count])
+    if method == "fromCodePoint" || method == "fromCharCode" {
+        return fromStringCodes(vm, args, method == "fromCharCode")
     }
     if method == "raw" && first.kind == JArray {
         var result = jsString(vm, b"")
@@ -478,6 +469,13 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             var empty: [0]Value
             return arrayCall(st, doc, result, "reverse", empty[..])
         }
+        if first.kind == JString {
+            stringItems(vm, first, result, false)
+            if args.len > 1 && args[1].kind == JFunction {
+                return arrayCall(st, doc, result, "map", args[1..])
+            }
+            return result
+        }
         for i in 0..sequenceLength(vm, first) {
             let item = jsGet(st, doc, first, num(i as i32))
             jsPush(vm, result, item)
@@ -750,19 +748,6 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             vm.seed = seed
             return realNumber(vm, seed as f64 / 4294967296.0)
         }
-        if api == "String" && method == "fromCharCode" {
-            var buf: [48]u8
-            var size: usize
-            for i in 0..args.len {
-                let n = args[i].n as u32
-                if n > 255 || size >= buf.len {
-                    return jsFail(vm)
-                }
-                buf[size] = n as u8
-                size += 1
-            }
-            return jsString(vm, buf[..size])
-        }
         if method == "call" && api == "propertyIsEnumerable" && args.len >= 2 {
             if !objectLike(first) {
                 return boolean(false)
@@ -783,6 +768,15 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             if isDate(vm, first) {
                 return jsString(vm, b"[object Date]")
             }
+            if first.kind == JNative {
+                let name = rawValue(vm, first).as_str()
+                if name == "Math" || name == "JSON" || name == "Intl" || name == "Reflect" {
+                    return joinStrings(vm, joinStrings(vm, jsString(vm, b"[object "), jsString(vm, name.bytes())), jsString(vm, b"]"))
+                }
+                if name != "location" && name != "history" && name != "console" && name != "prototype" {
+                    return jsString(vm, b"[object Function]")
+                }
+            }
             let tagKind = if first.kind == JObject && vm.objects[first.n as usize].boxed {
                 vm.objects[first.n as usize].bound.kind
             } else {
@@ -790,6 +784,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             }
             return jsString(vm, match tagKind {
                 JFunction => b"[object Function]",
+                JBound => b"[object Function]",
                 JFraction => b"[object Number]",
                 JArray => b"[object Array]",
                 JString => b"[object String]",
@@ -885,6 +880,9 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return classCall(vm, doc, receiver.n, method, args)
     }
     if receiver.kind == JString {
+        if method == "split" && first.kind == JRegex {
+            return regexSplit(st, receiver, first, splitLimit(vm, args))
+        }
         if method == "search" || method == "match" {
             var rx = if first.kind == JRegex {
                 first
@@ -910,15 +908,20 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
                 num(-1)
             }
         }
-        if (method == "replace" || method == "replaceAll") && args.len >= 2 {
-            var pattern = args[0]
+        if method == "replace" || method == "replaceAll" {
+            var pattern = first
             if method == "replaceAll" {
                 if pattern.kind == JRegex && !pattern.globalMatch {
                     return jsFail(vm)
                 }
                 pattern.globalMatch = true
             }
-            return replaceString(st, doc, receiver, pattern, args[1])
+            let replacement = if args.len > 1 {
+                args[1]
+            } else {
+                Value.{  }
+            }
+            return replaceString(st, doc, receiver, pattern, replacement)
         }
         return stringCall(vm, receiver, method, args)
     }
@@ -975,6 +978,9 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         }
         if method == "call" && first.kind == JObject && borrowedMethod(api) {
             return borrowedArray(st, doc, first, api, args[1..])
+        }
+        if method == "call" && first.kind == JString && api == "split" {
+            return nativeCall(st, doc, first, api, args[1..])
         }
         if method == "call" && first.kind == JString && (api == "trim" || api == "slice" || api == "charAt" || api == "charCodeAt" || api == "indexOf" || api == "toLowerCase" || api == "toUpperCase") {
             return stringCall(vm, first, api, args[1..])

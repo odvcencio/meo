@@ -1,0 +1,150 @@
+pkg meo.engine
+
+import std.time
+
+// The supervisor supplies a coarse wall-clock sample at navigation.
+// Date has UTC civil time and no access to the host timezone or clock.
+func epoch(vm: &mut Runtime, parts: []Value, shortYear: bool) -> Value {
+    var field = [0i64, 0i64, 1i64, 0i64, 0i64, 0i64, 0i64]
+    for i in 0..parts.len {
+        if i >= 7 {
+            break
+        }
+        if parts[i].kind != JNumber {
+            return Value.{ kind: JNaN }
+        }
+        field[i] = parts[i].n as i64
+    }
+    var year = field[0]
+    if shortYear && year >= 0 && year < 100 {
+        year += 1900
+    }
+    let month = (field[1] % 12 + 12) % 12
+    year += (field[1] - month) / 12
+    let base = time.CivilDate.{ year: year, month: month + 1, day: 1 }
+    if !time.ValidDate(base) {
+        return Value.{ kind: JNaN }
+    }
+    let ms = (time.DaysFromCivil(base) + field[2] - 1) * 86400000 + field[3] * 3600000 + field[4] * 60000 + field[5] * 1000 + field[6]
+    if ms < -8640000000000000i64 || ms > 8640000000000000i64 {
+        return Value.{ kind: JNaN }
+    }
+    return realNumber(vm, ms as f64)
+}
+
+func isDate(vm: &Runtime, obj: Value) -> bool {
+    return obj.kind == JObject && vm.objects[obj.n as usize].date
+}
+
+func dateValue(vm: &mut Runtime, args: []Value) -> Value {
+    if args.len == 0 {
+        return realNumber(vm, vm.epochSeconds as f64 * 1000.0)
+    }
+    if args.len > 1 {
+        return epoch(vm, args, true)
+    }
+    let x = args[0]
+    if isDate(vm, x) {
+        return vm.objects[x.n as usize].bound
+    }
+    if isNumeric(x) && realValue(x) >= -8640000000000000.0 && realValue(x) <= 8640000000000000.0 {
+        return realNumber(vm, realValue(x) as i64 as f64)
+    }
+    if x.kind == JString {
+        let instant = time.ParseISO8601(rawValue(vm, x))
+        if instant.is_some() {
+            return realNumber(vm, (instant.val.seconds * 1000 + instant.val.nanos / 1000000) as f64)
+        }
+        let d = time.ParseISODate(rawValue(vm, x))
+        if d.is_some() {
+            return realNumber(vm, (time.DaysFromCivil(d.val) * 86400000) as f64)
+        }
+    }
+    if x.kind == JNull || x.kind == JBool {
+        return num(x.n)
+    }
+    return Value.{ kind: JNaN }
+}
+
+func dateCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Value {
+    let id = obj.n as usize
+    let stamp = vm.objects[id].bound
+    if !isNumeric(stamp) || method == "getTime" || method == "valueOf" {
+        return stamp
+    }
+    let ms = realValue(stamp) as i64
+    let rest = (ms % 86400000 + 86400000) % 86400000
+    let days = (ms - rest) / 86400000
+    let d = time.DateFromDays(days)
+    if d.is_none() {
+        return Value.{ kind: JNaN }
+    }
+    let date = d.val
+    if method == "getTimezoneOffset" {
+        return num(0)
+    }
+    if method == "getFullYear" || method == "getUTCFullYear" {
+        return num(date.year as i32)
+    }
+    if method == "getMonth" || method == "getUTCMonth" {
+        return num(date.month as i32 - 1)
+    }
+    if method == "getDate" || method == "getUTCDate" {
+        return num(date.day as i32)
+    }
+    if method == "getDay" || method == "getUTCDay" {
+        return num((((days + 4) % 7 + 7) % 7) as i32)
+    }
+    if method == "getHours" || method == "getUTCHours" {
+        return num((rest / 3600000) as i32)
+    }
+    if method == "getMinutes" || method == "getUTCMinutes" {
+        return num((rest / 60000 % 60) as i32)
+    }
+    if method == "getSeconds" || method == "getUTCSeconds" {
+        return num((rest / 1000 % 60) as i32)
+    }
+    if method == "getMilliseconds" || method == "getUTCMilliseconds" {
+        return num((rest % 1000) as i32)
+    }
+    var start = 7usize
+    if method == "setFullYear" || method == "setUTCFullYear" {
+        start = 0
+    }
+    if method == "setMonth" || method == "setUTCMonth" {
+        start = 1
+    }
+    if method == "setDate" || method == "setUTCDate" {
+        start = 2
+    }
+    if method == "setHours" || method == "setUTCHours" {
+        start = 3
+    }
+    if method == "setMinutes" || method == "setUTCMinutes" {
+        start = 4
+    }
+    if method == "setSeconds" || method == "setUTCSeconds" {
+        start = 5
+    }
+    if method == "setMilliseconds" || method == "setUTCMilliseconds" {
+        start = 6
+    }
+    if start < 7 && args.len > 0 {
+        var fields = [num(date.year as i32), num(date.month as i32 - 1), num(date.day as i32), num((rest / 3600000) as i32), num((rest / 60000 % 60) as i32), num((rest / 1000 % 60) as i32), num((rest % 1000) as i32)]
+        let end = if start < 3 {
+            3usize
+        } else {
+            7usize
+        }
+        for i in start..end {
+            if i - start >= args.len {
+                break
+            }
+            fields[i] = args[i - start]
+        }
+        let result = epoch(vm, fields[..], false)
+        vm.objects[id].bound = result
+        return result
+    }
+    return jsFail(vm)
+}

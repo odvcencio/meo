@@ -20,10 +20,20 @@ func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
     }
 }
 
+var editor: engine.Editor
+
+var screen: engine.Document
+
 func rebuild(doc: &mut engine.Document, ax: &mut engine.AXGraph, vw: i32) {
     engine.ApplyStylesAt(doc, vw)
     let _h = engine.Layout(doc, vw)
-    engine.BuildAXGraph(doc, ax)
+    editor.active = engine.displayEditor(&mut editor, &script.vm, doc, &mut screen, runtimeSource[..runtimeSize], vw)
+    if editor.active {
+        let _stage = engine.Layout(&mut screen, vw)
+        engine.BuildAXGraph(&screen, ax)
+    } else {
+        engine.BuildAXGraph(doc, ax)
+    }
 }
 
 func focus(doc: &mut engine.Document, target: i32) {
@@ -39,27 +49,6 @@ func focused(doc: &engine.Document) -> i32 {
         }
     }
     return -1i32
-}
-
-func editInput(doc: &mut engine.Document, idx: i32, key: u8) -> bool {
-    if idx < 0i32 || !text.Equal(engine.NodeTag(doc, idx), b"input") {
-        return false
-    }
-    let prev = engine.GetAttr(doc, idx, b"value") ?? b""
-    if key == 8u8 && prev.len > 0 {
-        var end = prev.len - 1
-        while end > 0 && (prev[end] & 192u8) == 128u8 {
-            end -= 1
-        }
-        return engine.SetAttr(doc, idx, b"value", prev[0..end])
-    }
-    var buf: [2048]u8
-    if key < 32u8 || key > 126u8 || prev.len >= buf.len {
-        return false
-    }
-    let n = text.Put(buf[..], 0, prev)
-    buf[n] = key
-    return engine.SetAttr(doc, idx, b"value", buf[0..n + 1])
 }
 
 func clampScroll(y: i32, height: i32, vh: i32) -> i32 {
@@ -87,6 +76,11 @@ var objectPool: [engine.RendererObjects]engine.JsObject
 var script: engine.ScriptState
 
 func resetScript() {
+    editor.active = false
+    editor.fileLen = 0
+    editor.focus = 0
+    editor.view.valid = false
+    editor.view.fileCount = 0
     engine.InitScript(&mut script)
     script.vm.arena = strings[..]
     script.vm.code = syntaxPool[..]
@@ -94,9 +88,14 @@ func resetScript() {
     script.vm.objects = objectPool[..]
     objectPool[1] = engine.JsObject.{  }
     script.vm.cellSource = true
+    script.vm.editorEnabled = runtimeSize > 0
 }
 
 var ps: engine.PaintState
+
+var runtimeSource: [131072]u8
+
+var runtimeSize: usize
 
 var load: engine.PageLoad
 
@@ -176,6 +175,11 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             sendResp(protocol.OP_RESP_OK, b"loaded")
             continue
         }
+        if hdr.op == protocol.OP_PREVIEW_RUNTIME && pay.len > 0 && pay.len <= runtimeSource.len {
+            runtimeSize = text.Put(runtimeSource[..], 0, pay)
+            sendResp(protocol.OP_RESP_OK, b"")
+            continue
+        }
         if hdr.op == protocol.OP_RESOURCE && load.pending != 0 {
             let size = engine.Advance(&mut load, &mut doc, &mut script, pay, hdr.flags == 1, tx[..])
             if size == 0 {
@@ -198,13 +202,21 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 ps.scroll = 0i32
                 resetScript()
                 var start = 8usize
-                if hdr.flags == 2 || hdr.flags == 3 {
-                    let base = protocol.ReadField(pay, 8, &mut start)
+                if hdr.flags == 2 || hdr.flags == 3 || hdr.flags == 4 {
+                    if hdr.flags == 4 {
+                        if pay.len < 12 {
+                            sendResp(protocol.OP_RESP_ERR, b"missing time")
+                            continue
+                        }
+                        script.vm.epochSeconds = protocol.GetU32Le(pay, 8)
+                        start = 12
+                    }
+                    let base = protocol.ReadField(pay, start, &mut start)
                     if base.is_none() || base.val.len > load.base.len {
                         sendResp(protocol.OP_RESP_ERR, b"invalid page base")
                         continue
                     }
-                    if hdr.flags == 3 {
+                    if hdr.flags == 3 || hdr.flags == 4 {
                         let local = protocol.ReadField(pay, start, &mut start)
                         let session = protocol.ReadField(pay, start, &mut start)
                         if local.is_none() || session.is_none() || !script.vm.stores[0].Load(local.val) || !script.vm.stores[1].Load(session.val) {
@@ -218,7 +230,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 }
                 load.viewport = vw
                 engine.ParseHtml(&mut doc, pay[start..])
-                if hdr.flags == 1 || hdr.flags == 2 || hdr.flags == 3 {
+                if hdr.flags == 1 || hdr.flags == 2 || hdr.flags == 3 || hdr.flags == 4 {
                     let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
                     if size == 0 {
                         rebuild(&mut doc, &mut ax, vw)
@@ -241,7 +253,12 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 rebuild(&mut doc, &mut ax, vw)
             }
         }
-        let height = doc.nodes[0].lh
+        let visible = if editor.active {
+            &screen
+        } else {
+            &doc
+        }
+        let height = visible.nodes[0].lh
         ps.scroll = clampScroll(ps.scroll, height, vh)
         script.vm.viewport = vw
         script.vm.scrollY = ps.scroll
@@ -279,7 +296,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_QUERY_MARKDOWN {
-            let n = engine.ExtractMarkdown(&doc, tx[..])
+            let n = engine.ExtractMarkdown(visible, tx[..])
             sendResp(protocol.OP_RESP_OK, tx[0..n])
             continue
         }
@@ -289,7 +306,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_RENDER {
-            let dn = engine.Paint(&doc, vw, vh, &mut ps, tx[..])
+            let dn = engine.Paint(visible, vw, vh, &mut ps, tx[..])
             if dn == 0 {
                 sendResp(protocol.OP_RESP_ERR, b"paint overflow")
             } else if hdr.flags == 0u8 && hasShm && dn <= shm.val.size {
@@ -322,12 +339,12 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 let hit = engine.HitTest(&ax, protocol.GetI32Le(pay, 0), protocol.GetI32Le(pay, 4) + ps.scroll)
                 target = engine.FindDomByRef(&ax, hit)
             } else if hdr.op == protocol.OP_KEY && pay.len == 1 {
-                target = focused(&doc)
+                target = focused(visible)
                 if pay[0] == 9u8 {
                     target = engine.FindDomByRef(&ax, engine.FocusNext(&ax))
                     activate = false
-                } else if pay[0] != 13u8 {
-                    if !editInput(&mut doc, target, pay[0]) {
+                } else if pay[0] != 13u8 && (!editor.active || target < 0 || target as usize < editor.first) {
+                    if !engine.editField(&mut doc, target, pay[0]) {
                         sendResp(protocol.OP_RESP_ERR, b"no editable focus")
                         continue
                     }
@@ -336,10 +353,30 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             } else if (hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE) && pay.len >= 4 {
                 target = engine.FindDomByRef(&ax, protocol.GetU32Le(pay, 0))
             }
-            if target < 0i32 || doc.nodes[target as usize].disabled {
+            if target < 0i32 || target as usize >= visible.node_count || visible.nodes[target as usize].disabled {
                 sendResp(protocol.OP_RESP_ERR, b"unavailable control")
                 continue
             }
+            let previous = focused(&doc)
+            if !builtin && previous > 0 && previous != target {
+                engine.fieldEvent(&mut script, &mut doc, previous, "blur")
+            }
+            if editor.active && target as usize >= editor.first {
+                focus(&mut doc, -1)
+                if !engine.editorAction(&mut editor, &screen, &mut script, &mut doc, runtimeSource[..runtimeSize], target, hdr.op, pay, ps.scroll) {
+                    sendResp(protocol.OP_RESP_ERR, b"unavailable editor control")
+                    continue
+                }
+                let n = engine.jsRequest(&mut script, &mut doc, tx[..])
+                if n > 0 {
+                    load.pending = tx[0]
+                } else {
+                    rebuild(&mut doc, &mut ax, vw)
+                }
+                sendResp(protocol.OP_RESP_OK, tx[..n])
+                continue
+            }
+            editor.focus = 0
             if hdr.op == protocol.OP_ACT_TYPE {
                 if !text.Equal(engine.NodeTag(&doc, target), b"input") || pay.len > 2052 || !engine.SetAttr(&mut doc, target, b"value", pay[4..pay.len]) {
                     sendResp(protocol.OP_RESP_ERR, b"not editable")
@@ -357,6 +394,9 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             }
             if !builtin && (activate || hdr.op == protocol.OP_ACT_TYPE || (hdr.op == protocol.OP_KEY && pay[0] != 9)) {
                 ok = engine.Dispatch(&mut script, &mut doc, target, activate) && ok
+                if hdr.op == protocol.OP_KEY && pay[0] == 13 {
+                    engine.fieldEvent(&mut script, &mut doc, target, "keyup")
+                }
             }
             // A router may prevent the link default and assign location.href.
             // Return only a same-origin GET for the supervisor to check again.

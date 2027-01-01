@@ -1,0 +1,40 @@
+pkg meo.protocol
+
+import std.text
+
+// A grant is directional and grants data access only. Do not turn the
+// API host into an allowed destination for documents or scripts.
+func corsOrigin(value: []u8) -> bool {
+    if value.len > 272 || !value.as_str().starts_with("https://") || !ClientOrigin(value, value) {
+        return false
+    }
+    for i in 8..value.len {
+        let c = value[i]
+        if c != 45 && c != 46 && c != 58 && !(c >= 48 && c <= 57) && !(c >= 97 && c <= 122) {
+            return false
+        }
+    }
+    return true
+}
+
+func corsPair(source: []u8, target: []u8) -> bool {
+    return corsOrigin(source) && corsOrigin(target) && !ClientOrigin(source, target)
+}
+
+func corsAllowed(source: []u8, target: []u8, page: []u8, url: []u8) -> bool {
+    return corsPair(source, target) && ClientOrigin(source, page) && ClientOrigin(target, url)
+}
+
+// The supervisor supplies the Origin. No free-form header names or
+// values cross the cell boundary. Only two simple POST types and GET.
+func corsFields(data: []u8, offset: &mut usize) -> ?[]u8 {
+    let origin = ReadField(data, 0, offset)
+    if origin.is_none() || !corsOrigin(origin.val) || *offset >= data.len {
+        return none
+    }
+    let mode = data[*offset]
+    if mode > 2 || data.len - *offset > 2049 || (mode == 0 && data.len - *offset != 1) {
+        return none
+    }
+    return origin
+}

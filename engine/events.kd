@@ -458,3 +458,22 @@ func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
     }
     return true
 }
+
+// Editors often commit a pending change on blur or Enter. Dispatch only
+// to a connected, non-private input with an actual registered listener.
+func fieldEvent(st: &mut ScriptState, doc: &mut Document, id: i32, event: str) {
+    if id <= 0 || id as usize >= doc.node_count || !connected(doc, id) || doc.nodes[id as usize].privateInput || NodeTag(doc, id).as_str() != "input" {
+        return
+    }
+    for i in 0..st.vm.listenerCount {
+        let h = st.vm.listeners[i]
+        if h.node == id && rawValue(&st.vm, h.event).as_str() == event {
+            st.steps = 0
+            st.aborted = false
+            st.vm.userActivation = false
+            let _handled = fireEvent(st, doc, id, event)
+            drainJs(st, doc)
+            return
+        }
+    }
+}

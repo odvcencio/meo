@@ -39,6 +39,7 @@ const (
     OP_NET_DECODE: u8 = 23u8
     OP_NET_INIT: u8 = 17u8
     OP_SCRIPT_STATS: u8 = 27
+    OP_PREVIEW_RUNTIME: u8 = 28
     OP_FRAGMENT: u8 = 25u8
     OP_RESP_OK: u8 = 128u8
     OP_RESP_ERR: u8 = 129u8

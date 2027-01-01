@@ -104,6 +104,13 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             let cert = certOpt.val
             var resp: netbroker.FetchResponse
             transport.resource = hdr.flags >> 1u8
+            if transport.resource == protocol.CORS_DATA {
+                if cert.len != 0 || policy.allow_local {
+                    sendResp(protocol.OP_RESP_ERR, b"credentialed or local CORS refused")
+                    continue
+                }
+                policy.max_body_bytes = protocol.CORS_BYTES
+            }
             if transport.resource == protocol.SCRIPT {
                 policy.max_body_bytes = protocol.SCRIPT_BYTES
             }

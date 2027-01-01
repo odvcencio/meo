@@ -1,0 +1,231 @@
+// Bounded multiline text input. Navigation uses UTF-8 scalar boundaries,
+// including pointer placement, backspace, and vertical movement.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+func rowStart(src: []u8, pos: usize) -> usize {
+    var i = pos
+    while i > 0 && src[i - 1] != 10 {
+        i -= 1
+    }
+    return i
+}
+
+func rowEnd(src: []u8, pos: usize) -> usize {
+    return pos + (text.FindByte(src[pos..], 10) ?? (src.len - pos))
+}
+
+func prevColumn(src: []u8, pos: usize) -> usize {
+    var i = pos
+    if i > 0 {
+        i -= 1
+    }
+    while i > 0 && (src[i] & 192u8) == 128u8 {
+        i -= 1
+    }
+    return i
+}
+
+func cursorRow(src: []u8, pos: usize) -> usize {
+    var line: usize
+    for i in 0..pos {
+        if src[i] == 10 {
+            line += 1
+        }
+    }
+    return line
+}
+
+func firstRow(src: []u8, pos: usize) -> usize {
+    let line = cursorRow(src, pos)
+    return if line > 14 {
+        line - 14
+    } else {
+        0usize
+    }
+}
+
+func pointCursor(src: []u8, pos: usize, x: i32, y: i32) -> usize {
+    var start: usize
+    let offset = if y > 10 {
+        ((y - 10) / 22) as usize
+    } else {
+        0usize
+    }
+    let row = firstRow(src, pos) + offset
+    for i in 0..row {
+        let end = rowEnd(src, start)
+        if end >= src.len {
+            return src.len
+        }
+        start = end + 1
+    }
+    return start + protocol.Fit(src[start..rowEnd(src, start)], x - 49, 1, false)
+}
+
+func editKey(e: &mut Editor, key: u8) -> bool {
+    let entry = &mut e.past[e.selected]
+    let src = entry.bytes[..entry.size]
+    let pos = entry.cursor
+    if key == 1 {
+        entry.cursor = prevColumn(src, pos)
+        return false
+    }
+    if key == 2 {
+        if pos < src.len {
+            let _next = protocol.ReadChar(src, &mut entry.cursor)
+        }
+        return false
+    }
+    if key == 3 || key == 4 {
+        let start = rowStart(src, pos)
+        let end = rowEnd(src, pos)
+        if (key == 3 && start == 0) || (key == 4 && end == src.len) {
+            return false
+        }
+        let dest = if key == 3 {
+            rowStart(src, start - 1)
+        } else {
+            end + 1
+        }
+        entry.cursor = dest + protocol.Fit(src[dest..rowEnd(src, dest)], protocol.Measure(src[start..pos], 1, false), 1, false)
+        return false
+    }
+    if key == 5 {
+        entry.cursor = rowStart(src, pos)
+        return false
+    }
+    if key == 6 {
+        entry.cursor = rowEnd(src, pos)
+        return false
+    }
+    var buf: [8192]u8
+    if key == 8 {
+        if pos == 0 {
+            return false
+        }
+        let start = prevColumn(src, pos)
+        let used = text.Put(buf[..], 0, src[..start])
+        let end = text.Put(buf[..], used, src[pos..])
+        history(e, buf[..end], used)
+        return true
+    }
+    if src.len == buf.len || (key != 13 && (key < 32 || key > 126)) {
+        return false
+    }
+    let start = text.Put(buf[..], 0, src[..pos])
+    buf[start] = if key == 13 {
+        10u8
+    } else {
+        key
+    }
+    let end = text.Put(buf[..], start + 1, src[pos..])
+    history(e, buf[..end], start + 1)
+    return true
+}
+
+func editorAction(e: &mut Editor, screen: &Document, st: &mut ScriptState, doc: &mut Document, runtime: []u8, target: i32, op: u8, pay: []u8, scroll: i32) -> bool {
+    let key = if op == protocol.OP_KEY && pay.len == 1 {
+        pay[0]
+    } else {
+        0u8
+    }
+    let typed = op == protocol.OP_ACT_TYPE
+    let click = op == protocol.OP_ACT_CLICK || op == protocol.OP_POINTER
+    if typed && (pay.len < 4 || pay.len > 2052) {
+        return false
+    }
+    if target == e.source || target == e.undo || target == e.redo || target == e.run {
+        e.focus = 1
+        let old = e.selected
+        if target == e.source && key != 26 && key != 25 {
+            if typed {
+                history(e, pay[4..], pay.len - 4)
+            } else if click || key == 9 {
+                if op == protocol.OP_POINTER {
+                    let field = &screen.nodes[target as usize]
+                    let r = &mut e.past[old]
+                    r.cursor = pointCursor(r.bytes[..r.size], r.cursor, protocol.GetI32Le(pay, 0) - field.lx, protocol.GetI32Le(pay, 4) + scroll - field.ly)
+                }
+                return true
+            } else if !editKey(e, key) {
+                return true
+            }
+        } else if typed {
+            return false
+        } else if target == e.undo || key == 26 {
+            if e.selected == 0 {
+                return true
+            }
+            e.selected -= 1
+        } else if target == e.redo || key == 25 {
+            if e.selected >= e.last {
+                return true
+            }
+            e.selected += 1
+        }
+        let r = &e.past[e.selected]
+        let source = r.bytes[..r.size]
+        if !editorChange(st, doc, source) {
+            e.selected = old
+            return false
+        }
+        if e.file[..e.fileLen].as_str().ends_with(".vue") {
+            let _ready = openView(&mut e.view, runtime, e.file[..e.fileLen], r)
+        }
+        return true
+    }
+    let node = e.mapped[target as usize]
+    if node <= 0 || node as usize >= e.view.document.node_count || !e.view.valid {
+        return false
+    }
+    let child = &mut e.view.document
+    if child.nodes[node as usize].privateInput || child.nodes[node as usize].disabled {
+        return false
+    }
+    e.focus = 2
+    for i in 0..child.node_count {
+        child.nodes[i].focused = i == node as usize
+    }
+    if key == 9 {
+        return true
+    }
+    if typed || (!click && key != 13) {
+        if !text.Equal(NodeTag(child, node), b"input") {
+            return false
+        }
+        if typed {
+            if !SetAttr(child, node, b"value", pay[4..]) {
+                return false
+            }
+        } else if !editField(child, node, key) {
+            return false
+        }
+    }
+    return Dispatch(&mut e.view.js, child, node, click || key == 13)
+}
+
+func editField(doc: &mut Document, idx: i32, key: u8) -> bool {
+    if idx < 0i32 || !text.Equal(NodeTag(doc, idx), b"input") {
+        return false
+    }
+    let prev = GetAttr(doc, idx, b"value") ?? b""
+    if key == 8u8 && prev.len > 0 {
+        var end = prev.len - 1
+        while end > 0 && (prev[end] & 192u8) == 128u8 {
+            end -= 1
+        }
+        return SetAttr(doc, idx, b"value", prev[0..end])
+    }
+    var buf: [2048]u8
+    if key < 32u8 || key > 126u8 || prev.len >= buf.len {
+        return false
+    }
+    let n = text.Put(buf[..], 0, prev)
+    buf[n] = key
+    return SetAttr(doc, idx, b"value", buf[0..n + 1])
+}

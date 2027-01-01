@@ -45,6 +45,7 @@ const (
     JDataView: u8 = 33
     JInfinity: u8 = 34
     JNaN: u8 = 35
+    JXhr: u8 = 36
     JBad: u8 = 255
 )
 
@@ -56,6 +57,7 @@ struct Value {
 }
 
 struct Syntax {
+    labels: u32,
     usesArguments: bool,
     generator: bool,
     derived: bool,
@@ -82,6 +84,8 @@ struct Member {
 }
 
 struct JsObject {
+    date: bool,
+    boxed: bool,
     mediaQuery: bool,
     blockScope: bool,
     head: usize,
@@ -104,6 +108,11 @@ struct Listener {
 }
 
 struct Runtime {
+    epochSeconds: u32,
+    editorEnabled: bool,
+    previewSlot: i32,
+    outputNode: Value,
+    editor: Value,
     yielded: Value,
     builtins: usize,
     buckets: [8192]u32,
@@ -190,6 +199,11 @@ func initRuntime(vm: &mut Runtime) {
     vm.viewport = 960
     vm.scrollY = 0
     vm.measurements = 0
+    vm.epochSeconds = 0
+    vm.editorEnabled = false
+    vm.previewSlot = 0
+    vm.outputNode = Value.{  }
+    vm.editor = Value.{  }
     vm.cellSource = false
     vm.scriptBytes = 0
     vm.largest = 0
@@ -489,6 +503,9 @@ func putMember(vm: &mut Runtime, obj: usize, key: Value, value: Value) {
         }
     }
     vm.props[i].value = value
+    if vm.editorEnabled && value.kind == JElement && key.kind == JString && key.size == 2 && rawValue(vm, key).as_str() == "el" {
+        observeEditor(vm, obj)
+    }
 }
 
 func jsPush(vm: &mut Runtime, arr: Value, value: Value) {
@@ -550,7 +567,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"navigator") {
         return Value.{ kind: JNavigator }
     }
-    let globals = ["Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "Array", "location", "history", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
+    let globals = ["XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "Array", "location", "history", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

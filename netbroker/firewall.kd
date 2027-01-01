@@ -44,3 +44,33 @@ func ExtractHeader(headers: []u8, name: []u8) -> ?[]u8 {
     }
     return none
 }
+
+// Only a single ACAO value can authorize an anonymous JSON response.
+func permitsOrigin(raw: []u8, source: []u8) -> bool {
+    let end = text.Find(raw, b"\r\n\r\n")
+    if end.is_none() || end.val > 65536 {
+        return false
+    }
+    var found = false
+    var pos: usize
+    while pos < end.val {
+        let stop = pos + (text.Find(raw[pos..end.val], b"\r\n") ?? (end.val - pos))
+        let line = raw[pos..stop]
+        if line.len == 0 || line[0] == 32 || line[0] == 9 || text.FindByte(line, 10).is_some() || text.FindByte(line, 13).is_some() {
+            return false
+        }
+        let colon = text.FindByte(line, 58) ?? line.len
+        if protocol.eqAsciiCI(text.TrimAscii(line[..colon]), b"access-control-allow-origin") {
+            if found || colon == line.len || colon != 27 {
+                return false
+            }
+            let value = text.TrimAscii(line[colon + 1..])
+            if !text.Equal(value, b"*") && !text.Equal(value, source) {
+                return false
+            }
+            found = true
+        }
+        pos = stop + 2
+    }
+    return found
+}

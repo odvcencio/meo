@@ -1,0 +1,49 @@
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.crypto
+    std.hex
+    std.text
+)
+
+// An explicit user option authorizes one fixed distribution. No page
+// input, credentials, client certificate or redirect can change it.
+var previewEnabled: bool
+
+var previewBundle: [131072]u8
+
+var previewBytes: usize
+
+func preparePreview(origin: &mut cell.CellHandle, broker: &mut cell.CellHandle) -> bool uses /proc:exec {
+    if previewBytes == 0 {
+        let url = b"https://cdn.jsdelivr.net/npm/vue@3.5.13/dist/vue.runtime.global.prod.js"
+        var policy = protocol.DefaultPolicy()
+        policy.allow_origin_count = 1
+        policy.allow_origins[0] = "cdn.jsdelivr.net"
+        var req: [4096]u8
+        let size = fetchMessage(&policy, url, b"", b"", req[..])
+        if size == 0 {
+            return false
+        }
+        let reply = ipcCall(broker, protocol.OP_NET_FETCH, protocol.SCRIPT << 1u8, req[..size], fetchReply[..previewBundle.len + 4096])
+        if reply.is_none() {
+            return false
+        }
+        var final: [2048]u8
+        var n: usize
+        let body = unpackFetch(&policy, reply.val, previewBundle[..], final[..], &mut n)
+        if body.is_none() || !text.Equal(url, final[..n]) {
+            return false
+        }
+        var digest: [32]u8
+        var encoded: [64]u8
+        if !crypto.Sha256Into(body.val, digest[..]) || hex.Encode(digest[..], encoded[..]).err != 0 || encoded[..].as_str() != "c30803c46b41d8bbd0ff02e4a790a06a5e3d7a39f72df3cf380389926044cbd4" {
+            return false
+        }
+        previewBytes = body.val.len
+    }
+    var ack: [64]u8
+    return ipcCall(origin, protocol.OP_PREVIEW_RUNTIME, 0u8, previewBundle[..previewBytes], ack[..]).is_some()
+}

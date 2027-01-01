@@ -36,12 +36,12 @@ On **macOS and Windows**, web navigation requires `--desktop-web`. Use trusted t
 
 ### Build from source
 
-Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/d9659d13d6b12f6a72bf1cde50e3a51855c7ab2b) for direct display, desktop cells, Windows supervisor pipes and DNS in outbound-only Mac cells. The build driver passes `--direct-display` when compiling the Linux browser.
+Use a Linux x86-64 build host with a native Kuda compiler on your PATH. Build [this Kuda revision](https://github.com/odvcencio/kuda/commit/c3dcdd82e6da185f6cb65428bb21804f6589320b) for direct display, desktop cells, Windows supervisor pipes, DNS in outbound-only Mac cells and isolated engine tests. The build driver passes `--direct-display` when compiling the Linux browser.
 
 ```sh
 git clone https://github.com/odvcencio/kuda.git
 cd kuda
-git checkout d9659d13d6b12f6a72bf1cde50e3a51855c7ab2b
+git checkout c3dcdd82e6da185f6cb65428bb21804f6589320b
 mkdir -p dist
 kuda build --bundle kudac/standalone/native.libs -o dist/kuda kudac/standalone
 export KUDA_BIN="$PWD/dist/kuda"
@@ -128,13 +128,29 @@ The default policy lets agents inspect the page and call `navigate`. Use `--allo
 
 ## Load styles, images and scripts
 
-Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. Mèo accepts identity and gzip responses and limits decoded documents to 480 KiB. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 8 MiB of response bodies. Mèo stops starting requests after 15 seconds.
+Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. By default each request must match the page’s scheme, host and port and pass the navigation policy. You can grant a page access to [one JSON API](#search-across-origins) separately. Mèo accepts identity and gzip responses and limits decoded documents to 480 KiB. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 8 MiB of response bodies. Mèo stops starting requests after 15 seconds.
 
 - Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries.
 - Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations, axis-aligned scaling and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
 - Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
 - Mèo runs page JavaScript in the renderer cell. External classic scripts and modules can each be up to 6 MiB. For scripts over 4 KiB the interpreter compiles function bodies on first call. Each load or input action has a budget of 150,000 steps, or 10 million once the page loads a script over 256 KiB. The renderer reserves 16 MiB for source and strings, 262,143 syntax nodes, 131,071 objects including scopes, 524,287 properties and 64 pending jobs.
 - Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules per page. Cycles and dynamic imports are unsupported.
+
+### Search across origins
+
+Open [HN Search](https://hn.algolia.com/), type `SQLite` and look for links to matching stories. The React app sends the query to its Algolia index. The second origin is the API used by the hosted bundle.
+
+```sh
+./meo --window --desktop-web --allow-origin hn.algolia.com \
+  --allow-cors https://hn.algolia.com https://uj5wyc0l7x-dsn.algolia.net \
+  https://hn.algolia.com/
+```
+
+On Windows use `.\meo.exe` and add `--dns 1.1.1.1 --ca-file .\roots.pem` before the URL. On Linux you can omit `--desktop-web`.
+
+`--allow-cors FROM TO` grants one pair of HTTPS origins, in that direction only. Use lowercase origins without a trailing slash. Any script on the source origin can send data to the destination. The grant does not authorize navigation, scripts or other resources. The broker sends the source origin and accepts JSON up to 256 KiB when a single `Access-Control-Allow-Origin` header matches the source or `*`.
+
+The grant covers asynchronous `XMLHttpRequest` GETs and plain text or URL-encoded POSTs with bodies up to 2 KiB. Mèo omits cookies and client certificates. It rejects redirects, credentialed requests and requests that need a preflight. The `fetch` API remains same-origin.
 
 ### Fetch data after a click
 
@@ -240,7 +256,24 @@ Serve production JavaScript from the same origin as your HTML. The [package read
 
 The renderer accepts direct `eval` calls with a single string literal for bundles that embed module factories. It interprets those literals in the same cell and charges them to the same page budget. It refuses computed source strings. Scripts inserted through DOM operations stay inert. Agent script requests require `--allow-script` and go through the renderer cell too.
 
-Use `--script-stats` to print the total script bytes, largest script, completed and failed top-level scripts, interpreter steps and literal evaluations after the first navigation. These counters do not track errors an app catches or failures in later event handlers.
+Use `--script-stats` to print the total script bytes, largest script, completed and failed top-level scripts, interpreter steps and literal evaluations, cross-origin request and accepted response counts, and response bytes after the first navigation. These counters do not track errors an app catches or failures in later event handlers.
+
+### Edit a component in the Vue Playground
+
+```sh
+./meo --window --desktop-web --allow-origin play.vuejs.org --vue-preview https://play.vuejs.org/
+```
+
+1. Type into the preview’s text field. The heading updates as you type.
+2. Click **+**, name a file `Counter.vue` and open its tab. Enter a component with a `<template>` and optional `<script setup>` and `<style>` blocks.
+3. In `App.vue`, add `import Counter from './Counter.vue'` to the setup script and `<Counter />` to the template. Switch back to `Counter.vue` to edit it inside the parent preview. Use **Undo** and **Redo** in each tab. **Run** restarts the preview.
+4. Choose **js** for the generated render function, **css** for the style block or **preview** to interact with the result.
+
+The hosted Playground’s own bundle manages the files and receives edits. Mèo supplies a native editor with line numbers, syntax coloring and keyboard navigation. A Kuda compiler in the renderer translates a subset of single-file components. It supports named Vue imports, refs, computed values, runtime `defineProps` and `defineEmits` declarations, interpolation, bindings, `v-if`, `v-for`, text `v-model` and click handlers. It keeps up to eight opened Vue files per navigation, 8 KiB per file and 16 revisions per file. Local imports use sibling files you have opened.
+
+`--vue-preview` authorizes the broker to download Vue 3.5.13 from jsDelivr and check its SHA-256 digest. The preview uses this version regardless of the Playground’s version selector. Its JavaScript runs in a separate interpreter inside the renderer cell. It has its own DOM and no network, navigation or profile storage. The page and preview share only the editor source and the displayed result.
+
+Mèo does not load Monaco, run TypeScript language services, resolve npm imports or compile server-side output. The Playground’s **SSR** switch changes the site setting. It does not enable server rendering.
 
 ### Try built-in component imports
 
@@ -298,6 +331,8 @@ On Linux the Kuda build driver compiles all four commands, checks their worker s
 ```sh
 "$KUDA_BIN" run build.kd -- check
 ```
+
+Run just the unit tests with `"$KUDA_BIN" run build.kd -- test-libraries`. Both this command and `check` start a fresh Linux cell for each renderer test, including tests with inline JavaScript. The graphics tests in `device` link the host GPU loader and run separately. They do not execute JavaScript.
 
 The isolation check confirms that the supervisor rejects a modified renderer. The demo checks both denied and permitted input. The workspace test operates two tabs and compares the MCP image with `dist/viewport.png`. It also produces `dist/workspace.png`, the full window with Activity open.
 
@@ -387,7 +422,7 @@ Run these optional checks in the extracted test directory. Use a trusted DNS res
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
 
-The `--hosted` check opens [HN Search](https://hn.algolia.com/) and [Vue SFC Playground](https://play.vuejs.org/) with agent script evaluation disabled. It requires a script of at least 2 MiB on HN Search and 5 MiB on Vue Playground. It checks the search controls, follows **Help** and **About**, switches **SSR** on and **AutoSave** off, and checks the resulting content and GPU captures (`about.png` and `toggle.png`). Look for `MEO_HOSTED_OK`. This covers React navigation and Vue reactivity. HN Search’s cross-origin search requests, the full playground editor and its preview remain unsupported.
+The `--hosted` check opens [HN Search](https://hn.algolia.com/) and [Vue SFC Playground](https://play.vuejs.org/) with agent script evaluation disabled. It requires a script of at least 2 MiB on HN Search and 5 MiB on Vue Playground. It checks **Help** and **About** without a cross-origin grant, then checks live search results and article links with the grant. The Playground test creates and imports a component, exercises props and events, edits the child, recovers from a syntax error and checks reactive input, computed values, undo, redo and the output tabs. It also switches **SSR** on and **AutoSave** off. Look for `MEO_HOSTED_OK` and inspect `about.png`, `hn-search.png` and `toggle.png`.
 
 The `--browse` check searches [docs.rs](https://docs.rs/) for `serde`, follows the result and verifies the documentation. It then opens [Mèo on GitHub](https://github.com/odvcencio/meo), clicks **Skip to content** and jumps to the README heading. On [Alpine](https://alpinejs.dev/start-here), the check opens and closes the site navigation and verifies two updates to a bound counter. On [HN Search](https://hn.algolia.com/), a separate session uses `--allow-script` to fetch two live stories, check the titles and verify storage across tabs. The check exercises the public JSON API independently of the site's bundled search UI. It saves `serde.png`, `github.png`, `alpine.png` and `stories.png` and prints `MEO_BROWSE_OK`.
 

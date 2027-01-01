@@ -228,6 +228,13 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
             break
         }
     }
+    if config.resource == protocol.CORS_DATA {
+        var offset: usize
+        let source = protocol.corsFields(config.form, &mut offset)
+        if source.is_none() || !permitsOrigin(raw[..total], source.val) {
+            fail protocol.PolicyErr.OriginDenied
+        }
+    }
     guard accepts(config.resource, raw[..total]) else {
         fail protocol.PolicyErr.BadUrl
     }
@@ -241,7 +248,11 @@ func accepts(kind: u8, raw: []u8) -> bool {
         return true
     }
     let end = text.Find(raw, b"\r\n\r\n")
-    guard end.is_some() && parseStatusCode(raw[..end.val]) == 200 else {
+    if end.is_none() {
+        return false
+    }
+    let status = parseStatusCode(raw[..end.val])
+    guard status == 200 || (kind == protocol.CORS_DATA && status >= 400 && status <= 599) else {
         return false
     }
     let headers = raw[..end.val]
@@ -260,6 +271,7 @@ func accepts(kind: u8, raw: []u8) -> bool {
         protocol.KDB_DATA => patch,
         protocol.KDB_POST => patch,
         protocol.PAGE_POST => protocol.eqAsciiCI(mime, b"text/html"),
+        protocol.CORS_DATA => protocol.eqAsciiCI(mime, b"application/json"),
         protocol.JSON_DATA => protocol.eqAsciiCI(mime, b"application/json"),
         _ => false,
     }

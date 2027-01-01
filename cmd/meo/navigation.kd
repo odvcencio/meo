@@ -9,18 +9,22 @@ import (
 )
 
 func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
-    var payload: [protocol.DOCUMENT_BYTES + 2068 + 2 * protocol.STORE_BYTES]u8
+    if previewEnabled && !preparePreview(origin, broker) {
+        return false
+    }
+    var payload: [protocol.DOCUMENT_BYTES + 2072 + 2 * protocol.STORE_BYTES]u8
     if html.len > protocol.DOCUMENT_BYTES || base.len > 2048 {
         return false
     }
     protocol.PutI32Le(payload[..], 0, compositor.PageWidth(&desk))
     protocol.PutI32Le(payload[..], 4, VIEW_H)
-    let start = protocol.PutField(payload[..], 8, base)
+    protocol.PutU32Le(payload[..], 8, (clock.wall_ns() / 1000000000u64) as u32)
+    let start = protocol.PutField(payload[..], 12, base)
     let local = protocol.PutField(payload[..], start, stored(base, 0))
     let startHtml = protocol.PutField(payload[..], local, stored(base, desk.tabs[desk.active].id + 1u32))
     let endHtml = text.Put(payload[..], startHtml, html)
     var request: [protocol.PAIR_BYTES]u8
-    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, 3u8, payload[..endHtml], request[..])
+    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, 4u8, payload[..endHtml], request[..])
     return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base)
 }
 
@@ -48,13 +52,21 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
         }
         let kind = request[0]
         var url: [2048]u8
-        let n = if kind == protocol.JS_PAIR {
+        let n = if kind == protocol.JS_PAIR || kind == protocol.CORS_DATA {
             0usize
         } else {
             protocol.ResourceUrl(base, request[1..sizeIn], url[..])
         }
         var size: usize
-        if kind == protocol.JS_PAIR {
+        if kind == protocol.CORS_DATA {
+            let limit = if budget < protocol.CORS_BYTES + 2 {
+                budget
+            } else {
+                protocol.CORS_BYTES + 2
+            }
+            size = corsRead(broker, base, request[..sizeIn], payload[..limit])
+            budget -= size
+        } else if kind == protocol.JS_PAIR {
             if requests == protocol.RESOURCE_LIMIT {
                 break
             }
@@ -293,7 +305,7 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
         let allowed = op == protocol.OP_POINTER || (op == protocol.OP_KEY && payload.len == 1 && payload[0] == 13) || (op == protocol.OP_ACT_CLICK && policy.allow_mutate && protocol.ClientOrigin(postOrigin.bytes(), url[..* urlLen]))
         return sendForm(reply.val, allowed, policy, origin, broker, url, urlLen)
     }
-    if reply.val[0] == protocol.JS_PAIR || reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
+    if reply.val[0] == protocol.CORS_DATA || reply.val[0] == protocol.JS_PAIR || reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
         return driveRequests(origin, url[..* urlLen], broker, policy, reply.val) && pullStorage(origin, url[..* urlLen])
     }
     if str.starts_with(reply.val.as_str(), "about:") {

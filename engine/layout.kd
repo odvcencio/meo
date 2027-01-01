@@ -361,14 +361,14 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         doc.nodes[idx as usize].lh = h
         return h + vertical
     }
-    // Void interactive element: <input>.
-    if text.Equal(tag, b"input") {
+    // Void controls, including the projected editor surface.
+    if nd.codeEditor || text.Equal(tag, b"input") {
         let h = if nd.req_h > 0i32 {
             nd.req_h
         } else {
             lineHeight(1u8) + nd.padTop + nd.padBottom
         }
-        let w = if nd.req_w == 0i32 && boxW > 280i32 {
+        let w = if !nd.codeEditor && nd.req_w == 0i32 && boxW > 280i32 {
             280i32
         } else {
             boxW

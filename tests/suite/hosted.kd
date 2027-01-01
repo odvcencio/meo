@@ -1,8 +1,124 @@
 // Exercise live sites with their own documents, scripts and handlers.
-// No script injection, saved markup, or application-specific renderer code.
+// No saved markup or agent script evaluation grant.
 pkg main
 
-import std.text
+import (
+    std.text
+    std.json
+)
+
+// Enter source through the same editable control as a person. No script
+// evaluation grant or trusted access to the preview VM is available.
+const edited = """
+<script setup>
+import { ref, computed } from 'vue'
+const name = ref('Mèo')
+const count = ref(0)
+const twice = computed(() => count.value * 2)
+</script>
+<template>
+  <h1>Hello {{ name }}</h1>
+  <input v-model="name" />
+  <p>Double is {{ twice }}</p>
+  <button @click="count++">Count {{ count }}</button>
+</template>
+<style>h1 { color: #07805c; }</style>
+"""
+
+func typeAt(b: &Browser, selector: str, value: str) uses /proc:exec {
+    let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    let ref = reference(tree, selector, false)
+    var buf: [4096]u8
+    var quoted: [3072]u8
+    var w = json.JsonInit(quoted.len)
+    json.StrVal(&mut w, quoted[..], value.bytes())
+    let strVal = json.JsonText(&w, quoted[..])
+    assert(strVal.err == 0)
+    let req = format(buf[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"e{}\",\"text\":{}}}}}\n", ref, strVal.val.as_str()) ?? ""
+    let sent = ask(b, req)
+    assert(str.contains(sent, "\"typed\":true"))
+}
+
+func press(b: &Browser, selector: str) uses /proc:exec {
+    let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    clickRef(b, reference(tree, selector, false))
+}
+
+func checkEditing(b: &Browser) uses /proc:exec, /io/stdout:wo {
+    let source = "\",\"role\":\"textbox\",\"name\":\"src/App.vue\""
+    let input = "\",\"role\":\"textbox\",\"name\":\"\",\"value\":"
+    typeAt(b, input, "Playground")
+    let changed = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(changed, "# Playground") && !str.contains(changed, "# Hello World!"))
+    press(b, "\",\"role\":\"tab\",\"name\":\"tsconfig.json\"")
+    let config = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(config, "compilerOptions"))
+    press(b, "\",\"role\":\"tab\",\"name\":\"src/App.vue\"")
+    press(b, "\",\"role\":\"button\",\"name\":\"+\"")
+    typeAt(b, "\",\"role\":\"textbox\",\"name\":\"\",\"value\":\"Comp.vue\"", "Counter.vue")
+    press(b, "\",\"role\":\"tab\",\"name\":\"src/App.vue\"")
+    press(b, "\",\"role\":\"tab\",\"name\":\"src/Counter.vue\"")
+    typeAt(b, "\",\"role\":\"textbox\",\"name\":\"src/Counter.vue\"", "<script setup>const props=defineProps(['count']); const emit=defineEmits(['add'])</script><template><h2>Nested</h2><button @click=\"emit('add')\">Child {{ props.count }}</button></template>")
+    let child = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(child, "## Nested"))
+    press(b, "\",\"role\":\"tab\",\"name\":\"src/App.vue\"")
+    typeAt(b, source, "<script setup>import {ref} from 'vue'; import Counter from './Counter.vue'; const n=ref(1)</script><template><h1>Parent {{n}}</h1><Counter :count=\"n\" @add=\"n++\" /></template>")
+    press(b, "\",\"role\":\"button\",\"name\":\"Child 1\"")
+    let project = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(project, "# Parent 2") && str.contains(project, "## Nested") && str.contains(project, "Child 2"))
+    press(b, "\",\"role\":\"tab\",\"name\":\"src/Counter.vue\"")
+    typeAt(b, "\",\"role\":\"textbox\",\"name\":\"src/Counter.vue\"", "<script setup>const props=defineProps(['count']); const emit=defineEmits(['add'])</script><template><h2>Updated</h2><button @click=\"emit('add')\">Child {{ props.count * 10 }}</button></template>")
+    press(b, "\",\"role\":\"button\",\"name\":\"Child 10\"")
+    let updated = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(updated, "# Parent 2") && str.contains(updated, "## Updated") && str.contains(updated, "Child 20"))
+    press(b, "\",\"role\":\"button\",\"name\":\"Undo\"")
+    let restored = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(restored, "## Nested") && str.contains(restored, "Child 1"))
+    press(b, "\",\"role\":\"tab\",\"name\":\"src/App.vue\"")
+    press(b, "\",\"role\":\"button\",\"name\":\"Undo\"")
+    println("PASS Vue file creation, local import, props, emitted events, live edits and per-file undo")
+    typeAt(b, source, "<template>{{ broken</template>")
+    let error = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(error, "Unable to render") && !str.contains(error, "# Playground"))
+    typeAt(b, source, edited)
+    let next = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(next, "# Hello Mèo") && str.contains(next, "Double is 0"))
+    press(b, "\",\"role\":\"button\",\"name\":\"Count 0\"")
+    typeAt(b, input, "everyone")
+    let typed = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(typed, "# Hello everyone") && str.contains(typed, "Double is 2") && str.contains(typed, "Count 1"))
+    press(b, "\",\"role\":\"button\",\"name\":\"Undo\"")
+    let rejected = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(rejected, "Unable to render"))
+    press(b, "\",\"role\":\"button\",\"name\":\"Undo\"")
+    let undone = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(undone, "# Hello World!") && !str.contains(undone, "Double is"))
+    press(b, "\",\"role\":\"button\",\"name\":\"Redo\"")
+    press(b, "\",\"role\":\"button\",\"name\":\"Redo\"")
+    press(b, "\",\"role\":\"button\",\"name\":\"Count 0\"")
+    press(b, "\",\"role\":\"button\",\"name\":\"Count 1\"")
+    let final = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(final, "# Hello Mèo") && str.contains(final, "Count 2") && str.contains(final, "Double is 4"))
+    press(b, "\",\"role\":\"button\",\"name\":\"js\"")
+    let js = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(js, "Render function") && str.contains(js, "Vue.createApp") && !str.contains(js, "Live preview"))
+    press(b, "\",\"role\":\"button\",\"name\":\"css\"")
+    let css = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(css, "Styles") && !str.contains(css, "Render function"))
+    press(b, "\",\"role\":\"button\",\"name\":\"preview\"")
+    let resumed = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(resumed, "Double is 4") && str.contains(resumed, "Count 2"))
+    println("PASS Vue component replacement, two-way input, undo, redo, render source, CSS and computed updates")
+}
+
+func searchHosted(b: &Browser) uses /proc:exec, /io/stdout:wo {
+    typeAt(b, "\",\"role\":\"textbox\",\"name\":\"Search stories by title, url or author\"", "SQLite")
+    let results = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(results, "Hosting SQLite databases on GitHub Pages") && str.contains(results, "points|") && str.contains(results, "comments"))
+    let links = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    assert(str.contains(links, "hosting-sqlite-databases-on-github-pages/"))
+    println("PASS React search returned matching stories and article links")
+}
 
 func checkPlayground(file: str) -> bool uses /fs:ro, /io/stdout:wo {
     let capture = fs.mmap_ro(file)
@@ -13,6 +129,8 @@ func checkPlayground(file: str) -> bool uses /fs:ro, /io/stdout:wo {
     if !decode(capture.val, nativeRgb[..]) {
         return false
     }
+    var editor: usize
+    var preview: usize
     var blue: usize
     var green: usize
     for y in 96..736 {
@@ -21,6 +139,12 @@ func checkPlayground(file: str) -> bool uses /fs:ro, /io/stdout:wo {
             let r = nativeRgb[i]
             let g = nativeRgb[i + 1]
             let b = nativeRgb[i + 2]
+            if y > 340 && x < 580 && r == 23 && g == 33 && b == 49 {
+                editor += 1
+            }
+            if x > 650 && y > 300 && r < 35 && g > 100 && g < 150 && b > 65 && b < 115 {
+                preview += 1
+            }
             if r < 80 && g < 150 && b > 190 {
                 blue += 1
             }
@@ -30,7 +154,8 @@ func checkPlayground(file: str) -> bool uses /fs:ro, /io/stdout:wo {
         }
     }
     println("{} blue pixels={} green pixels={}", file, blue, green)
-    return blue > 2500 && green > 500
+    println("Source background={} preview heading={}", editor, preview)
+    return blue > 2500 && green > 500 && editor > 90000 && preview > 100
 }
 
 func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
@@ -38,19 +163,29 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
     if extra > 4 || extra % 2 != 0 {
         return 2
     }
-    let hosts = ["hn.algolia.com", "play.vuejs.org"]
-    let pages = ["https://hn.algolia.com/", "https://play.vuejs.org/"]
-    let shots = ["about.png", "toggle.png"]
-    let minimum = [2097152u64, 5242880u64]
+    let hosts = ["hn.algolia.com", "play.vuejs.org", "hn.algolia.com"]
+    let pages = ["https://hn.algolia.com/", "https://play.vuejs.org/", "https://hn.algolia.com/"]
+    let shots = ["about.png", "toggle.png", "hn-search.png"]
+    let minimum = [2097152u64, 5242880u64, 2097152u64]
     let actions = ["\",\"role\":\"link\",\"name\":\"About\"", "\",\"role\":\"button\",\"name\":\"SSR OFF\""]
     for i in 0..hosts.len {
-        var args = ["--desktop-web", "--mcp-stdio", "--script-stats", "--allow-mutate", "--allow-origin", hosts[i], "--renderer", "gpu", "--window-shot", shots[i], pages[i], "", "", "", ""]
+        var args = ["--desktop-web", "--mcp-stdio", "--script-stats", "--allow-mutate", "--allow-origin", hosts[i], "--renderer", "gpu", "--window-shot", shots[i], pages[i], "", "", "", "", "", "", ""]
+        var count = 11usize
+        if i == 1 {
+            args[11] = "--vue-preview"
+            count = 12
+        } else if i == 2 {
+            args[11] = "--allow-cors"
+            args[12] = "https://hn.algolia.com"
+            args[13] = "https://uj5wyc0l7x-dsn.algolia.net"
+            count = 14
+        }
         for j in 0..extra {
             let a = os.argv(2 + j)
             if j % 2 == 0 && a != "--ca-file" && a != "--dns" {
                 return 2
             }
-            args[11 + j] = a
+            args[count + j] = a
         }
         var b: Browser
         var env: [0]str
@@ -59,7 +194,7 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
         } else {
             "./meo"
         }
-        let child = proc.start_pipes(bin, args[..11 + extra], env[..], "", &mut b.writer, &mut b.reader)
+        let child = proc.start_pipes(bin, args[..count + extra], env[..], "", &mut b.writer, &mut b.reader)
         assert(child.err == 0)
         // Read the supervisor's one diagnostic line before sending any MCP requests.
         let stats = readReply(&b)
@@ -69,7 +204,18 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
         assert(field.is_some())
         let size = text.ScanU64(stats.bytes()[field.val + 9..], 8388608u64)
         assert(size.ok && size.val >= minimum[i] && str.contains(stats, " completed=2 failed=0 "))
+        if i == 2 {
+            assert(str.contains(stats, "cors_replies=1 "))
+        } else {
+            assert(str.contains(stats, "cors_requests=0 "))
+        }
         let initial = ask(&b, "{\"name\":\"get_page_text\"}\n")
+        if i == 2 {
+            assert(str.contains(initial, "points|") && str.contains(initial, "results (") && !str.contains(initial, "Hosting SQLite databases on GitHub Pages"))
+            searchHosted(&b)
+            finishBrowser(&b, child.val)
+            continue
+        }
         if i == 0 {
             assert(str.contains(initial, "Search stories by title, url or author") && str.contains(initial, "All time"))
             let home = ask(&b, "{\"name\":\"get_a11y_tree\"}\n")
@@ -79,6 +225,8 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
         } else {
             assert(str.contains(initial, "SSR OFF") && str.contains(initial, "TypeScript Version"))
             assert(!str.contains(initial, "Error parsing JavaScript expression"))
+            assert(str.contains(initial, "# Hello World!") && str.contains(initial, "Live preview"))
+            checkEditing(&b)
         }
         let tree = ask(&b, "{\"name\":\"get_a11y_tree\"}\n")
         clickRef(&b, reference(tree, actions[i], false))
@@ -99,7 +247,7 @@ func hosted() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stde
         finishBrowser(&b, child.val)
         println("PASS {} live app interaction and {}", hosts[i], shots[i])
     }
-    guard checkWebPixels(shots[0], false) && checkPlayground(shots[1]) else {
+    guard checkWebPixels(shots[0], false) && checkPlayground(shots[1]) && checkWebPixels(shots[2], false) else {
         eprintln("Missing app content in the GPU capture")
         return 1
     }

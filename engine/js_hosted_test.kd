@@ -167,3 +167,103 @@ test "positioned menus can measure viewport bounds during mounting" {
     let expected = format(buf[..], "true true true {} 0\n", doc.nodes[idx as usize].ly - 12) ?? ""
     assert(st.console_buf[..st.console_len].as_str() == expected)
 }
+
+test "cross-origin XHR separates the URL, method, body and callback state" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    var req: [protocol.PAIR_BYTES]u8
+    assert(runClassic(&mut st, &mut doc, b"let x=new XMLHttpRequest();x.open('POST','https://api.example/search');x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');x.onload=()=>console.log(x.readyState,x.status,JSON.parse(x.responseText).count);x.send('q=Vue')"))
+    let n = jsRequest(&mut st, &mut doc, req[..])
+    var at: usize
+    let url = protocol.ReadField(req[..n], 1, &mut at)
+    assert(req[0] == protocol.CORS_DATA && url.is_some() && url.val.as_str() == "https://api.example/search")
+    assert(req[at] == 1 && req[at + 1..n].as_str() == "q=Vue")
+    assert(st.console_len == 0)
+    jsReply(&mut st, &mut doc, b"\xc8\x00{\"count\":12}")
+    assert(st.console_buf[..st.console_len].as_str() == "4 200 12\n")
+    assert(runClassic(&mut st, &mut doc, b"x.open('GET','https://api.example/search');x.withCredentials=true;x.onerror=()=>console.log('denied',x.status);x.send()"))
+    assert(jsRequest(&mut st, &mut doc, req[..]) == 1)
+    jsReply(&mut st, &mut doc, b"")
+    assert(st.console_buf[..st.console_len].as_str().ends_with("denied 0\n"))
+    assert(runClassic(&mut st, &mut doc, b"x.open('GET','https://api.example/search');x.withCredentials=false;x.setRequestHeader('X-Extra','invalid');x.send()"))
+    assert(jsRequest(&mut st, &mut doc, req[..]) == 1)
+    jsReply(&mut st, &mut doc, b"")
+    let size = st.console_len
+    assert(runClassic(&mut st, &mut doc, b"x.open('GET','https://api.example/search');x.send();x.abort()"))
+    assert(jsRequest(&mut st, &mut doc, req[..]) == 1)
+    jsReply(&mut st, &mut doc, b"")
+    assert(st.console_len == size)
+}
+
+test "nested continue, boxed values and UTC time survive production result rendering" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    st.vm.epochSeconds = 1709164800u32
+    assert(runClassic(&mut st, &mut doc, b"let total=0; top: next: for(let i=0;i<5;i++){for(let j=0;j<4;j++){if(j==1)continue next;total++}}console.log(total,Object.prototype.toString.call(Object('abc')),Object.prototype.toString.call({[Symbol.toStringTag]:'Test'}))"))
+    assert(st.console_buf[..st.console_len].as_str() == "5 [object String] [object Test]\n")
+    st.console_len = 0
+    assert(runClassic(&mut st, &mut doc, b"let d=new Date();let p=new Date(Date.UTC(2024,1,28,23,59,58));console.log(d.getFullYear(),d.getMonth(),d.getDate(),d-p,new Date(-1).getUTCMilliseconds())"))
+    assert(st.console_buf[..st.console_len].as_str() == "2024 1 29 2000 999\n")
+}
+
+func compileView(out: &mut RenderSource, doc: &mut Document, source: []u8) -> bool {
+    return compileProject(out, doc, revisionEditor.view.files[..0], b"App.vue", source)
+}
+
+test "component compiler supports refs and refuses missing templates and remote imports" {
+    var doc: Document
+    var out: RenderSource
+    assert(compileView(&mut out, &mut doc, b"<script setup>import {ref} from 'vue'; const x=ref(0)</script><template><button @click='x++'>{{x}}</button></template>"))
+    assert(str.contains(out.src[..out.used].as_str(), "x.value++"))
+    assert(!compileView(&mut out, &mut doc, b"<template>{{x</template>"))
+    assert(!compileView(&mut out, &mut doc, b"<script setup>import {ref} from 'another'</script><template><p>no</p></template>"))
+    assert(!compileView(&mut out, &mut doc, b"<template><script>unavailable()</script></template>"))
+    assert(!compileView(&mut out, &mut doc, b"<script setup>const x=0</script>"))
+}
+
+var revisionEditor: Editor
+
+test "preview binds props and events as component options" {
+    var doc: Document
+    var out: RenderSource
+    assert(compileView(&mut out, &mut doc, b"<script setup>const p=defineProps(['total']);const send=defineEmits(['change'])</script><template><p>{{p.total}}</p></template>"))
+    let js = out.src[..out.used].as_str()
+    assert(str.contains(js, "props:['total'],emits:['change']") && str.contains(js, "p=__props") && str.contains(js, "send=__ctx.emit"))
+    assert(!compileView(&mut out, &mut doc, b"<script setup>defineProps(['a']); defineProps(['b'])</script><template></template>"))
+    assert(!compileView(&mut out, &mut doc, b"<script setup>defineEmits(['a']</script><template></template>"))
+}
+
+test "preview resolves only opened siblings and bounds cycles" {
+    var doc: Document
+    var out: RenderSource
+    let view = &mut revisionEditor.view
+    view.fileCount = 0
+    let source = b"<script setup>import Kid from './Kid.vue'</script><template><Kid /></template>"
+    assert(!compileProject(&mut out, &mut doc, view.files[..0], b"src/App.vue", source))
+    var entry: Revision
+    entry.size = text.Put(entry.bytes[..], 0, b"<template><p>ok</p></template>")
+    rememberFile(view, b"src/Kid.vue", &entry)
+    assert(!compileProject(&mut out, &mut doc, view.files[..view.fileCount], b"other/App.vue", source))
+    assert(compileProject(&mut out, &mut doc, view.files[..view.fileCount], b"src/App.vue", source))
+    assert(str.contains(out.src[..out.used].as_str(), "Vue.h(Kid,"))
+    entry.size = text.Put(entry.bytes[..], 0, source)
+    rememberFile(view, b"src/App.vue", &entry)
+    entry.size = text.Put(entry.bytes[..], 0, b"<script setup>import App from './App.vue'</script><template><App /></template>")
+    rememberFile(view, b"src/Kid.vue", &entry)
+    assert(!compileProject(&mut out, &mut doc, view.files[..view.fileCount], b"src/App.vue", source))
+    view.fileCount = 0
+}
+
+test "editor revisions navigate UTF-8 text and retain a complete line after backspace" {
+    let e = &mut revisionEditor
+    let src = b"Mèo\nnext"
+    history(e, src, 3)
+    assert(editKey(e, 8))
+    assert(e.past[e.selected].bytes[..e.past[e.selected].size].as_str() == "Mo\nnext")
+    assert(!editKey(e, 6))
+    assert(editKey(e, 13))
+    assert(e.past[e.selected].bytes[..e.past[e.selected].size].as_str() == "Mo\n\nnext")
+    assert(!editKey(e, 4) && e.past[e.selected].cursor == 4)
+}

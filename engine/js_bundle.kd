@@ -130,7 +130,7 @@ func compileBody(vm: &mut Runtime, index: usize) -> bool {
 }
 
 func objectLike(v: Value) -> bool {
-    return v.kind == JPromise || v.kind == JIterator || v.kind == JBound || v.kind == JProxy || v.kind == JObject || v.kind == JFunction || v.kind == JArray
+    return v.kind == JXhr || v.kind == JPromise || v.kind == JIterator || v.kind == JBound || v.kind == JProxy || v.kind == JObject || v.kind == JFunction || v.kind == JArray
 }
 
 func property(vm: &mut Runtime, obj: Value, name: []u8) -> Value {
@@ -336,6 +336,10 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
     }
     if method == "create" || method == "Object" {
         let obj = allocObject(vm, JObject, 0)
+        if method == "Object" && !vm.failed && target.kind != JUndefined && target.kind != JNull {
+            vm.objects[obj.n as usize].boxed = true
+            vm.objects[obj.n as usize].bound = target
+        }
         if objectLike(target) && !vm.failed {
             vm.objects[obj.n as usize].proto = target.n as usize
         }

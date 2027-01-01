@@ -177,6 +177,9 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
         }
         return element(-1)
     }
+    if key == "type" && text.Equal(NodeTag(doc, idx), b"input") {
+        return jsString(vm, GetAttr(doc, idx, b"type") ?? b"text")
+    }
     if key == "checked" {
         return boolean(node.checked)
     }
@@ -463,7 +466,7 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         if ok {
             childChange(vm, doc, obj.n, -1, false)
         }
-    } else if name == "innerHTML" && doc.nodes[obj.n as usize].inertResource && text.Equal(NodeTag(doc, obj.n), b"template") {
+    } else if name == "innerHTML" && doc.nodes[obj.n as usize].inertResource {
         ok = patchMarkup(doc, obj.n, val)
     } else if name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
         ok = SetNodeText(doc, obj.n, val)

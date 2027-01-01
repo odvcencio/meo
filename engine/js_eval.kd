@@ -102,7 +102,14 @@ func fixedText(vm: &mut Runtime, v: Value, places: usize, trim: bool) -> Value {
 }
 
 func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
-    if (op == "*" || op == "-") && b.kind == JObject && vm.objects[b.n as usize].bound.kind == JNumber {
+    if op == "instanceof" && isDate(vm, a) && b.kind == JNative {
+        return boolean(rawValue(vm, b).as_str() == "Date")
+    }
+    let arithmetic = op == "*" || op == "-" || op == "/" || op == "<" || op == ">" || op == "<=" || op == ">="
+    if arithmetic && isDate(vm, a) {
+        return jsBinary(vm, op, vm.objects[a.n as usize].bound, b)
+    }
+    if arithmetic && isDate(vm, b) {
         return jsBinary(vm, op, a, vm.objects[b.n as usize].bound)
     }
     if op == "==" || op == "===" || op == "!=" || op == "!==" {
@@ -149,6 +156,9 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
         }
     }
     if op == "in" {
+        if b.kind == JElement && a.kind == JString && rawValue(vm, a).as_str() == "oninput" {
+            return boolean(true)
+        }
         return boolean(objectLike(b) && inheritedSlot(vm, b.n as usize, a) != 0)
     }
     if op == "instanceof" {
@@ -338,7 +348,7 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
         return realNumber(vm, power)
     }
     if op == "*" || op == "*=" {
-        return num((x * y) as i32)
+        return realNumber(vm, (x * y) as f64)
     }
     if op == "/" && y != 0 {
         return num((x / y) as i32)
@@ -411,7 +421,7 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
         if receiver.kind == JRegex {
             return nativeCall(st, doc, receiver, method, args)
         }
-        if method == "getTime" || method == "hasOwnProperty" || method == "propertyIsEnumerable" {
+        if method == "isPrototypeOf" || method == "getTime" || method == "hasOwnProperty" || method == "propertyIsEnumerable" {
             return nativeCall(st, doc, receiver, method, args)
         }
         if (receiver.kind == JArray && method != "toString") || receiver.kind == JMap || receiver.kind == JSet || receiver.kind == JString || receiver.kind == JPromise {
@@ -599,7 +609,7 @@ func callJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax
             let parent = receiver
             receiver = jsName(vm, scope, jsString(vm, b"this"))
             fn = superProperty(st, doc, parent, key, receiver)
-        } else if objectLike(receiver) || (receiver.kind >= JBytes && receiver.kind <= JSignedBytes) {
+        } else if objectLike(receiver) || (receiver.kind == JElement && key.kind == JSymbol) || (receiver.kind >= JBytes && receiver.kind <= JSignedBytes) {
             fn = jsGet(st, doc, receiver, key)
         }
     } else {
@@ -977,6 +987,12 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
             }
             return jsString(vm, kind)
         }
+        if op == "+" && isDate(vm, left) {
+            return vm.objects[left.n as usize].bound
+        }
+        if op == "+" && left.kind == JFraction {
+            return left
+        }
         if left.kind == JFraction && op == "-" {
             return realNumber(vm, -realValue(left))
         }
@@ -1243,6 +1259,16 @@ func runLoop(st: &mut ScriptState, doc: &mut Document, scope: usize, saved: Resu
             dropFrame(vm, local)
         }
         if vm.continuing {
+            if vm.breakLabel.kind == JString {
+                var label = node.labels as usize
+                while label != 0 && !same(vm, vm.code[label].token, vm.breakLabel) {
+                    label = vm.code[label].labels as usize
+                }
+                if label == 0 {
+                    break
+                }
+                vm.breakLabel = Value.{  }
+            }
             vm.continuing = false
             vm.breaking = false
             continue

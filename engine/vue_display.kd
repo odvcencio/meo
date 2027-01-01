@@ -1,0 +1,417 @@
+// Build the editor and preview into a disposable display tree. App
+// queries only see the original DOM. Never copy listeners, forms, links,
+// images, password values, or script attributes out of the preview.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct Revision {
+    bytes: [8192]u8,
+    size: usize,
+    cursor: usize,
+}
+
+struct Editor {
+    active: bool,
+    file: [192]u8,
+    fileLen: usize,
+    past: [16]Revision,
+    selected: usize,
+    last: usize,
+    source: i32,
+    undo: i32,
+    redo: i32,
+    run: i32,
+    first: usize,
+    mapped: [protocol.MAX_DOM_NODES]i32,
+    focus: i32,
+    view: VueView,
+}
+
+func history(e: &mut Editor, src: []u8, caret: usize) {
+    if e.selected + 1 == e.past.len {
+        for i in 1..e.past.len {
+            e.past[i - 1] = e.past[i]
+        }
+    } else {
+        e.selected += 1
+    }
+    e.last = e.selected
+    let entry = &mut e.past[e.selected]
+    entry.size = text.Put(entry.bytes[..], 0, src)
+    entry.cursor = caret
+}
+
+func addPanel(doc: &mut Document, parent: i32, tag: []u8, label: []u8) -> i32 {
+    if parent <= 0 || doc.node_count + 2 > doc.nodes.len {
+        return -1
+    }
+    let n = appendNode(doc, parent, NODE_ELEM)
+    if n < 0 {
+        return -1
+    }
+    var off: u32
+    var length: u32
+    if !poolAdd(doc, tag, &mut off, &mut length) || (label.len > 0 && !SetNodeText(doc, n, label)) {
+        return -1
+    }
+    let nd = &mut doc.nodes[n as usize]
+    nd.inertResource = true
+    nd.tag_off = off
+    nd.tag_len = length
+    return n
+}
+
+func projectChildren(e: &mut Editor, dst: &mut Document, parent: i32, root: i32, depth: usize) -> bool {
+    if depth > 36 {
+        return false
+    }
+    let src = &e.view.document
+    var id = src.nodes[root as usize].first_child
+    while id > 0 {
+        let i = id
+        let node = &src.nodes[i as usize]
+        id = node.next_sibling
+        if node.display == DISP_NONE || node.privateInput || node.ariaHidden {
+            continue
+        }
+        if node.kind == NODE_TEXT {
+            let n = appendNode(dst, parent, NODE_TEXT)
+            if n < 0 || !SetNodeText(dst, n, NodeText(src, i)) {
+                return false
+            }
+            dst.nodes[n as usize].spaceBefore = node.spaceBefore
+            continue
+        }
+        let tag = NodeTag(src, i)
+        if !patchTarget(tag) || text.Equal(tag, b"style") || text.Equal(tag, b"form") {
+            continue
+        }
+        let n = addPanel(dst, parent, tag, b"")
+        if n < 0 {
+            return false
+        }
+        let nd = &mut dst.nodes[n as usize]
+        nd.display = node.display
+        nd.bg = node.bg
+        nd.has_bg = node.has_bg
+        nd.fg = node.fg
+        nd.bold = node.bold
+        nd.font_scale = node.font_scale
+        nd.has_border = node.has_border
+        nd.border_color = node.border_color
+        nd.pad = node.pad
+        nd.padRight = node.padRight
+        nd.padTop = node.padTop
+        nd.padBottom = node.padBottom
+        nd.marginBottom = node.marginBottom
+        nd.marginTop = node.marginTop
+        nd.flex_row = node.flex_row
+        nd.grid_cols = node.grid_cols
+        nd.gap = node.gap
+        nd.disabled = node.disabled
+        nd.checked = node.checked
+        nd.focused = e.focus == 2 && node.focused
+        e.mapped[n as usize] = i
+        let fields = ["aria-label", "placeholder", "value"]
+        for field in fields {
+            let v = GetAttr(src, i, field.bytes())
+            if v.is_some() && !SetAttr(dst, n, field.bytes(), v.val) {
+                return false
+            }
+        }
+        if !projectChildren(e, dst, n, i, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func rowStyle(nd: &mut DomNode) {
+    nd.display = DISP_FLEX
+    nd.flex_row = true
+    nd.req_w = 0
+    nd.req_h = 0
+    nd.gap = 4
+    nd.pad = 6
+    nd.padRight = 6
+    nd.padTop = 5
+    nd.padBottom = 5
+    nd.has_bg = true
+    nd.bg = 0x00eef2f6u32
+}
+
+func editorButton(doc: &mut Document, bar: i32, label: []u8, enabled: bool, primary: bool) -> i32 {
+    let n = addPanel(doc, bar, b"button", label)
+    if n > 0 {
+        let nd = &mut doc.nodes[n as usize]
+        nd.disabled = !enabled
+        nd.pad = 10
+        nd.padRight = 8
+        nd.padTop = 5
+        nd.padBottom = 5
+        nd.req_w = 64
+        nd.fg = if !enabled {
+            0x008393a4u32
+        } else if primary {
+            0x00ffffffu32
+        } else {
+            0x001c364du32
+        }
+        nd.has_bg = true
+        nd.bg = if primary {
+            0x00097857u32
+        } else {
+            0x00ffffffu32
+        }
+    }
+    return n
+}
+
+func editorBar(doc: &mut Document, parent: i32, title: []u8) -> i32 {
+    let row = addPanel(doc, parent, b"div", b"")
+    let label = addPanel(doc, row, b"span", title)
+    if label <= 0 {
+        return -1
+    }
+    rowStyle(&mut doc.nodes[row as usize])
+    let item = &mut doc.nodes[label as usize]
+    item.grow = 1
+    item.bold = true
+    item.pad = 8
+    item.padTop = 5
+    item.padBottom = 5
+    item.fg = 0x00244058u32
+    return row
+}
+
+func editorPane(doc: &mut Document, container: i32) {
+    let nd = &mut doc.nodes[container as usize]
+    nd.display = DISP_BLOCK
+    nd.req_w = 0
+    nd.req_h = 0
+    nd.pad = 0
+    nd.padRight = 0
+    nd.padTop = 0
+    nd.padBottom = 0
+    nd.bg = 0x00ffffffu32
+    nd.has_bg = true
+    nd.clipped = false
+    nd.first_child = -1
+    nd.last_child = -1
+}
+
+// Preserve the site's own controls above each of the two panes.
+func arrangePane(doc: &mut Document, box: i32) -> i32 {
+    let side = doc.nodes[box as usize].parent
+    if side <= 0 {
+        return 0
+    }
+    let pane = &mut doc.nodes[side as usize]
+    pane.req_w = 0
+    pane.req_h = 0
+    pane.display = DISP_BLOCK
+    let parent = pane.parent
+    var c = pane.first_child
+    while c > 0 && c != box {
+        var tabbar = doc.nodes[c as usize]
+        if tabbar.kind == NODE_ELEM && tabbar.display != DISP_NONE && tabbar.first_child > 0 {
+            rowStyle(&mut tabbar)
+            doc.nodes[c as usize] = tabbar
+            var item = tabbar.first_child
+            while item > 0 {
+                var tab = doc.nodes[item as usize]
+                if tab.kind == NODE_ELEM && tab.display != DISP_NONE {
+                    tab.req_w = 0
+                    tab.req_h = 0
+                    tab.grow = 1
+                    tab.pad = 6
+                    tab.padRight = 4
+                    tab.padTop = 4
+                    tab.padBottom = 4
+                    tab.margin = 0
+                    tab.marginRight = 0
+                    tab.has_bg = false
+                    tab.fg = 0x001e584bu32
+                    doc.nodes[item as usize] = tab
+                    if tab.first_child > 0 {
+                        doc.nodes[tab.first_child as usize].fg = tab.fg
+                    }
+                }
+                item = tab.next_sibling
+            }
+        }
+        c = tabbar.next_sibling
+    }
+    return parent
+}
+
+func inEditorTabs(doc: &Document, node: i32, host: i32) -> bool {
+    let pane = doc.nodes[host as usize].parent
+    var parent = doc.nodes[node as usize].parent
+    while parent > 0 && parent != host {
+        if parent == pane {
+            return true
+        }
+        parent = doc.nodes[parent as usize].parent
+    }
+    return false
+}
+
+func displayEditor(e: &mut Editor, vm: &Runtime, doc: &Document, screen: &mut Document, runtime: []u8, vw: i32) -> bool {
+    let vnode = vm.editor
+    let props = editorField(vm, vnode, "props")
+    let file = editorField(vm, props, "filename")
+    let value = editorField(vm, props, "value")
+    let slot = editorField(vm, vnode, "el")
+    if !vm.cellSource || !vm.editorEnabled || file.kind != JString || file.size == 0 || file.size > e.file.len || value.kind != JString || value.size > e.past[0].bytes.len || slot.kind != JElement || slot.n <= 0 || slot.n as usize >= doc.node_count || !connected(doc, slot.n) {
+        return false
+    }
+    let host = doc.nodes[slot.n as usize].parent
+    if host <= 0 || doc.node_count + 16 > doc.nodes.len {
+        return false
+    }
+    let filename = rawValue(vm, file)
+    let bytes = rawValue(vm, value)
+    let sameFile = text.Equal(e.file[..e.fileLen], filename)
+    let current = &e.past[e.selected]
+    if !sameFile || !text.Equal(current.bytes[..current.size], bytes) {
+        if !sameFile {
+            changeFile(e, filename, bytes)
+        } else {
+            history(e, bytes, bytes.len)
+        }
+        if filename.as_str().ends_with(".vue") {
+            let _ready = openView(&mut e.view, runtime, filename, &e.past[e.selected])
+        }
+    }
+    copyDom(screen, doc)
+    for i in 0..vm.listenerCount {
+        let listener = vm.listeners[i]
+        if listener.node > 0 && listener.node as usize < doc.node_count && text.Equal(NodeTag(doc, listener.node), b"div") && text.Equal(rawValue(vm, listener.event), b"click") && inEditorTabs(doc, listener.node, host) {
+            let _role = SetAttr(screen, listener.node, b"role", b"tab")
+        }
+    }
+    screen.usedPixels = text.Put(screen.rgba[..], 0, doc.rgba[..doc.usedPixels])
+    e.first = screen.node_count
+    for i in e.first..e.mapped.len {
+        e.mapped[i] = 0
+    }
+    editorPane(screen, host)
+    let bar = editorBar(screen, host, filename)
+    e.undo = editorButton(screen, bar, b"Undo", e.selected > 0, false)
+    e.redo = editorButton(screen, bar, b"Redo", e.selected < e.last, false)
+    e.run = editorButton(screen, bar, b"Run", true, true)
+    e.source = addPanel(screen, host, b"textarea", b"")
+    if e.source <= 0 || e.run <= 0 || e.undo <= 0 || e.redo <= 0 || !SetAttr(screen, e.source, b"value", bytes) || !SetAttr(screen, e.source, b"aria-label", filename) {
+        return false
+    }
+    var field = screen.nodes[e.source as usize]
+    field.codeEditor = true
+    field.caret = e.past[e.selected].cursor
+    field.focused = e.focus == 1
+    field.req_h = 358
+    field.bg = 0x00172131u32
+    field.has_bg = true
+    screen.nodes[e.source as usize] = field
+    let anchor = vm.previewSlot
+    if anchor > 0 && anchor as usize < doc.node_count && connected(doc, anchor) {
+        let target = doc.nodes[anchor as usize].parent
+        if target <= 0 || target == host {
+            return false
+        }
+        editorPane(screen, target)
+        let right = screen.nodes[target as usize].parent
+        let shell = arrangePane(screen, host)
+        if shell > 0 && shell == arrangePane(screen, target) {
+            var split = screen.nodes[shell as usize]
+            split.display = if vw >= 800 {
+                DISP_GRID
+            } else {
+                DISP_BLOCK
+            }
+            split.grid_cols = 2
+            split.gap = 10
+            split.pad = 10
+            split.padRight = 10
+            split.req_h = 0
+            split.req_w = 0
+            screen.nodes[shell as usize] = split
+            var child = split.first_child
+            while child > 0 {
+                if child != right && child != screen.nodes[host as usize].parent {
+                    screen.nodes[child as usize].display = DISP_NONE
+                }
+                child = screen.nodes[child as usize].next_sibling
+            }
+        }
+        screen.nodes[target as usize].req_h = 399
+        let info = editorField(vm, vm.outputNode, "props")
+        let outSlot = editorField(vm, vm.outputNode, "el")
+        let mode = editorField(vm, info, "mode")
+        if mode.kind == JString && outSlot.kind == JElement && outSlot.n > 0 && outSlot.n as usize < doc.node_count && doc.nodes[outSlot.n as usize].parent == target && connected(doc, outSlot.n) {
+            let tab = rawValue(vm, mode).as_str()
+            let input = editorField(vm, info, "value")
+            let activeSource = e.past[e.selected].bytes[..e.past[e.selected].size]
+            var output = if input.kind == JString {
+                rawValue(vm, input)
+            } else {
+                b""
+            }
+            if tab == "css" {
+                output = sfcBlock(activeSource, b"<style", b"</style>") ?? b""
+            }
+            if tab == "js" && e.view.valid && filename.as_str().ends_with(".vue") {
+                output = e.view.code.src[..e.view.code.used]
+            }
+            let top = editorBar(screen, target, if tab == "css" {
+                b"Styles"
+            } else if tab == "js" {
+                b"Render function"
+            } else {
+                b"Server output"
+            })
+            if top <= 0 {
+                return false
+            }
+            if output.len == 0 {
+                return addPanel(screen, target, b"p", if tab == "css" {
+                    b"No style block"
+                } else {
+                    b"No compiled output available"
+                }) > 0
+            }
+            let code = addPanel(screen, target, b"pre", b"")
+            if code <= 0 || !SetAttr(screen, code, b"value", output) {
+                return false
+            }
+            let nd = &mut screen.nodes[code as usize]
+            nd.codeEditor = true
+            nd.req_h = 358
+            nd.has_bg = true
+            nd.bg = 0x00172131u32
+            return true
+        }
+        let row = editorBar(screen, target, b"Live preview")
+        let body = addPanel(screen, target, b"div", b"")
+        if body <= 0 || row <= 0 {
+            return false
+        }
+        let box = &mut screen.nodes[body as usize]
+        box.pad = 24
+        box.padRight = 24
+        box.padTop = 20
+        if e.view.valid {
+            ApplyStylesAt(&mut e.view.document, vw / 2)
+            if !projectChildren(e, screen, body, 0, 0) {
+                return false
+            }
+        } else {
+            let _msg = SetNodeText(screen, body, b"Unable to render this component. Check the script setup, template and Vue imports.")
+        }
+    }
+    return true
+}

@@ -1,0 +1,68 @@
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.text
+)
+
+var corsSource: str
+
+var corsTarget: str
+
+var corsAttempts: usize
+
+var corsReplies: usize
+
+var corsTotal: usize
+
+// Keep this path independent of the local login and client certificate
+// paths. Rebuild both the network policy and the Origin in the supervisor.
+func corsRead(broker: &mut cell.CellHandle, page: []u8, packet: []u8, mut body: []mut u8) -> usize uses /proc:exec {
+    var offset: usize
+    let url = protocol.ReadField(packet, 1, &mut offset)
+    if url.is_none() || offset >= packet.len || !protocol.corsAllowed(corsSource.bytes(), corsTarget.bytes(), page, url.val) {
+        return 0
+    }
+    var policy = protocol.DefaultPolicy()
+    let checked = protocol.CheckNavigation(&policy, url.val)
+    if checked.err != 0 {
+        return 0
+    }
+    let parts = checked.val
+    policy.allow_origin_count = 1
+    policy.allow_origins[0] = url.val[parts.host_off..parts.host_off + parts.host_len].as_str()
+    var form: [2400]u8
+    let start = protocol.PutField(form[..], 0, corsSource.bytes())
+    if start == 0 || packet.len - offset > 2049 {
+        return 0
+    }
+    let n = text.Put(form[..], start, packet[offset..])
+    var pos: usize
+    if protocol.corsFields(form[..n], &mut pos).is_none() {
+        return 0
+    }
+    var req: [8192]u8
+    let bytes = fetchMessage(&policy, url.val, b"", form[..n], req[..])
+    if bytes == 0 {
+        return 0
+    }
+    corsAttempts += 1
+    let reply = ipcCall(broker, protocol.OP_NET_FETCH, protocol.CORS_DATA << 1u8, req[..bytes], fetchReply[..protocol.CORS_BYTES + 4096])
+    if reply.is_none() {
+        return 0
+    }
+    var final: [2048]u8
+    var end: usize
+    if reply.val.len < 2 || body.len < 2 {
+        return 0
+    }
+    let got = unpackFetch(&policy, reply.val, body[2..], final[..], &mut end)
+    if got.is_none() || !text.Equal(final[..end], url.val) {
+        return 0
+    }
+    corsReplies += 1
+    corsTotal += got.val.len
+    protocol.PutU16Le(body, 0, protocol.GetU16Le(reply.val, 0))
+    return got.val.len + 2
+}

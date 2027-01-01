@@ -202,7 +202,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         }
         if key.kind == JString {
             let name = rawValue(vm, key).as_str()
-            if name == "propertyIsEnumerable" || name == "hasOwnProperty" || name == "toString" {
+            if name == "isPrototypeOf" || name == "propertyIsEnumerable" || name == "hasOwnProperty" || name == "toString" {
                 return makeNative(vm, name.bytes())
             }
         }
@@ -276,7 +276,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return num(0)
         }
         if name == "bubbles" || name == "cancelable" {
-            return boolean(true)
+            return boolean(obj.n != 5)
         }
         if obj.n == 4 && name == "detail" {
             return Value.{ kind: JObject, n: obj.size as i32 }
@@ -287,11 +287,17 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         if name == "currentTarget" {
             return element(vm.current)
         }
+        if obj.n == 6 && (name == "key" || name == "code") {
+            return jsString(vm, b"Enter")
+        }
+        if obj.n == 6 && (name == "keyCode" || name == "which") {
+            return num(13)
+        }
         if name == "defaultPrevented" {
             return boolean(vm.prevented)
         }
         if name == "type" {
-            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal"]
+            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal", "blur", "keyup"]
             return jsString(vm, names[obj.n as usize].bytes())
         }
     }
@@ -395,7 +401,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             putMember(vm, fields.n as usize, key, proto)
             return proto
         }
-        let methods = ["prototype", "constructor", "toString", "hasOwnProperty", "propertyIsEnumerable", "bind", "call", "apply", "for", "keys", "assign", "getPrototypeOf", "setPrototypeOf", "create", "defineProperty", "defineProperties", "getOwnPropertyDescriptors", "getOwnPropertyDescriptor", "getOwnPropertyNames", "getOwnPropertySymbols", "hasOwn", "isArray", "is", "freeze", "seal", "isExtensible", "isFrozen", "now", "random", "raw", "floor", "ceil", "round", "trunc", "pop", "toLowerCase", "toUpperCase", "match", "trim", "test", "clz32", "isInteger", "slice", "concat", "push", "sort", "indexOf", "forEach", "map", "reduce", "filter", "find", "entries", "values", "join", "charAt", "charCodeAt", "replace", "split", "fromCharCode", "fromCodePoint", "resolve", "reject", "then", "log", "stringify", "parse"]
+        let methods = ["prototype", "constructor", "toString", "isPrototypeOf", "hasOwnProperty", "propertyIsEnumerable", "bind", "call", "apply", "for", "keys", "assign", "getPrototypeOf", "setPrototypeOf", "create", "defineProperty", "defineProperties", "getOwnPropertyDescriptors", "getOwnPropertyDescriptor", "getOwnPropertyNames", "getOwnPropertySymbols", "hasOwn", "isArray", "is", "freeze", "seal", "isExtensible", "isFrozen", "now", "random", "raw", "floor", "ceil", "round", "trunc", "pop", "toLowerCase", "toUpperCase", "match", "trim", "test", "clz32", "isInteger", "slice", "concat", "push", "sort", "indexOf", "forEach", "map", "reduce", "filter", "find", "entries", "values", "join", "charAt", "charCodeAt", "replace", "split", "fromCharCode", "fromCodePoint", "resolve", "reject", "then", "log", "stringify", "parse"]
         for i in 0..methods.len {
             if name == methods[i] {
                 return Value.{ kind: JNative, n: key.n, size: key.size }

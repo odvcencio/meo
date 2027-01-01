@@ -13,8 +13,20 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     } else {
         Value.{  }
     }
-    if receiver.kind == JObject && method == "getTime" && vm.objects[receiver.n as usize].bound.kind == JNumber {
-        return vm.objects[receiver.n as usize].bound
+    if first.kind == JProxy && (method == "entries" || method == "keys" || method == "values") && (global || (receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Object")) {
+        return proxyEntries(st, doc, first, method)
+    }
+    if global && method == "XMLHttpRequest" {
+        return newXhr(vm)
+    }
+    if receiver.kind == JXhr {
+        return xhrCall(st, doc, receiver, method, args)
+    }
+    if isDate(vm, receiver) {
+        return dateCall(vm, receiver, method, args)
+    }
+    if receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Date" && method == "UTC" {
+        return epoch(vm, args, true)
     }
     if method == "fromCodePoint" {
         var bytes: [128]u8
@@ -50,7 +62,8 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         if vm.failed {
             return Value.{  }
         }
-        vm.objects[date.n as usize].bound = num(st.steps as i32)
+        vm.objects[date.n as usize].date = true
+        vm.objects[date.n as usize].bound = dateValue(vm, args)
         putMember(vm, date.n as usize, jsString(vm, b"getTime"), makeNative(vm, b"getTime"))
         return date
     }
@@ -492,6 +505,38 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if (receiver.kind == JFunction || receiver.kind == JBound) && method == "call" && args.len > 0 {
         return invokeJs(st, doc, receiver, args[1..], first)
     }
+    if method == "isPrototypeOf" {
+        if objectLike(receiver) && objectLike(first) {
+            var parent = vm.objects[first.n as usize].proto
+            for depth in 0..32 {
+                if parent == 0 {
+                    break
+                }
+                if parent == receiver.n as usize {
+                    return boolean(true)
+                }
+                parent = vm.objects[parent].proto
+            }
+        }
+        return boolean(false)
+    }
+    if method == "assign" && first.kind == JStyle && (global || (receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Object")) {
+        for i in 1..args.len {
+            if !objectLike(args[i]) {
+                continue
+            }
+            var j = vm.objects[args[i].n as usize].head
+            while j != 0 && tick(st) {
+                let field = vm.props[j]
+                j = field.prev
+                if field.hidden || field.key.kind != JString {
+                    continue
+                }
+                let _accepted = assignStyle(doc, first.n, rawValue(vm, field.key), jsText(vm, field.value))
+            }
+        }
+        return first
+    }
     if method == "propertyIsEnumerable" {
         if !objectLike(receiver) {
             return boolean(false)
@@ -565,8 +610,23 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             return nativeCall(st, doc, first, "toString", args[1..])
         }
         if method == "call" && api == "toString" {
-            return jsString(vm, match first.kind {
+            if objectLike(first) {
+                let tag = readMember(vm, first.n as usize, Value.{ kind: JSymbol, n: -2 })
+                if tag.kind == JString {
+                    return joinStrings(vm, joinStrings(vm, jsString(vm, b"[object "), tag), jsString(vm, b"]"))
+                }
+            }
+            if isDate(vm, first) {
+                return jsString(vm, b"[object Date]")
+            }
+            let tagKind = if first.kind == JObject && vm.objects[first.n as usize].boxed {
+                vm.objects[first.n as usize].bound.kind
+            } else {
+                first.kind
+            }
+            return jsString(vm, match tagKind {
                 JFunction => b"[object Function]",
+                JFraction => b"[object Number]",
                 JArray => b"[object Array]",
                 JString => b"[object String]",
                 JNumber => b"[object Number]",
@@ -598,7 +658,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             return created
         }
         if api == "Date" && method == "now" {
-            return num(st.steps as i32)
+            return realNumber(vm, vm.epochSeconds as f64 * 1000.0)
         }
         if api == "Object" || api == "Array" {
             return builtinObject(vm, method, args)
@@ -888,6 +948,10 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                     2i32
                 } else if name == "DOMContentLoaded" {
                     3i32
+                } else if name == "blur" {
+                    5i32
+                } else if name == "keyup" {
+                    6i32
                 } else {
                     0i32
                 }
@@ -900,6 +964,9 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                     ok = false
                 }
             }
+        }
+        if name == "blur" {
+            break
         }
         node = doc.nodes[node as usize].parent
     }

@@ -77,6 +77,7 @@ func copyMarkup(doc: &mut Document, parent: i32, src: &Document, root: i32, dept
             return false
         }
         doc.nodes[child as usize].inertResource = true
+        doc.nodes[child as usize].spaceBefore = node.spaceBefore
         doc.nodes[child as usize].svgElement = vector
         doc.nodes[child as usize].tag_off = off
         doc.nodes[child as usize].tag_len = len

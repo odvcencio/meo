@@ -1,6 +1,9 @@
 pkg meo.engine
 
-import meo.protocol
+import (
+    meo.protocol
+    std.text
+)
 
 func declaration(vm: &mut Runtime, p: &mut JsParser, hoisted: bool) -> usize {
     var head: usize
@@ -110,20 +113,34 @@ func jsStatement(vm: &mut Runtime, p: &mut JsParser) -> usize {
             let label = parseName(vm, p)
             expect(p, ":")
             let body = jsStatement(vm, p)
-            return syntax(vm, p, Block, label, body, 0, 0)
+            let block = syntax(vm, p, Block, label, body, 0, 0)
+            let loop = if vm.code[body].op == Block {
+                vm.code[body].b
+            } else {
+                body
+            }
+            if block != 0 && loop != 0 && (vm.code[loop].op == Loop || vm.code[loop].op == Iterate || vm.code[loop].op == Enumerate) {
+                vm.code[block].b = loop
+                vm.code[block].labels = vm.code[loop].labels
+                vm.code[loop].labels = block as u32
+            }
+            return block
         }
     }
-    if acceptToken(p, "continue") {
-        let _end = acceptToken(p, ";")
-        return syntax(vm, p, BreakStmt, Value.{  }, 1, 0, 0)
-    }
-    if acceptToken(p, "break") {
+    let again = p.token.as_str() == "continue"
+    if again || p.token.as_str() == "break" {
+        let end = p.pos
+        lex(p)
         var label: Value
-        if p.token.len > 0 && nameByte(p.token[0]) {
+        if p.token.len > 0 && nameByte(p.token[0]) && text.FindByte(p.src[end..p.start], 10).is_none() && text.FindByte(p.src[end..p.start], 13).is_none() {
             label = parseName(vm, p)
         }
         let _end = acceptToken(p, ";")
-        return syntax(vm, p, BreakStmt, label, 0, 0, 0)
+        return syntax(vm, p, BreakStmt, label, if again {
+            1usize
+        } else {
+            0usize
+        }, 0, 0)
     }
     if acceptToken(p, "switch") {
         expect(p, "(")
@@ -252,7 +269,7 @@ func jsStatement(vm: &mut Runtime, p: &mut JsParser) -> usize {
         if init != 0 {
             vm.code[init].next = loop
         }
-        return syntax(vm, p, Block, Value.{  }, init, 0, if decl && !hoisted {
+        return syntax(vm, p, Block, Value.{  }, init, loop, if decl && !hoisted {
             1usize
         } else {
             0usize

@@ -43,6 +43,10 @@ func proxyAccess(st: &mut ScriptState, doc: &mut Document, proxy: Value, key: Va
             let args = [target, key, val, proxy]
             return invokeJs(st, doc, trap, args[..], handler)
         }
+        if method == "ownKeys" {
+            let only = [target]
+            return invokeJs(st, doc, trap, only[..], handler)
+        }
         let args = [target, key, proxy]
         let count = if method == "has" {
             2usize
@@ -53,6 +57,9 @@ func proxyAccess(st: &mut ScriptState, doc: &mut Document, proxy: Value, key: Va
     }
     if target.kind == JProxy {
         return proxyAccess(st, doc, target, key, val, method)
+    }
+    if method == "ownKeys" {
+        return objectKeys(vm, target)
     }
     if method == "get" {
         return jsGet(st, doc, target, key)
@@ -71,6 +78,9 @@ func jsReflect(st: &mut ScriptState, doc: &mut Document, method: str, args: []Va
     }
     let target = args[0]
     if method == "ownKeys" {
+        if target.kind == JProxy {
+            return proxyAccess(st, doc, target, Value.{  }, Value.{  }, "ownKeys")
+        }
         return objectKeys(vm, target)
     }
     if method == "getPrototypeOf" || method == "defineProperty" {
@@ -94,4 +104,43 @@ func jsReflect(st: &mut ScriptState, doc: &mut Document, method: str, args: []Va
         return boolean(inheritedSlot(vm, target.n as usize, key) != 0)
     }
     return jsFail(vm)
+}
+
+// Vue tracks iteration separately from individual property reads. Run
+// both traps so an added file invalidates an Object.entries computed ref.
+func proxyEntries(st: &mut ScriptState, doc: &mut Document, proxy: Value, method: str) -> Value {
+    let vm = &mut st.vm
+    let target = proxyTarget(vm, proxy)
+    let keys = proxyAccess(st, doc, proxy, Value.{  }, Value.{  }, "ownKeys")
+    if !objectLike(target) || keys.kind != JArray {
+        return jsFail(vm)
+    }
+    let result = allocObject(vm, JArray, 0)
+    for i in 0..sequenceLength(vm, keys) {
+        if vm.failed || !tick(st) {
+            return jsFail(vm)
+        }
+        let key = readMember(vm, keys.n as usize, num(i as i32))
+        if key.kind != JString && key.kind != JNumber {
+            continue
+        }
+        let slot = findMember(vm, target.n as usize, key)
+        if slot == 0 || vm.props[slot].hidden {
+            continue
+        }
+        if method == "keys" {
+            jsPush(vm, result, key)
+            continue
+        }
+        let value = jsGet(st, doc, proxy, key)
+        if method == "entries" {
+            let pair = allocObject(vm, JArray, 0)
+            jsPush(vm, pair, key)
+            jsPush(vm, pair, value)
+            jsPush(vm, result, pair)
+        } else {
+            jsPush(vm, result, value)
+        }
+    }
+    return result
 }

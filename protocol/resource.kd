@@ -14,6 +14,8 @@ const (
     KDB_POST: u8 = 8
     PAGE_POST: u8 = 9
     JS_PAIR: u8 = 10
+    CORS_DATA: u8 = 11
+    CORS_BYTES: usize = 262144
     PAIR_BYTES: usize = 4105
     FORM_BYTES: usize = 8192
     FORM_REQUEST: usize = 10246

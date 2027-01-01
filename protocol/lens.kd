@@ -9,6 +9,7 @@ struct Element {
     role: []u8,
     label: []u8,
     focused: bool,
+    multiline: bool,
     x: i32,
     y: i32,
     w: i32,
@@ -43,7 +44,9 @@ func EncodeLens(height: i32, scroll: i32, title: []u8, nodes: []AXNode, pool: []
         PutI32Le(out, pos + 8, n.y)
         PutI32Le(out, pos + 12, n.w)
         PutI32Le(out, pos + 16, n.h)
-        PutU32Le(out, pos + 20, if n.focused {
+        PutU32Le(out, pos + 20, if n.focused && n.multiline {
+            3u32
+        } else if n.focused {
             1u32
         } else {
             0u32
@@ -81,7 +84,7 @@ func DecodeLens(raw: []u8, lens: &mut Lens) -> bool {
         if role.is_none() || label.is_none() {
             return false
         }
-        lens.items[i] = Element.{ id: GetU32Le(raw, at), x: GetI32Le(raw, at + 4), y: GetI32Le(raw, at + 8), w: GetI32Le(raw, at + 12), h: GetI32Le(raw, at + 16), focused: GetU32Le(raw, at + 20) != 0u32, role: role.val, label: label.val }
+        lens.items[i] = Element.{ id: GetU32Le(raw, at), x: GetI32Le(raw, at + 4), y: GetI32Le(raw, at + 8), w: GetI32Le(raw, at + 12), h: GetI32Le(raw, at + 16), focused: (GetU32Le(raw, at + 20) & 1u32) != 0u32, multiline: (GetU32Le(raw, at + 20) & 2u32) != 0u32, role: role.val, label: label.val }
     }
     if pos != raw.len {
         return false

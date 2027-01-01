@@ -1,0 +1,82 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+func syntaxColor(token: []u8) -> u32 {
+    let c = token[0]
+    if c == 34 || c == 39 || c == 96 {
+        return 0x00a8e3c2u32
+    }
+    if c >= 48 && c <= 57 {
+        return 0x00f8c98fu32
+    }
+    let word = token.as_str()
+    if word == "const" || word == "import" || word == "from" || word == "return" || word == "function" || word == "let" {
+        return 0x00d7b4fcu32
+    }
+    if word == "script" || word == "template" || word == "style" || word == "input" || word == "button" || word == "h1" || word == "p" {
+        return 0x0080d8fbu32
+    }
+    if !nameByte(c) {
+        return 0x009aafc7u32
+    }
+    return 0x00e1e9f5u32
+}
+
+func paintCode(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) {
+    let field = &doc.nodes[idx as usize]
+    let src = GetAttr(doc, idx, b"value") ?? b""
+    let width = field.lw - 62
+    if field.caret > src.len || width < 10 {
+        return
+    }
+    let x = field.lx + 49
+    let y = field.ly - ps.scroll
+    var top = firstRow(src, field.caret)
+    if !field.focused {
+        top = 0
+    }
+    emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, x - 12, y + 8, 1, field.lh - 16, 0x0038495eu32)
+    var start: usize
+    for row in 0..top + 15 {
+        let end = rowEnd(src, start)
+        if row >= top {
+            let line = y + 10 + 22 * (row - top) as i32
+            var digits: [16]u8
+            let label = format(digits[..], "{}", row + 1) ?? ""
+            emitText(ps, vw, vh, x - 20 - protocol.Measure(label.bytes(), 1, false), line, 34, 22, 1, false, false, 0x008698aeu32, label.bytes())
+            var left = start
+            if field.focused && field.caret >= start && field.caret <= end {
+                var widthToCaret = protocol.Measure(src[start..field.caret], 1, false)
+                while widthToCaret >= width && left < field.caret {
+                    widthToCaret -= protocol.Advance(protocol.ReadChar(src, &mut left), 1, false)
+                }
+                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, x - 6, line, width + 10, 22, 0x00253449u32)
+                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, x + widthToCaret, line + 1, 2, 19, 0x0066e8beu32)
+            }
+            let content = src[left..left + protocol.Fit(src[left..end], width, 1, false)]
+            var p = JsParser.{ src: content }
+            var pos = x
+            var last: usize
+            lex(&mut p)
+            while p.token.len > 0 {
+                pos += protocol.Measure(content[last..p.start], 1, false)
+                let w = protocol.Measure(p.token, 1, false)
+                emitText(ps, vw, vh, pos, line, w, 22, 1, false, false, syntaxColor(p.token), p.token)
+                pos += w
+                last = p.pos
+                lex(&mut p)
+            }
+            if last < content.len {
+                emitText(ps, vw, vh, pos, line, width, 22, 1, false, false, 0x008698aeu32, content[last..])
+            }
+        }
+        if end == src.len {
+            break
+        }
+        start = end + 1
+    }
+}

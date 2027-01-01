@@ -625,6 +625,31 @@ func WindowAction(b: &mut Browser, ev: &window.WindowEvent) -> u8 {
         filter(b)
         return REDRAW
     }
+    if left || right || up || down || home || end || shortcut == 52 || shortcut == 29 {
+        for i in 0..b.lens.count {
+            let field = b.lens.items[i]
+            if field.focused && field.multiline {
+                b.key = if left {
+                    1u8
+                } else if right {
+                    2u8
+                } else if up {
+                    3u8
+                } else if down {
+                    4u8
+                } else if home {
+                    5u8
+                } else if end {
+                    6u8
+                } else if shortcut == 52 {
+                    26u8
+                } else {
+                    25u8
+                }
+                return TYPE
+            }
+        }
+    }
     if up || down || prev || next || home || end {
         var y = b.lens.scroll
         if home {

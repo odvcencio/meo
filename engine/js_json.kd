@@ -14,7 +14,7 @@ func parseJsonValue(vm: &mut Runtime, source: []u8) -> Value {
 // insertion order, bounding both nesting and the total bytes produced.
 struct Encoder {
     writer: json.JsonBuf,
-    out: [32768]u8,
+    out: [262144]u8,
     path: [12]i32,
     order: [8192]usize,
     count: usize,
@@ -87,11 +87,16 @@ func encodeValue(vm: &mut Runtime, enc: &mut Encoder, value: Value, depth: usize
     return !vm.failed
 }
 
+// A renderer processes one script job at a time. Encoding walks only
+// own data fields and cannot reenter the VM. Keep the response buffer
+// off the native stack, including when called from a deep promise chain.
+var enc: Encoder
+
 func stringify(vm: &mut Runtime, value: Value) -> Value {
     if value.kind == JUndefined || value.kind == JFunction {
         return Value.{  }
     }
-    var enc: Encoder
+    enc.count = 0
     enc.writer = json.JsonInit(enc.out.len)
     enc.remaining = 16384
     if !encodeValue(vm, &mut enc, value, 0) {

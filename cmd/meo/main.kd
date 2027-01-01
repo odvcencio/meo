@@ -71,6 +71,8 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --mcp-stdio               Read one JSON-RPC request per line")
             println("  --allow-origin HOST       Limit navigation to named hosts (repeatable)")
             println("  --allow-local             Permit local navigation")
+            println("  --vue-preview             Enable the native Vue editor and load the pinned Vue runtime from jsDelivr")
+            println("  --allow-cors FROM TO      Permit anonymous JSON GETs and simple POSTs between these HTTPS origins")
             println("  --allow-post-origin URL   Permit agent form submissions to this HTTPS origin")
             println("  --allow-mutate            Permit agent input, scrolling and tab controls")
             println("  --script-stats            Show renderer script counts after navigation")
@@ -90,6 +92,8 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             } else {
                 identityKey = os.argv(i)
             }
+        } else if a == "--vue-preview" {
+            previewEnabled = true
         } else if a == "--script-stats" {
             showScripts = true
         } else if a == "--desktop-web" {
@@ -161,6 +165,16 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         } else if a == "--plan9" && i + 1 < os.argc() {
             i += 1
             plan9Addr = os.argv(i)
+        } else if a == "--allow-cors" && i + 2 < os.argc() {
+            if corsSource.len != 0 {
+                return 2
+            }
+            corsSource = os.argv(i + 1)
+            corsTarget = os.argv(i + 2)
+            i += 2
+            if !protocol.corsPair(corsSource.bytes(), corsTarget.bytes()) {
+                return 2
+            }
         } else if a == "--allow-post-origin" && i + 1 < os.argc() {
             i += 1
             postOrigin = os.argv(i)
@@ -299,7 +313,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             return 1
         }
         let data = r.val
-        println("scripts bytes={} largest={} completed={} failed={} steps={} literals={}", protocol.GetU32Le(data, 0), protocol.GetU32Le(data, 4), protocol.GetU32Le(data, 8), protocol.GetU32Le(data, 12), protocol.GetU32Le(data, 16), protocol.GetU32Le(data, 20))
+        println("scripts bytes={} largest={} completed={} failed={} steps={} literals={} cors_requests={} cors_replies={} cors_bytes={}", protocol.GetU32Le(data, 0), protocol.GetU32Le(data, 4), protocol.GetU32Le(data, 8), protocol.GetU32Le(data, 12), protocol.GetU32Le(data, 16), protocol.GetU32Le(data, 20), corsAttempts, corsReplies, corsTotal)
     }
     if dumpA11y {
         let r = ipcCall(&mut originRes.val, protocol.OP_QUERY_A11Y, 1u8, b"", scratch[..])

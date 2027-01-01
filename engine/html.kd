@@ -94,6 +94,8 @@ struct DomNode {
     req_w: i32,
     req_h: i32,
     // Interactive state.
+    codeEditor: bool,
+    caret: usize,
     focused: bool,
     checked: bool,
     disabled: bool,

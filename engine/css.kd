@@ -316,9 +316,17 @@ func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
         doc.nodes[idx as usize].bold = true
         doc.nodes[idx as usize].margin = 4i32
     } else if text.Equal(tag, b"input") {
-        doc.nodes[idx as usize].bg = 0x001e293bu32
+        doc.nodes[idx as usize].bg = if linked {
+            0x00ffffffu32
+        } else {
+            0x001e293bu32
+        }
         doc.nodes[idx as usize].has_bg = true
-        doc.nodes[idx as usize].fg = 0x00f8fafcu32
+        doc.nodes[idx as usize].fg = if linked {
+            0x00111827u32
+        } else {
+            0x00f8fafcu32
+        }
         doc.nodes[idx as usize].border_color = 0x00475569u32
         doc.nodes[idx as usize].has_border = true
         doc.nodes[idx as usize].pad = 6i32

@@ -1,0 +1,192 @@
+pkg meo.engine
+
+import std.text
+
+// Observe a mounted Vue editor component's public props and change
+// callback. Never substitute page content or scrape a bundle for strings.
+func editorField(vm: &Runtime, obj: Value, name: str) -> Value {
+    if obj.kind == JObject && obj.n > 0 && obj.n as usize <= vm.allocated {
+        var i = vm.objects[obj.n as usize].head
+        while i > 0 {
+            let m = vm.props[i]
+            if m.key.kind == JString && rawValue(vm, m.key).as_str() == name {
+                return m.value
+            }
+            i = m.prev
+        }
+    }
+    return Value.{  }
+}
+
+func observeEditor(vm: &mut Runtime, index: usize) {
+    let node = Value.{ kind: JObject, n: index as i32 }
+    if !truth(editorField(vm, node, "__v_isVNode")) {
+        return
+    }
+    let component = editorField(vm, node, "type")
+    let name = editorField(vm, component, "__name")
+    if name.kind == JString && rawValue(vm, name).as_str() == "Sandbox" {
+        vm.previewSlot = editorField(vm, node, "el").n
+    }
+    let kind = editorField(vm, component, "editorType")
+    if kind.kind != JString || rawValue(vm, kind).as_str() != "monaco" {
+        return
+    }
+    let props = editorField(vm, node, "props")
+    if editorField(vm, props, "mode").kind == JString && editorField(vm, props, "readonly").kind != JUndefined && editorField(vm, props, "onChange").kind == JUndefined {
+        vm.outputNode = node
+        vm.keep = true
+        return
+    }
+    if editorField(vm, props, "filename").kind == JString && editorField(vm, props, "value").kind == JString && editorField(vm, props, "onChange").kind == JFunction && !truth(editorField(vm, props, "readonly")) {
+        vm.editor = node
+        vm.keep = true
+    }
+}
+
+func editorChange(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
+    let vm = &mut st.vm
+    if vm.members > vm.props.len * 3 / 4 || vm.allocated > vm.objects.len * 4 / 5 {
+        collectFrames(vm)
+    }
+    let props = editorField(vm, vm.editor, "props")
+    let change = editorField(vm, props, "onChange")
+    if change.kind != JFunction {
+        return false
+    }
+    st.steps = 0
+    st.aborted = false
+    vm.failed = false
+    vm.returning = false
+    vm.paused = false
+    enterTurn(vm)
+    defer leaveTurn(vm)
+    let args = [jsString(vm, src)]
+    let _result = invokeJs(st, doc, change, args[..], Value.{  })
+    drainJs(st, doc)
+    return !vm.failed && !st.aborted
+}
+
+// A view is owned by one origin renderer. Only the projected DOM and
+// user input are shared with the host's display pipeline. The preview
+// never enters the page's job queue, navigation or credential handlers.
+struct VueView {
+    files: [8]VueFile,
+    fileCount: usize,
+    js: ScriptState,
+    document: Document,
+    code: RenderSource,
+    syntax: [49152]Syntax,
+    slots: [65536]Member,
+    objects: [16384]JsObject,
+    arena: [2097152]u8,
+    valid: bool,
+}
+
+// Retain only components the editor has opened during this navigation.
+// Import resolution never consults a filesystem or the network.
+struct VueFile {
+    name: [192]u8,
+    size: usize,
+    source: Revision,
+    edits: [16]Revision,
+    selected: usize,
+    last: usize,
+    saved: bool,
+}
+
+func fileIndex(view: &VueView, name: []u8) -> usize {
+    for i in 0..view.fileCount {
+        if text.Equal(view.files[i].name[..view.files[i].size], name) {
+            return i
+        }
+    }
+    return view.fileCount
+}
+
+// Restoring a tab is safe only while its contents still match Vue's
+// value. Site changes, imports and renames can replace a file in place.
+func changeFile(e: &mut Editor, name: []u8, bytes: []u8) {
+    let old = fileIndex(&e.view, e.file[..e.fileLen])
+    if old < e.view.fileCount {
+        let previous = &mut e.view.files[old]
+        previous.edits = e.past
+        previous.selected = e.selected
+        previous.last = e.last
+        previous.saved = true
+    }
+    e.fileLen = text.Put(e.file[..], 0, name)
+    e.focus = 0
+    let index = fileIndex(&e.view, name)
+    if index < e.view.fileCount {
+        let file = &e.view.files[index]
+        if file.saved && text.Equal(bytes, file.source.bytes[..file.source.size]) {
+            e.past = file.edits
+            e.selected = file.selected
+            e.last = file.last
+            return
+        }
+    }
+    e.selected = 0
+    e.last = 0
+    e.past[0].size = text.Put(e.past[0].bytes[..], 0, bytes)
+    e.past[0].cursor = bytes.len
+}
+
+func rememberFile(view: &mut VueView, name: []u8, source: &Revision) {
+    if !name.as_str().ends_with(".vue") || name.len > 192 {
+        return
+    }
+    let slot = fileIndex(view, name)
+    if slot == view.files.len {
+        return
+    }
+    let item = &mut view.files[slot]
+    item.size = text.Put(item.name[..], 0, name)
+    item.source = *source
+    item.saved = false
+    if slot == view.fileCount {
+        view.fileCount += 1
+    }
+}
+
+func compileActive(view: &mut VueView, file: []u8, entry: &Revision) -> bool {
+    rememberFile(view, file, entry)
+    let active = fileIndex(view, file)
+    let files = view.files[..view.fileCount]
+    // Keep the entry component on screen while editing a dependency.
+    // A newly created file can also run independently before import.
+    if active < view.fileCount {
+        for i in 0..view.fileCount {
+            let root = &view.files[i]
+            let name = root.name[..root.size]
+            if i != active && (name.as_str() == "App.vue" || name.as_str().ends_with("/App.vue")) {
+                let built = compileProject(&mut view.code, &mut view.document, files, name, root.source.bytes[..root.source.size])
+                if view.code.included[active] {
+                    return built
+                }
+            }
+        }
+    }
+    return compileProject(&mut view.code, &mut view.document, files, file, entry.bytes[..entry.size])
+}
+
+func openView(view: &mut VueView, runtime: []u8, file: []u8, entry: &Revision) -> bool {
+    view.valid = false
+    let st = &mut view.js
+    InitScript(st)
+    // The preview has no need for literal eval or any resource loader.
+    st.vm.code = view.syntax[..]
+    st.vm.props = view.slots[..]
+    st.vm.objects = view.objects[..]
+    st.vm.arena = view.arena[..]
+    view.objects[1] = JsObject.{  }
+    if !compileActive(view, file, entry) {
+        return false
+    }
+    if !runClassic(st, &mut view.document, runtime) {
+        return false
+    }
+    view.valid = runClassic(st, &mut view.document, view.code.src[..view.code.used])
+    return view.valid
+}

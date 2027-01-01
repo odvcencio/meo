@@ -1,0 +1,500 @@
+// Translate the template in a Vue single-file component to render
+// functions. This runs in meo-origin. The generated code only runs in
+// the preview VM, with its own window, DOM, storage, jobs and globals.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+struct RenderSource {
+    src: [65536]u8,
+    used: usize,
+    bad: bool,
+    components: [8][]u8,
+    imports: usize,
+    styles: [9][]u8,
+    modules: usize,
+    included: [8]bool,
+    refs: [64][]u8,
+    count: usize,
+}
+
+func emitJs(out: &mut RenderSource, bytes: []u8) {
+    if out.bad || bytes.len > out.src.len - out.used {
+        out.bad = true
+        return
+    }
+    out.used = text.Put(out.src[..], out.used, bytes)
+}
+
+func emitQuoted(out: &mut RenderSource, bytes: []u8) {
+    let dest = out.src[out.used..]
+    var w = json.JsonInit(dest.len)
+    json.StrVal(&mut w, dest, bytes)
+    let s = json.JsonText(&w, dest)
+    if s.err != 0 {
+        out.bad = true
+        return
+    }
+    out.used += s.val.len
+}
+
+// Compile local default imports inside the parent's setup function.
+// Each component has its own binding names. The module budget bounds
+// cycles and limits the combined work across the entire preview.
+func localImport(out: &mut RenderSource, doc: &mut Document, files: []VueFile, file: []u8, p: &mut JsParser) -> bool {
+    let name = p.token
+    if name.len == 0 || !nameByte(name[0]) || out.imports == out.components.len {
+        return false
+    }
+    lex(p)
+    if !acceptToken(p, "from") || p.token.len < 9 || (p.token[0] != 34 && p.token[0] != 39) {
+        return false
+    }
+    let path = p.token[1..p.token.len - 1]
+    if !path.as_str().starts_with("./") || !path.as_str().ends_with(".vue") || text.FindByte(path[2..], 47).is_some() {
+        return false
+    }
+    var dir: usize
+    for i in 0..file.len {
+        if file[i] == 47 {
+            dir = i + 1
+        }
+    }
+    for i in 0..files.len {
+        let item = &files[i]
+        let target = item.name[..item.size]
+        if target.len <= dir || !text.Equal(target[..dir], file[..dir]) || !text.Equal(target[dir..], path[2..]) || text.Equal(target, file) {
+            continue
+        }
+        out.included[i] = true
+        emitJs(out, b"const ")
+        emitJs(out, name)
+        emitJs(out, b"=")
+        var previous: [8][]u8
+        for j in 0..out.imports {
+            previous[j] = out.components[j]
+        }
+        let before = out.imports
+        out.imports = 0
+        if !emitComponent(out, doc, files, target, item.source.bytes[..item.source.size]) {
+            return false
+        }
+        out.components = previous
+        out.components[before] = name
+        out.imports = before + 1
+        out.count = 0
+        emitJs(out, b";\n")
+        lex(p)
+        let _end = acceptToken(p, ";")
+        return true
+    }
+    return false
+}
+
+struct SetupMacro {
+    start: usize,
+    end: usize,
+    props: bool,
+}
+
+// Hoist runtime declarations once, as Vue component options. Replace
+// each macro call with the corresponding setup binding at its use site.
+func setupMacros(out: &mut RenderSource, script: []u8, calls: &mut [2]SetupMacro) -> usize {
+    var p = JsParser.{ src: script }
+    var count: usize
+    var previous = b""
+    lex(&mut p)
+    while p.token.len > 0 && !p.bad {
+        let token = p.token
+        if previous.as_str() == "." || (token.as_str() != "defineProps" && token.as_str() != "defineEmits") {
+            previous = token
+            lex(&mut p)
+            continue
+        }
+        let props = token.as_str() == "defineProps"
+        let start = p.start
+        lex(&mut p)
+        if !acceptToken(&mut p, "(") || count == 2 || (count == 1 && calls[0].props == props) {
+            out.bad = true
+            return 0
+        }
+        let arg = p.start
+        var depth = 1
+        while p.token.len > 0 && !p.bad {
+            if p.token.as_str() == "(" {
+                depth += 1
+            }
+            if p.token.as_str() == ")" {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            lex(&mut p)
+        }
+        if depth != 0 || p.bad {
+            out.bad = true
+            return 0
+        }
+        let values = script[arg..p.start]
+        calls[count] = SetupMacro.{ start: start, end: p.pos, props: props }
+        count += 1
+        if values.len > 0 {
+            emitJs(out, if props {
+                b"props:"
+            } else {
+                b"emits:"
+            })
+            emitJs(out, values)
+            emitJs(out, b",")
+        }
+        previous = p.token
+        lex(&mut p)
+    }
+    return count
+}
+
+func emitSetup(out: &mut RenderSource, doc: &mut Document, files: []VueFile, file: []u8, script: []u8) {
+    var calls: [2]SetupMacro
+    let macros = setupMacros(out, script, &mut calls)
+    if out.bad {
+        return
+    }
+    emitJs(out, if macros > 0 {
+        b"setup(__props,__ctx){"
+    } else {
+        b"setup(){"
+    })
+    var p = JsParser.{ src: script }
+    lex(&mut p)
+    // Bind named imports to the verified Vue runtime.
+    while p.token.as_str() == "import" && !p.bad {
+        lex(&mut p)
+        let start = p.start
+        if !acceptToken(&mut p, "{") {
+            if !localImport(out, doc, files, file, &mut p) {
+                out.bad = true
+                return
+            }
+            continue
+        }
+        while p.token.len > 0 && nameByte(p.token[0]) {
+            lex(&mut p)
+            if !acceptToken(&mut p, ",") {
+                break
+            }
+        }
+        let end = p.pos
+        if !acceptToken(&mut p, "}") || !acceptToken(&mut p, "from") || (p.token.as_str() != "'vue'" && p.token.as_str() != "\"vue\"") {
+            out.bad = true
+            return
+        }
+        emitJs(out, b"const ")
+        emitJs(out, script[start..end])
+        emitJs(out, b"=Vue;\n")
+        lex(&mut p)
+        let _semi = acceptToken(&mut p, ";")
+    }
+    var cursor = p.start
+    for i in 0..macros {
+        let call = calls[i]
+        if call.start < cursor {
+            out.bad = true
+            return
+        }
+        emitJs(out, script[cursor..call.start])
+        emitJs(out, if call.props {
+            b"__props"
+        } else {
+            b"__ctx.emit"
+        })
+        cursor = call.end
+    }
+    emitJs(out, script[cursor..])
+    emitJs(out, b"\n;")
+    while p.token.len > 0 && !p.bad {
+        if nameByte(p.token[0]) && out.count < out.refs.len {
+            let name = p.token
+            lex(&mut p)
+            if acceptToken(&mut p, "=") && (p.token.as_str() == "ref" || p.token.as_str() == "shallowRef" || p.token.as_str() == "computed") {
+                out.refs[out.count] = name
+                out.count += 1
+            }
+        } else {
+            lex(&mut p)
+        }
+    }
+    if p.bad {
+        out.bad = true
+    }
+}
+
+// Only unwrap top-level refs, preserving quoted text and member names.
+func renderExpr(out: &mut RenderSource, expr: []u8) {
+    var p = JsParser.{ src: expr }
+    var at: usize
+    var field = false
+    lex(&mut p)
+    while p.token.len != 0 && !p.bad {
+        if !field {
+            for i in 0..out.count {
+                if text.Equal(p.token, out.refs[i]) {
+                    emitJs(out, expr[at..p.pos])
+                    emitJs(out, b".value")
+                    at = p.pos
+                    break
+                }
+            }
+        }
+        field = p.token.as_str() == "." || p.token.as_str() == "?."
+        lex(&mut p)
+    }
+    if p.bad || text.TrimAscii(expr).len == 0 {
+        out.bad = true
+    }
+    emitJs(out, expr[at..])
+}
+
+func renderText(out: &mut RenderSource, source: []u8) {
+    var rest = source
+    while true {
+        let open = text.Find(rest, b"{{")
+        if open.is_none() {
+            emitQuoted(out, rest)
+            return
+        }
+        emitQuoted(out, rest[..open.val])
+        rest = rest[open.val + 2..]
+        let end = text.Find(rest, b"}}")
+        if end.is_none() {
+            out.bad = true
+            return
+        }
+        emitJs(out, b"+Vue.toDisplayString(")
+        renderExpr(out, rest[..end.val])
+        emitJs(out, b")+")
+        rest = rest[end.val + 2..]
+    }
+}
+
+func renderProp(out: &mut RenderSource, key: []u8, value: []u8, custom: bool) {
+    let name = key.as_str()
+    if name == "v-if" || name == "v-for" {
+        return
+    }
+    if name == "v-model" {
+        emitJs(out, b"value:")
+        renderExpr(out, value)
+        emitJs(out, b",onInput:($event)=>{")
+        renderExpr(out, value)
+        emitJs(out, b"=$event.target.value},")
+        return
+    }
+    if name.starts_with("@") || name.starts_with("v-on:") {
+        let offset = if key[0] == 64 {
+            1usize
+        } else {
+            5usize
+        }
+        let event = key[offset..]
+        if custom && event.len > 0 && event[0] >= 97 && event[0] <= 122 {
+            var handlerName: [96]u8
+            if event.len + 2 > handlerName.len {
+                out.bad = true
+                return
+            }
+            let start = text.Put(handlerName[..], 0, b"on")
+            let end = text.Put(handlerName[..], start, event)
+            handlerName[2] -= 32u8
+            emitQuoted(out, handlerName[..end])
+            emitJs(out, b":")
+        } else if event.as_str() == "click" {
+            emitJs(out, b"onClick:")
+        } else if event.as_str() == "input" || event.as_str() == "change" {
+            emitJs(out, b"onInput:")
+        } else {
+            out.bad = true
+            return
+        }
+        var p = JsParser.{ src: value }
+        lex(&mut p)
+        let handler = p.token.len > 0 && nameByte(p.token[0]) && p.pos == value.len
+        if !handler {
+            emitJs(out, b"($event)=>{")
+        }
+        renderExpr(out, value)
+        if !handler {
+            emitJs(out, b"}")
+        }
+    } else if name.starts_with(":") || name.starts_with("v-bind:") {
+        let offset = if key[0] == 58 {
+            1usize
+        } else {
+            7usize
+        }
+        emitQuoted(out, key[offset..])
+        emitJs(out, b":")
+        renderExpr(out, value)
+    } else {
+        if name.starts_with("v-") || name.starts_with("@") || name.starts_with("on") {
+            out.bad = true
+            return
+        }
+        emitQuoted(out, key)
+        emitJs(out, b":")
+        emitQuoted(out, value)
+    }
+    emitJs(out, b",")
+}
+
+func renderNodes(out: &mut RenderSource, doc: &Document, root: i32, depth: usize) {
+    if depth > 32 {
+        out.bad = true
+        return
+    }
+    var next = doc.nodes[root as usize].first_child
+    emitJs(out, b"[")
+    while next > 0 && !out.bad {
+        let idx = next
+        let node = &doc.nodes[idx as usize]
+        next = node.next_sibling
+        if node.kind == NODE_TEXT {
+            renderText(out, NodeText(doc, idx))
+            emitJs(out, b",")
+            continue
+        }
+        let tag = NodeTag(doc, idx)
+        var component = b""
+        for j in 0..out.imports {
+            if protocol.eqAsciiCI(tag, out.components[j]) {
+                component = out.components[j]
+                break
+            }
+        }
+        if component.len == 0 && (!patchTarget(tag) || tag.as_str() == "style" || tag.as_str() == "form") {
+            out.bad = true
+            return
+        }
+        let each = GetAttr(doc, idx, b"v-for")
+        if each.is_some() {
+            let s = each.val
+            let pos = text.Find(s, b" in ")
+            if pos.is_none() {
+                out.bad = true
+                return
+            }
+            emitJs(out, b"Vue.renderList(")
+            renderExpr(out, s[pos.val + 4..])
+            emitJs(out, b",")
+            emitJs(out, s[..pos.val])
+            emitJs(out, b"=>")
+        }
+        let cond = GetAttr(doc, idx, b"v-if")
+        if cond.is_some() {
+            emitJs(out, b"(")
+            renderExpr(out, cond.val)
+            emitJs(out, b")?")
+        }
+        emitJs(out, b"Vue.h(")
+        if component.len > 0 {
+            emitJs(out, component)
+        } else {
+            emitQuoted(out, tag)
+        }
+        emitJs(out, b",{")
+        var i = node.first_attr
+        while i >= 0 && !out.bad {
+            let a = doc.attrs[i as usize]
+            renderProp(out, doc.pool[a.name_off as usize..(a.name_off + a.name_len) as usize], doc.pool[a.val_off as usize..(a.val_off + a.val_len) as usize], component.len > 0)
+            i = a.next
+        }
+        emitJs(out, b"},")
+        renderNodes(out, doc, idx, depth + 1)
+        emitJs(out, b")")
+        if cond.is_some() {
+            emitJs(out, b":null")
+        }
+        if each.is_some() {
+            emitJs(out, b")")
+        }
+        emitJs(out, b",")
+    }
+    emitJs(out, b"]")
+}
+
+func sfcBlock(source: []u8, open: []u8, close: []u8) -> ?[]u8 {
+    let found = text.Find(source, open)
+    if found.is_none() {
+        return some(b"")
+    }
+    let start = found.val + open.len
+    let gt = text.FindByte(source[start..], 62)
+    if gt.is_none() {
+        return none
+    }
+    let rest = source[start + gt.val + 1..]
+    let end = text.Find(rest, close)
+    if end.is_none() {
+        return none
+    }
+    return some(rest[..end.val])
+}
+
+func emitComponent(out: &mut RenderSource, doc: &mut Document, files: []VueFile, file: []u8, source: []u8) -> bool {
+    if out.modules == out.styles.len {
+        return false
+    }
+    let index = out.modules
+    out.modules += 1
+    let script = sfcBlock(source, b"<script", b"</script>")
+    let template = sfcBlock(source, b"<template", b"</template>")
+    let styles = sfcBlock(source, b"<style", b"</style>")
+    if script.is_none() || template.is_none() || styles.is_none() || text.Find(source, b"<template").is_none() || (script.val.len != 0 && text.Find(source, b"<script setup").is_none()) {
+        return false
+    }
+    out.styles[index] = styles.val
+    emitJs(out, b"{")
+    emitSetup(out, doc, files, file, script.val)
+    if out.bad {
+        return false
+    }
+    ParseHtml(doc, template.val)
+    if doc.node_count >= doc.nodes.len {
+        return false
+    }
+    emitJs(out, b"return ()=>Vue.h('div',null,")
+    renderNodes(out, doc, 0, 0)
+    emitJs(out, b")}}")
+    return !out.bad
+}
+
+func compileProject(out: &mut RenderSource, doc: &mut Document, files: []VueFile, file: []u8, source: []u8) -> bool {
+    out.bad = false
+    out.used = 0
+    out.count = 0
+    out.imports = 0
+    out.modules = 0
+    for i in 0..out.included.len {
+        out.included[i] = false
+    }
+    emitJs(out, b"Vue.createApp(")
+    if !emitComponent(out, doc, files, file, source) {
+        return false
+    }
+    emitJs(out, b").mount('#app');")
+    ParseHtml(doc, b"<style></style><main id=\"app\"></main>")
+    doc.sheetBytes = 0
+    for i in 0..out.modules {
+        let css = out.styles[out.modules - i - 1]
+        if css.len > doc.sheets.len - doc.sheetBytes {
+            return false
+        }
+        doc.sheetBytes = text.Put(doc.sheets[..], doc.sheetBytes, css)
+    }
+    doc.nodes[1].sheetSize = doc.sheetBytes
+    return !out.bad
+}

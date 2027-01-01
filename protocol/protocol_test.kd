@@ -191,3 +191,46 @@ test "POST framing keeps the body separate from the URL and rejects invalid enco
     data[0] = 2
     assert(HttpRequest(url, &parts, KDB_POST, data[..end], buf[..]) == 0)
 }
+
+test "cross-origin JSON grants bind both HTTPS origins and their ports" {
+    let source = b"https://app.example"
+    let api = b"https://data.example:8443"
+    let page = b"https://app.example/read?item=12"
+    let query = b"https://DATA.example:8443/query"
+    assert(corsAllowed(source, api, page, query))
+    assert(!corsAllowed(source, api, query, page))
+    assert(!corsAllowed(source, api, b"https://app.example.org/", query))
+    assert(!corsAllowed(source, api, page, b"https://data.example/query"))
+    assert(!corsAllowed(source, api, page, b"https://data.example.org:8443/query"))
+    assert(!corsAllowed(source, api, page, b"http://data.example:8443/query"))
+    assert(!corsPair(source, source))
+    assert(!corsPair(b"https://app.example/a", api))
+    assert(!corsPair(b"https://app.example\r\n", api))
+    assert(!corsPair(b"http://app.example", api))
+}
+
+test "the broker builds the complete CORS header set from fixed fields" {
+    var form: [2400]u8
+    let n = PutField(form[..], 0, b"https://app.example")
+    let url = b"https://api.example/search#page"
+    var parts: UrlParts
+    assert(ParseUrl(url, &mut parts))
+    var req: [8192]u8
+    let get = HttpRequest(url, &parts, CORS_DATA, form[..n + 1], req[..])
+    let bytes = req[..get].as_str()
+    assert(bytes.starts_with("GET /search HTTP/1.1\r\n"))
+    assert(str.contains(bytes, "\r\nOrigin: https://app.example\r\n"))
+    assert(!str.contains(bytes, "Cookie:") && !str.contains(bytes, "Authorization:") && !str.contains(bytes, "Content-Length:"))
+    assert(HttpRequest(url, &parts, CORS_DATA, form[..n + 2], req[..]) == 0)
+    form[n] = 1
+    let end = text.Put(form[..], n + 1, b"q=Vue")
+    let post = HttpRequest(url, &parts, CORS_DATA, form[..end], req[..])
+    assert(req[..post].as_str().starts_with("POST /search HTTP/1.1"))
+    assert(str.contains(req[..post].as_str(), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 5\r\n"))
+    assert(req[..post].as_str().ends_with("\r\n\r\nq=Vue"))
+    form[n] = 3
+    assert(HttpRequest(url, &parts, CORS_DATA, form[..end], req[..]) == 0)
+    form[n] = 2
+    assert(HttpRequest(url, &parts, CORS_DATA, form[..n + 2050], req[..]) == 0)
+    assert(HttpRequest(url, &parts, CORS_DATA, form[..n], req[..]) == 0)
+}

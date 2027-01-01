@@ -97,3 +97,16 @@ test "decode gzip after HTTP framing and enforce the expanded budget" {
         assert(DecodeLocalResponse(raw[..n - 3], true, out[..]).is_none())
     }
 }
+
+test "anonymous JSON requires one matching Origin response header and cannot redirect" {
+    let source = b"https://app.example"
+    let sample = b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: https://app.example\r\n\r\n{}"
+    assert(permitsOrigin(sample, source) && accepts(protocol.CORS_DATA, sample))
+    assert(permitsOrigin(b"HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\n\r\n{}", source))
+    assert(!permitsOrigin(sample, b"https://elsewhere.example"))
+    assert(!permitsOrigin(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\nAccess-Control-Allow-Origin: *", source))
+    assert(!permitsOrigin(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}", source))
+    assert(!permitsOrigin(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n additional\r\n\r\n{}", source))
+    assert(!accepts(protocol.CORS_DATA, b"HTTP/1.1 302 Found\r\nContent-Type: application/json\r\nLocation: https://data.example/\r\n\r\n"))
+    assert(!accepts(protocol.CORS_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}"))
+}

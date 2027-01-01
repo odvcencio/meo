@@ -55,9 +55,9 @@ func collectFrames(vm: &mut Runtime) {
     if vm.depth != 0 || vm.inTurn || vm.signaling || vm.jobCount != 0 || vm.waiting.kind != 0 || vm.partner.kind != 0 || vm.paused {
         return
     }
-    // Module completion promises also live in the loader outside Runtime.
+    // The module loader retains completion promises until DOM ready.
     for i in 0..vm.scopes.len {
-        if vm.scopes[i] != 0 {
+        if vm.scopes[i] != 0 && !vm.ready {
             return
         }
     }
@@ -72,6 +72,12 @@ func collectFrames(vm: &mut Runtime) {
     for i in 0..vm.observers.len {
         markValue(g, vm.observers[i].handle)
     }
+    for i in 0..vm.scopes.len {
+        markObject(g, vm.scopes[i])
+        markObject(g, vm.exported[i])
+    }
+    markValue(g, vm.outputNode)
+    markValue(g, vm.editor)
     markObject(g, 1)
     markObject(g, vm.builtins)
     markObject(g, vm.symbols)
@@ -129,6 +135,29 @@ func collectFrames(vm: &mut Runtime) {
         relocate(g, &mut m.setter)
         vm.props[slots] = m
     }
+    for i in 1..slots + 1 {
+        let alias = vm.props[i].imported
+        if alias != 0 {
+            vm.props[i].imported = g.members[alias] as usize
+        }
+    }
+    for i in 0..vm.scopes.len {
+        vm.scopes[i] = g.objects[vm.scopes[i]] as usize
+        // Named exports refer to the live binding by slot number. These
+        // numbers move with the member array, like the imported aliases.
+        let table = vm.exported[i]
+        if table != 0 {
+            var slot = g.members[vm.objects[table].head] as usize
+            while slot != 0 {
+                let link = vm.props[slot].value
+                if link.kind == JNumber && link.n > 0 && link.n as usize <= vm.members {
+                    vm.props[slot].value = num(g.members[link.n as usize] as i32)
+                }
+                slot = vm.props[slot].prev
+            }
+            vm.exported[i] = g.objects[table] as usize
+        }
+    }
     for i in 1..vm.allocated + 1 {
         if g.objects[i] == 0 {
             continue
@@ -150,6 +179,8 @@ func collectFrames(vm: &mut Runtime) {
     for i in 0..vm.bindingCount {
         vm.bindings[i].scope = g.objects[vm.bindings[i].scope] as usize
     }
+    relocate(g, &mut vm.outputNode)
+    relocate(g, &mut vm.editor)
     vm.builtins = g.objects[vm.builtins] as usize
     vm.symbols = g.objects[vm.symbols] as usize
     for i in 0..vm.observers.len {

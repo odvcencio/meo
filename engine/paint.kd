@@ -104,6 +104,10 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             }
             emitClippedRect(ps, protocol.CMD_STROKE_RECT, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, bc)
         }
+        if nd.codeEditor {
+            paintCode(doc, idx, vw, vh, ps)
+            return
+        }
         let image = text.Equal(tag, b"img")
         let inView = nd.lx < vw && nd.lx + nd.lw > 0 && nd.ly < vh && nd.ly + nd.lh > 0
         let backdrop = nd.imageKey > 0 && nd.imageKey == nd.backgroundKey && nd.lw > 0 && nd.lw <= 1024 && nd.lh > 0 && nd.lh <= 1024

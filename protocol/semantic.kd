@@ -16,6 +16,7 @@ struct AXNode {
     depth: u16,
     focusable: bool,
     focused: bool,
+    multiline: bool,
     checked: bool,
     disabled: bool,
     taint: u8,

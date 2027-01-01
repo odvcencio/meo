@@ -1,0 +1,368 @@
+pkg meo.engine
+
+import std.text
+
+// Attached attributes read through GetAttr so the DOM privacy rules
+// also apply when a library uses nodes instead of getAttribute.
+func attributeNode(vm: &mut Runtime, owner: i32, name: []u8, value: []u8) -> Value {
+    if name.len == 0 || name.len > 256 {
+        return jsFail(vm)
+    }
+    let node = allocObject(vm, JAttr, 0)
+    if vm.failed {
+        return Value.{  }
+    }
+    let id = node.n as usize
+    vm.objects[id].bound = jsString(vm, name)
+    vm.objects[id].code = owner as usize
+    if owner == 0 {
+        putMember(vm, id, jsString(vm, b"value"), jsString(vm, value))
+    }
+    return node
+}
+
+func attributeField(vm: &mut Runtime, doc: &Document, node: Value, key: str) -> Value {
+    let attr = &vm.objects[node.n as usize]
+    if key == "name" || key == "nodeName" || key == "localName" {
+        return attr.bound
+    }
+    if key == "nodeType" {
+        return num(2)
+    }
+    if key == "specified" {
+        return boolean(true)
+    }
+    if key == "ownerElement" {
+        return if attr.code > 0 {
+            element(attr.code as i32)
+        } else {
+            Value.{ kind: JNull }
+        }
+    }
+    if key == "value" || key == "nodeValue" || key == "textContent" {
+        if attr.code == 0 {
+            return property(vm, node, b"value")
+        }
+        return jsString(vm, GetAttr(doc, attr.code as i32, rawValue(vm, attr.bound)) ?? b"")
+    }
+    return Value.{  }
+}
+
+func treeRoot(doc: &Document, node: i32) -> i32 {
+    var root = node
+    while doc.nodes[root as usize].parent >= 0 {
+        root = doc.nodes[root as usize].parent
+    }
+    return root
+}
+
+func withinTree(doc: &Document, root: i32, node: i32) -> bool {
+    var at = node
+    while at >= 0 {
+        if at == root {
+            return true
+        }
+        at = doc.nodes[at as usize].parent
+    }
+    return false
+}
+
+// compareDocumentPosition describes the second node relative to the first.
+// Disconnected trees use stable document indices to break ties.
+func treePosition(doc: &Document, node: i32, other: i32) -> i32 {
+    if node == other {
+        return 0
+    }
+    if withinTree(doc, node, other) {
+        return 20
+    }
+    if withinTree(doc, other, node) {
+        return 10
+    }
+    if treeRoot(doc, node) != treeRoot(doc, other) {
+        return if node < other {
+            37i32
+        } else {
+            35i32
+        }
+    }
+    var a = node
+    while !withinTree(doc, doc.nodes[a as usize].parent, other) {
+        a = doc.nodes[a as usize].parent
+    }
+    var b = other
+    while doc.nodes[b as usize].parent != doc.nodes[a as usize].parent {
+        b = doc.nodes[b as usize].parent
+    }
+    while a >= 0 {
+        if a == b {
+            return 4
+        }
+        a = doc.nodes[a as usize].next_sibling
+    }
+    return 2
+}
+
+func newFragment(vm: &mut Runtime, doc: &mut Document) -> Value {
+    let n = makeInert(doc, b"template")
+    if n < 0 {
+        return jsFail(vm)
+    }
+    doc.nodes[n as usize].fragment = true
+    return element(n)
+}
+
+// A template owns a stable, disconnected fragment. Inserting the fragment
+// drains it without moving the template itself.
+func templateFragment(vm: &mut Runtime, doc: &mut Document, idx: i32) -> Value {
+    let template = &mut doc.nodes[idx as usize]
+    if template.templateContents > 0 {
+        return element(template.templateContents)
+    }
+    let contents = newFragment(vm, doc)
+    if contents.kind != JElement {
+        return jsFail(vm)
+    }
+    template.templateContents = contents.n
+    while template.first_child > 0 {
+        let child = template.first_child
+        if !detachChild(doc, idx, child) || !attachPassive(doc, contents.n, child) {
+            return jsFail(vm)
+        }
+    }
+    return contents
+}
+
+func newText(doc: &mut Document, bytes: []u8) -> i32 {
+    if doc.node_count >= doc.nodes.len {
+        return -1
+    }
+    let n = doc.node_count
+    doc.node_count += 1
+    doc.nodes[n] = DomNode.{ kind: NODE_TEXT, parent: -1, last_child: -1, first_child: -1, next_sibling: -1, first_attr: -1 }
+    if !SetNodeText(doc, n as i32, bytes) {
+        return -1
+    }
+    return n as i32
+}
+
+// A clone gets fresh attributes and children. No handler, private field,
+// loaded resource, framework binding or JS expando crosses into the copy.
+func clonePassive(st: &mut ScriptState, doc: &mut Document, idx: i32, deep: bool) -> Value {
+    let vm = &mut st.vm
+    if idx <= 0 || !tick(st) {
+        return jsFail(vm)
+    }
+    let src = &doc.nodes[idx as usize]
+    if src.privateInput {
+        return jsFail(vm)
+    }
+    if src.kind == NODE_TEXT {
+        let n = newText(doc, NodeText(doc, idx))
+        if n < 0 {
+            return jsFail(vm)
+        }
+        doc.nodes[n as usize].spaceBefore = src.spaceBefore
+        return element(n)
+    }
+    let dest = makeInert(doc, NodeTag(doc, idx))
+    if dest < 0 {
+        return jsFail(vm)
+    }
+    doc.nodes[dest as usize].fragment = src.fragment
+    doc.nodes[dest as usize].checked = src.checked
+    doc.nodes[dest as usize].disabled = src.disabled
+    doc.nodes[dest as usize].svgElement = src.svgElement
+    var a = src.first_attr
+    while a >= 0 {
+        let attr = doc.attrs[a as usize]
+        let name = doc.pool[attr.name_off as usize..(attr.name_off + attr.name_len) as usize]
+        if attrWritable(name.as_str()) || text.Equal(name, b"name") || text.Equal(name, b"style") {
+            let bytes = doc.pool[attr.val_off as usize..(attr.val_off + attr.val_len) as usize]
+            if !SetAttr(doc, dest, name, bytes) {
+                return jsFail(vm)
+            }
+        }
+        a = attr.next
+    }
+    if deep {
+        var child = src.first_child
+        while child > 0 {
+            let copy = clonePassive(st, doc, child, true)
+            if copy.kind != JElement || !attachPassive(doc, dest, copy.n) {
+                return jsFail(vm)
+            }
+            child = doc.nodes[child as usize].next_sibling
+        }
+    }
+    return element(dest)
+}
+
+func insertDom(st: &mut ScriptState, doc: &mut Document, parent: i32, child: i32, before: i32) -> bool {
+    if parent <= 0 || child <= 0 || before == 0 || (before > 0 && doc.nodes[before as usize].parent != parent) || withinTree(doc, child, parent) {
+        return false
+    }
+    if child == before {
+        return true
+    }
+    let node = &doc.nodes[child as usize]
+    if node.fragment {
+        while doc.nodes[child as usize].first_child > 0 {
+            let item = doc.nodes[child as usize].first_child
+            if !insertDom(st, doc, parent, item, before) {
+                return false
+            }
+        }
+        return true
+    }
+    let old = node.parent
+    if old >= 0 {
+        if !canAttach(doc, parent, child) || !detachChild(doc, old, child) {
+            return false
+        }
+        childChange(&mut st.vm, doc, old, child, false)
+    }
+    let last = doc.nodes[parent as usize].last_child
+    if !attachPassive(doc, parent, child) {
+        return false
+    }
+    if before > 0 {
+        doc.nodes[last as usize].next_sibling = -1
+        doc.nodes[parent as usize].last_child = last
+        if doc.nodes[parent as usize].first_child == before {
+            doc.nodes[parent as usize].first_child = child
+        } else {
+            var prev = doc.nodes[parent as usize].first_child
+            while doc.nodes[prev as usize].next_sibling != before {
+                prev = doc.nodes[prev as usize].next_sibling
+            }
+            doc.nodes[prev as usize].next_sibling = child
+        }
+        doc.nodes[child as usize].next_sibling = before
+    }
+    childChange(&mut st.vm, doc, parent, child, true)
+    return true
+}
+
+// Keep feature-detection documents separate from the connected tree.
+// No document loader or resource discovery runs for this tree.
+func detachedDocument(st: &mut ScriptState, doc: &mut Document) -> Value {
+    let vm = &mut st.vm
+    let root = newFragment(vm, doc)
+    let html = makeInert(doc, b"html")
+    let head = makeInert(doc, b"head")
+    let body = makeInert(doc, b"body")
+    if vm.failed || !attachPassive(doc, root.n, html) || !attachPassive(doc, html, head) || !attachPassive(doc, html, body) {
+        return jsFail(vm)
+    }
+    doc.nodes[root.n as usize].fragment = false
+    doc.nodes[root.n as usize].kind = NODE_DOC
+    return root
+}
+
+func createWalker(vm: &mut Runtime, args: []Value) -> Value {
+    if args.len == 0 || args[0].kind != JElement {
+        return jsFail(vm)
+    }
+    let walker = allocObject(vm, JWalker, 0)
+    if vm.failed {
+        return Value.{  }
+    }
+    let show = if args.len >= 2 && args[1].kind == JNumber {
+        args[1]
+    } else {
+        num(-1)
+    }
+    let filter = if args.len >= 3 {
+        args[2]
+    } else {
+        Value.{ kind: JNull }
+    }
+    let names = ["root", "currentNode", "whatToShow", "filter"]
+    let fields = [args[0], args[0], show, filter]
+    for i in 0..names.len {
+        let key = jsString(vm, names[i].bytes())
+        putMember(vm, walker.n as usize, key, fields[i])
+    }
+    return walker
+}
+
+func filterNode(st: &mut ScriptState, doc: &mut Document, n: i32, mask: i32, filter: Value) -> i32 {
+    let bit = if doc.nodes[n as usize].kind == NODE_TEXT {
+        4i32
+    } else {
+        1i32
+    }
+    if (mask & bit) == 0 {
+        return 3
+    }
+    if filter.kind == JNull || filter.kind == JUndefined {
+        return 1
+    }
+    let fn = if filter.kind == JObject {
+        property(&mut st.vm, filter, b"acceptNode")
+    } else {
+        filter
+    }
+    let args = [element(n)]
+    let result = invokeJs(st, doc, fn, args[..], filter)
+    return result.n
+}
+
+// Walk the current links rather than keeping a snapshot of descendants.
+// A rejected subtree is pruned. A skipped node still exposes its children.
+func walkTree(st: &mut ScriptState, doc: &mut Document, walker: Value, method: str) -> Value {
+    let vm = &mut st.vm
+    let root = property(vm, walker, b"root")
+    let key = jsString(vm, b"currentNode")
+    let current = readMember(vm, walker.n as usize, key)
+    let mask = property(vm, walker, b"whatToShow")
+    let filter = property(vm, walker, b"filter")
+    if root.kind != JElement || current.kind != JElement || !withinTree(doc, root.n, current.n) {
+        return jsFail(vm)
+    }
+    if method != "nextNode" && method != "parentNode" && method != "firstChild" {
+        return jsFail(vm)
+    }
+    let boundary = if method == "firstChild" {
+        current.n
+    } else {
+        root.n
+    }
+    var at = current.n
+    var descend = true
+    while !vm.failed && !st.aborted {
+        if !tick(st) {
+            return jsFail(vm)
+        }
+        if method == "parentNode" {
+            if at == boundary {
+                return element(-1)
+            }
+            at = doc.nodes[at as usize].parent
+        } else if descend && doc.nodes[at as usize].first_child > 0 {
+            at = doc.nodes[at as usize].first_child
+        } else {
+            while at != boundary && at > 0 && doc.nodes[at as usize].next_sibling < 0 {
+                at = doc.nodes[at as usize].parent
+            }
+            if at <= 0 || at == boundary {
+                return element(-1)
+            }
+            at = doc.nodes[at as usize].next_sibling
+        }
+        if at < 0 {
+            return element(-1)
+        }
+        let action = filterNode(st, doc, at, mask.n, filter)
+        if vm.failed || !withinTree(doc, boundary, at) {
+            return element(-1)
+        }
+        if action == 1 {
+            putMember(vm, walker.n as usize, key, element(at))
+            return element(at)
+        }
+        descend = action != 2
+    }
+    return jsFail(vm)
+}

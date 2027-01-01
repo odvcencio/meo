@@ -1,0 +1,236 @@
+pkg meo.engine
+
+import meo.protocol
+
+test "fragments move their children and passive clones keep independent state" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<main><i id='tail'>end</i></main>")
+    let code = """
+    const host=document.querySelector('main'), end=host.firstChild;
+    const frag=document.createDocumentFragment(), badge=document.createElement('status-badge');
+    badge.append('one');
+    badge.setAttribute('data-label','one two');
+    const copy=badge.cloneNode(true);
+    copy.textContent='two';
+    frag.append(badge,copy);
+    host.insertBefore(frag,end);
+    console.log(frag.nodeType,frag.childNodes.length,host.childElementCount,host.contains(copy),copy.compareDocumentPosition(end));
+    console.log(badge.textContent,copy.textContent,host.querySelectorAll('[data-label~="two"]').length);
+    const detached=document.implementation.createHTMLDocument('');
+    const el=detached.createElement('DIV');
+    el.id='only-there'; detached.body.appendChild(el);
+    console.log(detached.nodeType,detached.body.contains(el),el.ownerDocument===detached,document.getElementById('only-there')===null);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "11 0 3 true 4\none two 2\n9 true true true\n", "{}", log)
+    assert(!runClassic(&mut st, &mut doc, b"badge.appendChild(host)"))
+    assert(connected(&doc, FindById(&doc, b"tail")))
+}
+
+test "template contents stay detached until a fragment or clone is inserted" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<main></main>")
+    let code = """
+    const host=document.querySelector('main'), template=document.createElement('template');
+    template.innerHTML='<b>first</b><i>second</i>';
+    const fragment=template.content;
+    host.appendChild(template);
+    console.log(fragment.nodeType,host.querySelector('b')===null,fragment.childElementCount);
+    host.appendChild(fragment.cloneNode(true));
+    host.insertBefore(fragment,template);
+    console.log(template.content===fragment,fragment.childElementCount,host.querySelectorAll('i').length);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "11 true 2\ntrue 0 2\n", "{}", log)
+}
+
+test "a tree walker skips wrappers and prunes rejected descendants" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<main><div><b>hello</b></div><aside><i>skip</i></aside><p>world</p></main>")
+    let code = """
+    const root=document.querySelector('main');
+    const iter=document.createTreeWalker(root,NodeFilter.SHOW_ELEMENT,{acceptNode(n){
+      if(n.tagName==='DIV')return NodeFilter.FILTER_SKIP;
+      if(n.tagName==='ASIDE')return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }});
+    console.log(iter.firstChild().tagName,iter.nextNode().tagName,iter.nextNode()===null,iter.parentNode()===root);
+    const texts=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+    console.log(texts.nextNode().textContent,texts.nextNode().textContent,texts.nextNode().textContent);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "B P true true\nhello skip world\n", "{}", log)
+}
+
+test "classic script context, existing loop variables and option labels" {
+    var doc: Document
+    var st: ScriptState
+    var load: PageLoad
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<select></select><script src='/choices.js'></script>")
+    BeginLoad(&mut load, b"https://example.org/")
+    var request: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, request[..]) > 0)
+    let code = """
+    let last;
+    const select=document.querySelector('select');
+    for(last of ['first','second']){
+        const item=document.createElement('option');
+        item.text=last; item.value=last;
+        select.add(item);
+    }
+    console.log(document.currentScript.getAttribute('src'),select.options.length,select.value,last);
+    """
+    assert(Advance(&mut load, &mut doc, &mut st, code.bytes(), false, request[..]) == 0)
+    assert(runClassic(&mut st, &mut doc, b"console.log(document.currentScript===null,document.defaultView===window)"))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "/choices.js 2 first second\ntrue true\n", "{}", log)
+}
+
+test "attribute nodes use DOM write checks and never expose private field values" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<input id='pw' type='password' value='hidden'><a id='link'>link</a>")
+    let code = """
+    const link=document.getElementById('link'),pw=document.getElementById('pw');
+    const attr=document.createAttribute('title');
+    link.setAttributeNode(attr); attr.value='ready';
+    const read=link.getAttributeNode('title');
+    console.log(read.nodeType,read.nodeValue,read.ownerElement===link,pw.getAttributeNode('value')===null);
+    read.nodeValue='updated';
+    link.libraryState={active:true};
+    console.log(link.title,link.libraryState.active,link.hasAttribute('libraryState'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "2 ready true true\nupdated true false\n", "{}", log)
+    assert(!runClassic(&mut st, &mut doc, b"const bad=document.createAttribute('href');bad.value='javascript:alert(1)';link.setAttributeNode(bad)"))
+    assert(!runClassic(&mut st, &mut doc, b"pw.cloneNode(true)"))
+    assert(GetAttr(&doc, FindById(&doc, b"link"), b"href").is_none())
+}
+
+test "blur commits a changed field once and skips edits that restore the original" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<div><input id='field' value='start'></div>")
+    let id = FindById(&doc, b"field")
+    assert(runClassic(&mut st, &mut doc, b"document.querySelector('div').addEventListener('change',e=>console.log(e.target.value));document.querySelector('input').addEventListener('blur',()=>console.log('out'))"))
+    assert(replaceField(&mut doc, id, b"other"))
+    assert(replaceField(&mut doc, id, b"start"))
+    fieldEvent(&mut st, &mut doc, id, "blur")
+    assert(replaceField(&mut doc, id, b"finish"))
+    fieldEvent(&mut st, &mut doc, id, "blur")
+    fieldEvent(&mut st, &mut doc, id, "blur")
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "out\nfinish\nout\nout\n", "{}", log)
+}
+
+test "case insensitive matches, captured references, numeric strings and radices" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const rx=RegExp(/^[a-f0-9]+$/i);
+    console.log(rx.ignoreCase,rx.test('aB0'),rx.test('abg'),/[^a-z]/i.test('Q'));
+    console.log('red red blue'.match(/(red) \\1/)[1],'cat cut cap'.match(/c(?!u)[a-z]+/g).join(','),'AB'.search(/b/i));
+    console.log(parseInt(' -0x2Ab!'),parseInt('1012',2),Number.parseInt('z',36),isNaN(parseInt('x',10)));
+    const a=['red','blue']; a['2']='green';
+    console.log(a['1'],a.length,a['01']===undefined,Math.cos(Math.PI),Math.pow(0.25,0.5).toFixed(2));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "true true false false\nred cat,cap 1\n-683 5 35 true\nblue 3 true -1 0.50\n", "{}", log)
+}
+
+test "array methods work on indexed records and nested arrays join as strings" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const items={length:0};
+    Array.prototype.push.call(items,'cat','apple','banana');
+    Array.prototype.sort.call(items);
+    console.log(items.length,Array.prototype.slice.call(items,1).join('|'),Array.prototype.indexOf.call(items,'apple'));
+    const recursive=[1]; recursive.push(recursive);
+    console.log([1,[2,3],null,undefined].join(':'),recursive.join('-'),[1,2]+[3]);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "3 banana|cat 0\n1:2,3:: 1- 1,23\n", "{}", log)
+}
+
+test "UTC dates format before the epoch and expose ordered English parts" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const d=new Date(-1);
+    console.log(d.toISOString(),d.toDateString(),d.toUTCString());
+    console.log(JSON.stringify([d,new Date(NaN)]));
+    const fmt=new Intl.DateTimeFormat('en-GB',{year:'numeric',month:'long',day:'numeric',timeZone:'UTC'});
+    console.log(fmt.format(d),fmt.formatToParts(d)[2].value,fmt.resolvedOptions().timeZone);
+    const r=new Intl.RelativeTimeFormat('en',{numeric:'auto'});
+    console.log(r.format(-1,'day'),r.format(3,'minute'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "1969-12-31T23:59:59.999Z Wed Dec 31 1969 Wed, 31 Dec 1969 23:59:59 GMT\n[\"1969-12-31T23:59:59.999Z\",null]\n31 December 1969 December UTC\nyesterday in 3 minutes\n", "{}", log)
+    assert(!runClassic(&mut st, &mut doc, b"new Intl.DateTimeFormat('en',{timeZone:'Asia/Tokyo'})"))
+}
+
+test "a library can detect symbols and call an extracted array iterator" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    let code = """
+    const items=['first','second'];
+    const call=Function.prototype.call.bind(Function.prototype.call);
+    const method=items[Symbol.iterator], it=call(method,items);
+    const next=it.next;
+    console.log(Object(Symbol()) instanceof Symbol,Object.hasOwn(Symbol,'iterator'));
+    console.log(call(next,it).value,call(next,it).value,call(next,it).done);
+    function sum(a,b){return this.offset+a+b}
+    console.log(Function.prototype.apply.call(sum,{offset:5},{0:2,1:4,length:2}),[undefined].includes(),[].includes());
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "true true\nfirst second true\n11 true false\n", "{}", log)
+}
+
+test "scripted text area output reaches page text without firing input events" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<textarea>before</textarea>")
+    assert(runClassic(&mut st, &mut doc, b"const area=document.querySelector('textarea');area.addEventListener('input',()=>console.log('event'));area.value='after';console.log(area.value)"))
+    var out: [256]u8
+    let n = ExtractMarkdown(&doc, out[..])
+    assert(str.contains(out[..n].as_str(), "after") && !str.contains(out[..n].as_str(), "before"))
+    assert(st.console_buf[..st.console_len].as_str() == "after\n")
+}
+
+test "interval callbacks advance logical time and cancel themselves" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"")
+    assert(runClassic(&mut st, &mut doc, b"const start=Date.now();let n=0;const timer=setInterval(()=>{n++;console.log(Date.now()-start);if(n===3)clearInterval(timer)},20)"))
+    var out: [2049]u8
+    for i in 0..3 {
+        assert(jsRequest(&mut st, &mut doc, out[..]) == 2 && out[0] == protocol.TIMER && out[1] == 20)
+        jsReply(&mut st, &mut doc, b"")
+    }
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(jsRequest(&mut st, &mut doc, out[..]) == 0 && log == "20\n40\n60\n", "{}", log)
+}

@@ -472,12 +472,26 @@ func EvalScript(st: &mut ScriptState, doc: &mut Document, src: []u8) -> bool {
 // Editors often commit a pending change on blur or Enter. Dispatch only
 // to a connected, non-private input with an actual registered listener.
 func fieldEvent(st: &mut ScriptState, doc: &mut Document, id: i32, event: str) {
-    if id <= 0 || id as usize >= doc.node_count || !connected(doc, id) || doc.nodes[id as usize].privateInput || NodeTag(doc, id).as_str() != "input" {
+    if id <= 0 || id as usize >= doc.node_count || !connected(doc, id) || doc.nodes[id as usize].privateInput {
         return
+    }
+    let tag = NodeTag(doc, id).as_str()
+    if tag != "input" && tag != "textarea" {
+        return
+    }
+    if event == "blur" && doc.edit.target == id {
+        doc.edit.target = 0
+        let current = GetAttr(doc, id, b"value") ?? b""
+        if doc.edit.size > doc.edit.initial.len || !text.Equal(current, doc.edit.initial[..doc.edit.size]) {
+            fieldEvent(st, doc, id, "change")
+            if !connected(doc, id) {
+                return
+            }
+        }
     }
     for i in 0..st.vm.listenerCount {
         let h = st.vm.listeners[i]
-        if h.node == id && rawValue(&st.vm, h.event).as_str() == event {
+        if (h.node == id || event == "change") && rawValue(&st.vm, h.event).as_str() == event {
             st.steps = 0
             st.aborted = false
             st.vm.userActivation = false

@@ -373,7 +373,7 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
         }
         var pattern = jsString(vm, p.src[start..end])
         pattern.kind = JRegex
-        pattern.globalMatch = text.FindByte(p.src[end + 1..p.pos], 103).is_some()
+        regexFlags(&mut pattern, p.src[end + 1..p.pos])
         lex(p)
         return syntax(vm, p, Literal, pattern, 0, 0, 0)
     }

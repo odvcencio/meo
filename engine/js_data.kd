@@ -6,7 +6,6 @@ import std.json
 
 const (
     DataLiteral: u8 = 32
-    DeferredData: u8 = 39
     DataThreshold: usize = 16384
     DataBuckets: usize = 16384
 )

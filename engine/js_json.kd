@@ -27,7 +27,17 @@ func encodeValue(vm: &mut Runtime, enc: &mut Encoder, value: Value, depth: usize
     }
     enc.remaining -= 1
     let w = &mut enc.writer
-    if value.kind == JString {
+    if isDate(vm, value) {
+        var empty: [0]Value
+        let stamp = dateCall(vm, value, "toJSON", empty[..])
+        if stamp.kind == JNull {
+            json.NullVal(w, enc.out[..])
+        } else if stamp.kind == JString {
+            json.StrVal(w, enc.out[..], rawValue(vm, stamp))
+        } else {
+            return false
+        }
+    } else if value.kind == JString {
         json.StrVal(w, enc.out[..], rawValue(vm, value))
     } else if value.kind == JNumber {
         json.I64Val(w, enc.out[..], value.n as i64)

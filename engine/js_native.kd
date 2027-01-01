@@ -5,9 +5,28 @@ import (
     std.math
 )
 
+func ownProperty(st: &mut ScriptState, doc: &mut Document, object: Value, key: Value) -> bool {
+    let vm = &mut st.vm
+    if object.kind == JNative && rawValue(vm, object).as_str() == "Symbol" {
+        let field = jsGet(st, doc, object, key)
+        return field.kind == JSymbol || (key.kind == JString && rawValue(vm, key).as_str() == "for")
+    }
+    return objectLike(object) && findMember(vm, object.n as usize, key) != 0
+}
+
 func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, method: str, args: []Value) -> Value {
     let vm = &mut st.vm
     let global = receiver.kind == JUndefined || (receiver.kind == JObject && receiver.n == 1)
+    if (method == "DateTimeFormat" || method == "RelativeTimeFormat") && (global || (receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Intl")) {
+        let fmt = newDateFormatter(vm, args)
+        if !vm.failed && method == "RelativeTimeFormat" {
+            vm.objects[fmt.n as usize].code = 2
+        }
+        return fmt
+    }
+    if receiver.kind == JDateFmt {
+        return formatDateParts(vm, receiver, method, args)
+    }
     let first = if args.len > 0 {
         args[0]
     } else {
@@ -15,6 +34,12 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     }
     if global && method == "URLSearchParams" {
         return newParams(vm, first, Value.{  })
+    }
+    if receiver.kind == JNative && method == "createHTMLDocument" && rawValue(vm, receiver).as_str() == "DOMImplementation" {
+        return detachedDocument(st, doc)
+    }
+    if receiver.kind == JWalker {
+        return walkTree(st, doc, receiver, method)
     }
     if receiver.kind == JParams {
         return paramsCall(st, doc, receiver, method, args)
@@ -89,6 +114,9 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             })
             return Value.{  }
         }
+    }
+    if global && method == "getComputedStyle" && first.kind == JElement {
+        return Value.{ kind: JComputed, n: first.n }
     }
     if global && method == "matchMedia" && first.kind == JString {
         let result = allocObject(vm, JObject, 0)
@@ -171,7 +199,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return jsString(vm, buf[start..])
     }
     if (global || receiver.kind == JNative) && method == "hasOwn" && args.len >= 2 {
-        return boolean(objectLike(first) && findMember(vm, first.n as usize, args[1]) != 0)
+        return boolean(ownProperty(st, doc, first, args[1]))
     }
     if receiver.kind == JIterator && method == "next" {
         let iter = &mut vm.objects[receiver.n as usize]
@@ -218,6 +246,31 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             power = 1.0 / power
         }
         return realNumber(vm, power)
+    }
+    if (global || receiver.kind == JNative) && method == "pow" && args.len == 2 && isNumeric(first) && isNumeric(args[1]) {
+        let x = realValue(first)
+        let y = realValue(args[1])
+        if x == 0.0 {
+            return if y < 0.0 {
+                Value.{ kind: JInfinity }
+            } else {
+                num(0)
+            }
+        }
+        if x < 0.0 && y != math.FloorF64(y) {
+            return Value.{ kind: JNaN }
+        }
+        let base = if x < 0.0 {
+            -x
+        } else {
+            x
+        }
+        let power = math.ExpF64(math.LogF64(base) * y)
+        return realNumber(vm, if x < 0.0 && math.FloorF64(y / 2.0) * 2.0 != y {
+            -power
+        } else {
+            power
+        })
     }
     if (global || receiver.kind == JNative) && (method == "floor" || method == "round" || method == "ceil" || method == "trunc") {
         if first.kind == JFraction {
@@ -508,9 +561,18 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return num(count)
     }
     if global && method == "RegExp" {
-        var rx = jsString(vm, jsText(vm, first))
+        var rx = jsString(vm, if first.kind == JUndefined {
+            b""
+        } else {
+            jsText(vm, first)
+        })
         rx.kind = JRegex
-        rx.globalMatch = args.len > 1 && args[1].kind == JString && text.FindByte(rawValue(vm, args[1]), 103).is_some()
+        if args.len > 1 && args[1].kind != JUndefined {
+            regexFlags(&mut rx, jsText(vm, args[1]))
+        } else if first.kind == JRegex {
+            rx.globalMatch = first.globalMatch
+            rx.status = first.status
+        }
         return rx
     }
     if receiver.kind == JRegex && (method == "exec" || method == "test") {
@@ -537,19 +599,23 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     }
     if (receiver.kind == JNative || receiver.kind == JFunction || receiver.kind == JBound) && method == "apply" && (receiver.kind != JNative || rawValue(vm, receiver).as_str() != "apply") {
         var params: [32]Value
-        let count = if args.len > 1 {
-            sequenceLength(vm, args[1])
-        } else {
-            0usize
+        var count: usize
+        if args.len > 1 && args[1].kind == JObject {
+            let length = jsGet(st, doc, args[1], jsString(vm, b"length"))
+            if length.kind == JNumber && length.n > 0 {
+                count = length.n as usize
+            }
+        } else if args.len > 1 {
+            count = sequenceLength(vm, args[1])
         }
         if count > params.len {
             return jsFail(vm)
         }
         for i in 0..count {
-            if args[1].kind != JArray {
-                return jsFail(vm)
+            params[i] = jsGet(st, doc, args[1], num(i as i32))
+            if vm.failed {
+                return Value.{  }
             }
-            params[i] = readMember(vm, args[1].n as usize, num(i as i32))
         }
         return invokeJs(st, doc, receiver, params[..count], first)
     }
@@ -596,10 +662,13 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return boolean(slot != 0 && !vm.props[slot].hidden)
     }
     if method == "hasOwnProperty" {
-        return boolean(objectLike(receiver) && findMember(vm, receiver.n as usize, first) != 0)
+        return boolean(ownProperty(st, doc, receiver, first))
     }
     if receiver.kind == JNative {
         let api = rawValue(vm, receiver).as_str()
+        if method == "call" && api == "apply" && args.len > 0 && (first.kind == JFunction || first.kind == JNative || first.kind == JBound) {
+            return nativeCall(st, doc, first, "apply", args[1..])
+        }
         if method == "call" && api == "call" && args.len > 1 {
             return invokeJs(st, doc, first, args[2..], args[1])
         }
@@ -612,6 +681,20 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         }
         if api == "Number" && method == "parseFloat" {
             return decimalNumber(vm, jsText(vm, first), true)
+        }
+        if api == "Math" && (method == "cos" || method == "sin" || method == "tan" || method == "exp") {
+            let arg = asNumber(vm, first)
+            if !isNumeric(arg) {
+                return Value.{ kind: JNaN }
+            }
+            let x = realValue(arg)
+            let y = match method {
+                "cos" => math.CosF64(x),
+                "sin" => math.SinF64(x),
+                "tan" => math.TanF64(x),
+                _ => math.ExpF64(x),
+            }
+            return realNumber(vm, y)
         }
         if api == "Math" && (method == "log" || method == "log10" || method == "log2") && isNumeric(first) {
             let x = realValue(first)
@@ -739,13 +822,13 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             return created
         }
         if api == "Date" && method == "now" {
-            return realNumber(vm, vm.epochSeconds as f64 * 1000.0)
+            return dateValue(vm, args[..0])
         }
         if api == "Object" || api == "Array" {
             return builtinObject(vm, method, args)
         }
         if method == "call" && api == "hasOwnProperty" && args.len > 1 {
-            return boolean(objectLike(first) && findMember(vm, first.n as usize, args[1]) != 0)
+            return boolean(ownProperty(st, doc, first, args[1]))
         }
     }
     if global && (method == "entries" || method == "values" || method == "defineProperties" || method == "getOwnPropertyDescriptors" || method == "getOwnPropertyDescriptor" || method == "getOwnPropertyNames" || method == "getOwnPropertySymbols" || method == "isExtensible" || method == "isFrozen" || method == "seal" || method == "setPrototypeOf" || method == "getPrototypeOf" || method == "assign" || method == "Array" || method == "isArray" || method == "Object" || method == "freeze" || method == "keys" || method == "create" || method == "defineProperty") {
@@ -789,6 +872,9 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if receiver.kind == JElement {
         return domCall(st, doc, receiver.n, method, args)
     }
+    if (receiver.kind == JStyle || receiver.kind == JComputed) && method == "getPropertyValue" && first.kind == JString {
+        return domGet(vm, doc, receiver, rawValue(vm, first).as_str())
+    }
     if receiver.kind == JStyle && method == "setProperty" && args.len >= 2 {
         if !assignStyle(doc, receiver.n, jsText(vm, first), jsText(vm, args[1])) {
             return jsFail(vm)
@@ -799,6 +885,31 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         return classCall(vm, doc, receiver.n, method, args)
     }
     if receiver.kind == JString {
+        if method == "search" || method == "match" {
+            var rx = if first.kind == JRegex {
+                first
+            } else {
+                jsString(vm, if first.kind == JUndefined {
+                    b""
+                } else {
+                    jsText(vm, first)
+                })
+            }
+            rx.kind = JRegex
+            if method == "match" {
+                if rx.globalMatch {
+                    return globalMatches(st, rx, receiver)
+                }
+                return regexExec(st, rx, receiver, false)
+            }
+            rx.globalMatch = false
+            let matchList = regexExec(st, rx, receiver, false)
+            return if matchList.kind == JArray {
+                property(vm, matchList, b"index")
+            } else {
+                num(-1)
+            }
+        }
         if (method == "replace" || method == "replaceAll") && args.len >= 2 {
             var pattern = args[0]
             if method == "replaceAll" {
@@ -859,8 +970,20 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             settle(vm, promise, first, method == "reject")
             return promise
         }
+        if method == "call" && first.kind == JElement && (api == "contains" || api == "matches" || api == "compareDocumentPosition" || api == "getAttribute" || api == "querySelectorAll") {
+            return domCall(st, doc, first.n, api, args[1..])
+        }
+        if method == "call" && first.kind == JObject && borrowedMethod(api) {
+            return borrowedArray(st, doc, first, api, args[1..])
+        }
+        if method == "call" && first.kind == JString && (api == "trim" || api == "slice" || api == "charAt" || api == "charCodeAt" || api == "indexOf" || api == "toLowerCase" || api == "toUpperCase") {
+            return stringCall(vm, first, api, args[1..])
+        }
         if method == "call" && first.kind == JArray {
             return arrayCall(st, doc, first, api, args[1..])
+        }
+        if method == "call" && first.kind == JIterator && api == "next" {
+            return nativeCall(st, doc, first, api, args[1..])
         }
         if api == "console" && (method == "log" || method == "info" || method == "error" || method == "warn" || method == "debug") {
             for i in 0..args.len {
@@ -877,6 +1000,18 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             return Value.{  }
         }
     }
+    if (global || (receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Number")) && method == "parseInt" {
+        let radix = if args.len > 1 {
+            asNumber(vm, args[1])
+        } else {
+            num(0)
+        }
+        return parseInteger(vm, jsText(vm, first), if isNumeric(radix) {
+            realValue(radix) as i32
+        } else {
+            0i32
+        })
+    }
     if !global {
         return jsFail(vm)
     }
@@ -889,14 +1024,6 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     }
     if method == "String" {
         return jsString(vm, jsText(vm, first))
-    }
-    if method == "parseInt" {
-        let n = jsInt(jsText(vm, first))
-        return if n.kind == JNumber {
-            n
-        } else {
-            Value.{ kind: JNaN }
-        }
     }
     if method == "parseFloat" {
         return decimalNumber(vm, jsText(vm, first), true)
@@ -922,7 +1049,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if method == "queueMicrotask" && (first.kind == JFunction || first.kind == JBound || first.kind == JNative) {
         return queueJs(vm, JsJob.{ kind: Microtask, fn: first })
     }
-    if method == "clearTimeout" || method == "cancelAnimationFrame" {
+    if method == "clearTimeout" || method == "clearInterval" || method == "cancelAnimationFrame" {
         for i in 0..vm.jobCount {
             if vm.jobs[i].kind == TimerJob && same(vm, vm.jobs[i].key, first) {
                 let _cancelled = removeJob(vm, i)
@@ -931,7 +1058,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         }
         return Value.{  }
     }
-    if (method == "requestAnimationFrame" || method == "setTimeout") && (first.kind == JFunction || first.kind == JBound) {
+    if (method == "requestAnimationFrame" || method == "setTimeout" || method == "setInterval") && (first.kind == JFunction || first.kind == JBound) {
         var delay = if method == "requestAnimationFrame" {
             16i32
         } else if args.len >= 2 {
@@ -952,7 +1079,7 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         } else {
             Value.{  }
         }
-        let _task = queueJs(vm, JsJob.{ kind: TimerJob, fn: first, arg: num(delay), key: id, depends: timestamp })
+        let _task = queueJs(vm, JsJob.{ kind: TimerJob, repeating: method == "setInterval", fn: first, arg: num(delay), key: id, depends: timestamp })
         return id
     }
     return jsFail(vm)

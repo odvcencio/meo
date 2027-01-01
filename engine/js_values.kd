@@ -91,8 +91,36 @@ func sequenceLength(vm: &Runtime, obj: Value) -> usize {
     return 0
 }
 
+func indexKey(vm: &Runtime, key: Value) -> Value {
+    if key.kind == JString && key.size > 0 && key.size <= 10 {
+        let s = rawValue(vm, key)
+        if s[0] >= 48 && s[0] <= 57 && (s.len == 1 || s[0] != 48) {
+            let i = text.ScanU64(s, 2147483647u64)
+            if i.ok && i.consumed == s.len {
+                return num(i.val as i32)
+            }
+        }
+    }
+    return key
+}
+
 func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> Value {
     let vm = &mut st.vm
+    if obj.kind == JArray || obj.kind == JString || (obj.kind >= JBytes && obj.kind <= JSignedBytes) {
+        let index = indexKey(vm, key)
+        if key.kind == JString && index.kind == JNumber {
+            return jsGet(st, doc, obj, index)
+        }
+    }
+    if obj.kind == JAttr {
+        return attributeField(vm, doc, obj, jsText(vm, key).as_str())
+    }
+    if obj.kind == JWalker && key.kind == JString {
+        let method = rawValue(vm, key).as_str()
+        if method == "nextNode" || method == "parentNode" || method == "firstChild" {
+            return makeNative(vm, method.bytes())
+        }
+    }
     if (obj.kind == JDataView || obj.kind == JBuffer) && key.kind == JString && rawValue(vm, key).as_str() == "byteLength" {
         return num(obj.size as i32)
     }
@@ -142,8 +170,17 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return readMember(vm, props.n as usize, key)
         }
     }
-    if obj.kind == JRegex && jsText(vm, key).as_str() == "source" {
-        return Value.{ kind: JString, n: obj.n, size: obj.size }
+    if obj.kind == JRegex {
+        let field = jsText(vm, key).as_str()
+        if field == "source" {
+            return Value.{ kind: JString, n: obj.n, size: obj.size }
+        }
+        if field == "ignoreCase" {
+            return boolean(obj.status != 0)
+        }
+        if field == "global" {
+            return boolean(obj.globalMatch)
+        }
     }
     if obj.kind == JStorage {
         if jsText(vm, key).as_str() == "length" {
@@ -166,6 +203,12 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
     }
     if objectLike(obj) {
         var slot = inheritedSlot(vm, obj.n as usize, key)
+        if slot == 0 && obj.kind == JObject && key.kind == JString {
+            let index = indexKey(vm, key)
+            if index.kind == JNumber {
+                slot = inheritedSlot(vm, obj.n as usize, index)
+            }
+        }
         if slot == 0 && obj.kind == JObject && key.kind == JNumber {
             let propertyKey = jsString(vm, jsText(vm, key))
             slot = inheritedSlot(vm, obj.n as usize, propertyKey)
@@ -222,6 +265,9 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
                 return makeNative(vm, method.bytes())
             }
         }
+        if obj.kind == JIterator && key.kind == JString && rawValue(vm, key).as_str() == "next" {
+            return makeNative(vm, b"next")
+        }
         if obj.kind != JArray && obj.kind != JParams && obj.kind != JUrl {
             return Value.{  }
         }
@@ -242,6 +288,9 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         return Value.{ kind: JString, n: obj.n + key.n, size: 1 }
     }
     let name = jsText(vm, key).as_str()
+    if obj.kind == JArray && key.kind == JSymbol && key.n == -1 {
+        return makeNative(vm, b"values")
+    }
     if obj.kind == JElement && key.kind == JSymbol {
         let slot = vm.expandos[obj.n as usize]
         return if slot == 0 {
@@ -250,7 +299,10 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             readMember(vm, slot, key)
         }
     }
-    if obj.kind == JElement || obj.kind == JStyle || obj.kind == JDataset {
+    if obj.kind == JElement && name == "content" && !doc.nodes[obj.n as usize].fragment && text.Equal(NodeTag(doc, obj.n), b"template") {
+        return templateFragment(vm, doc, obj.n)
+    }
+    if obj.kind == JElement || obj.kind == JStyle || obj.kind == JComputed || obj.kind == JDataset {
         return domGet(vm, doc, obj, name)
     }
     if obj.kind == JMap || obj.kind == JSet {
@@ -412,6 +464,25 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
     }
     if obj.kind == JNative && key.kind == JString {
         let typeName = rawValue(vm, obj).as_str()
+        if typeName == "Math" && name == "PI" {
+            return realNumber(vm, 3.141592653589793)
+        }
+        if typeName == "Intl" && (name == "DateTimeFormat" || name == "RelativeTimeFormat") {
+            return makeNative(vm, name.bytes())
+        }
+        if typeName == "NodeFilter" {
+            return match name {
+                "SHOW_ALL" => realNumber(vm, 4294967295.0),
+                "SHOW_ELEMENT" => num(1),
+                "SHOW_TEXT" => num(4),
+                "SHOW_COMMENT" => num(128),
+                "SHOW_DOCUMENT" => num(256),
+                "FILTER_ACCEPT" => num(1),
+                "FILTER_REJECT" => num(2),
+                "FILTER_SKIP" => num(3),
+                _ => Value.{  },
+            }
+        }
         if typeName == "Node" {
             if name == "ELEMENT_NODE" {
                 return num(1)
@@ -599,32 +670,6 @@ func stringCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Val
         }
         return jsString(vm, s[start..end])
     }
-    if method == "match" {
-        var start: usize
-        var stop: usize
-        if args[0].kind == JRegex && text.Equal(part, b"[0-9]+") {
-            while start < s.len && (s[start] < 48 || s[start] > 57) {
-                start += 1
-            }
-            stop = start
-            while stop < s.len && s[stop] >= 48 && s[stop] <= 57 {
-                stop += 1
-            }
-        } else {
-            let hit = text.Find(s, part)
-            if hit.is_none() {
-                return Value.{ kind: JNull }
-            }
-            start = hit.val
-            stop = start + part.len
-        }
-        if stop == start {
-            return Value.{ kind: JNull }
-        }
-        let list = allocObject(vm, JArray, 0)
-        jsPush(vm, list, Value.{ kind: JString, n: obj.n + start as i32, size: stop - start })
-        return list
-    }
     if method == "split" && part.len == 0 {
         let list = allocObject(vm, JArray, 0)
         for i in 0..s.len {
@@ -669,15 +714,32 @@ func arrayCall(st: &mut ScriptState, doc: &mut Document, arr: Value, method: str
         }
         return iter
     }
-    if method == "sort" && args.len == 1 && args[0].kind == JFunction {
+    if method == "sort" && (args.len == 0 || args[0].kind == JUndefined || args[0].kind == JFunction || args[0].kind == JBound) {
         for i in 1..count {
             let item = readMember(vm, obj, num(i as i32))
             var j = i
             while j > 0 && !vm.failed {
                 let prev = readMember(vm, obj, num((j - 1) as i32))
-                let pair = [prev, item]
-                let cmp = invokeJs(st, doc, args[0], pair[..], Value.{  })
-                if cmp.n <= 0 {
+                if !tick(st) {
+                    return jsFail(vm)
+                }
+                var after = prev.kind == JUndefined && item.kind != JUndefined
+                if prev.kind != JUndefined && item.kind != JUndefined {
+                    if args.len == 0 || args[0].kind == JUndefined {
+                        let a = jsText(vm, prev)
+                        let b = jsText(vm, item)
+                        var pos: usize
+                        while pos < a.len && pos < b.len && a[pos] == b[pos] {
+                            pos += 1
+                        }
+                        after = pos < a.len && (pos == b.len || a[pos] > b[pos])
+                    } else {
+                        let pair = [prev, item]
+                        let cmp = invokeJs(st, doc, args[0], pair[..], Value.{  })
+                        after = isNumeric(cmp) && realValue(cmp) > 0.0
+                    }
+                }
+                if !after {
                     break
                 }
                 putMember(vm, obj, num(j as i32), prev)
@@ -831,25 +893,17 @@ func arrayCall(st: &mut ScriptState, doc: &mut Document, arr: Value, method: str
         } else {
             jsText(vm, args[0])
         }
-        var data: [8192]u8
-        var n: usize
-        for i in 0..count {
-            let val = jsText(vm, readMember(vm, obj, num(i as i32)))
-            if n + val.len + sep.len > data.len {
-                return jsFail(vm)
-            }
-            if i > 0 {
-                n = text.Put(data[..], n, sep)
-            }
-            n = text.Put(data[..], n, val)
-        }
-        return jsString(vm, data[..n])
+        return joinedArray(vm, arr, sep)
     }
     if method == "push" {
         for i in 0..args.len {
             jsPush(vm, arr, args[i])
         }
         return num(sequenceLength(vm, arr) as i32)
+    }
+    if args.len == 0 && (method == "includes" || method == "indexOf") {
+        let omitted = [Value.{  }]
+        return arrayCall(st, doc, arr, method, omitted[..])
     }
     if args.len == 0 {
         return jsFail(vm)
@@ -1040,4 +1094,121 @@ func decodeUri(vm: &mut Runtime, value: Value, reserved: bool) -> Value {
         i += 1
     }
     return Value.{ kind: JString, n: start as i32, size: vm.used - start }
+}
+
+func borrowedMethod(method: str) -> bool {
+    return method == "push" || method == "slice" || method == "indexOf" || method == "sort" || method == "splice" || method == "forEach" || method == "map" || method == "join"
+}
+
+// Array.prototype methods also operate on collections with numeric keys
+// and a length, including objects made by DOM helper libraries.
+func borrowedArray(st: &mut ScriptState, doc: &mut Document, obj: Value, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    let key = jsString(vm, b"length")
+    let length = jsGet(st, doc, obj, key)
+    let count = if length.kind == JNumber && length.n > 0 {
+        length.n as usize
+    } else {
+        0usize
+    }
+    if count > MaxArrayItems {
+        return jsFail(vm)
+    }
+    if method == "push" {
+        if args.len > MaxArrayItems - count {
+            return jsFail(vm)
+        }
+        for i in 0..args.len {
+            putMember(vm, obj.n as usize, num((count + i) as i32), args[i])
+        }
+        let size = num((count + args.len) as i32)
+        putMember(vm, obj.n as usize, key, size)
+        return size
+    }
+    let items = allocObject(vm, JArray, 0)
+    for i in 0..count {
+        if vm.failed || !tick(st) {
+            return jsFail(vm)
+        }
+        let value = jsGet(st, doc, obj, num(i as i32))
+        jsPush(vm, items, value)
+    }
+    let result = arrayCall(st, doc, items, method, args)
+    if !vm.failed && (method == "sort" || method == "splice") {
+        let size = sequenceLength(vm, items)
+        for i in 0..size {
+            let item = readMember(vm, items.n as usize, num(i as i32))
+            putMember(vm, obj.n as usize, num(i as i32), item)
+        }
+        for i in size..count {
+            let slot = findMember(vm, obj.n as usize, num(i as i32))
+            if slot != 0 {
+                vm.props[slot].key = Value.{ kind: JBad }
+                vm.props[slot].value = Value.{  }
+            }
+        }
+        putMember(vm, obj.n as usize, key, num(size as i32))
+        if method == "sort" {
+            return obj
+        }
+    }
+    return result
+}
+
+// Array string conversion treats empty slots and cyclic references as
+// empty fields. All nested arrays share one bounded output buffer.
+struct ArrayText {
+    bytes: [8192]u8,
+    n: usize,
+    path: [16]i32,
+    remaining: usize,
+}
+
+func appendArrayText(vm: &mut Runtime, out: &mut ArrayText, arr: Value, sep: []u8, depth: usize) -> bool {
+    if depth == out.path.len {
+        return false
+    }
+    for i in 0..depth {
+        if out.path[i] == arr.n {
+            return true
+        }
+    }
+    out.path[depth] = arr.n
+    let count = sequenceLength(vm, arr)
+    if count > out.remaining {
+        return false
+    }
+    out.remaining -= count
+    for i in 0..count {
+        if i > 0 {
+            if sep.len > out.bytes.len - out.n {
+                return false
+            }
+            out.n = text.Put(out.bytes[..], out.n, sep)
+        }
+        let value = readMember(vm, arr.n as usize, num(i as i32))
+        if value.kind == JArray {
+            if !appendArrayText(vm, out, value, b",", depth + 1) {
+                return false
+            }
+        } else if value.kind != JUndefined && value.kind != JNull {
+            let raw = jsText(vm, value)
+            if raw.len > out.bytes.len - out.n {
+                return false
+            }
+            out.n = text.Put(out.bytes[..], out.n, raw)
+        }
+        if vm.failed {
+            return false
+        }
+    }
+    return true
+}
+
+func joinedArray(vm: &mut Runtime, arr: Value, sep: []u8) -> Value {
+    var out = ArrayText.{ remaining: MaxArrayItems }
+    if !appendArrayText(vm, &mut out, arr, sep, 0) {
+        return jsFail(vm)
+    }
+    return jsString(vm, out.bytes[..out.n])
 }

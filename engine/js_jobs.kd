@@ -34,6 +34,7 @@ struct ResumeFrame {
 
 struct JsJob {
     kind: u8,
+    repeating: bool,
     order: usize,
     fn: Value,
     onError: Value,
@@ -436,6 +437,13 @@ func jsReply(st: &mut ScriptState, doc: &mut Document, data: []u8) {
     if job.kind == XhrJob {
         xhrReply(st, doc, job, data)
     } else if job.kind == TimerJob {
+        // Advance the page's logical clock without exposing the host clock.
+        vm.elapsedMillis += job.arg.n as u64
+        // Queue the next occurrence before calling the handler so it can
+        // cancel itself. It shares the supervisor's per-action timer cap.
+        if job.repeating {
+            let _next = queueJs(vm, job)
+        }
         runJob(st, doc, job)
     } else if job.kind == ManagedJob {
         let form = job.key.n

@@ -1,6 +1,9 @@
 pkg meo.engine
 
-import std.text
+import (
+    meo.protocol
+    std.text
+)
 
 // Route matchers use nested alternatives, optional segments, captures and
 // lookahead. Compile a bounded instruction list, then search iteratively.
@@ -13,6 +16,9 @@ const (
     RxSave: u8 = 5
     RxRestore: u8 = 6
     RxJump: u8 = 7
+    RxNegative: u8 = 8
+    RxReject: u8 = 9
+    RxReference: u8 = 10
 )
 
 struct RxInst {
@@ -23,6 +29,7 @@ struct RxInst {
 
 struct RxProgram {
     pattern: []u8,
+    ignoreCase: bool,
     items: [192]RxInst,
     count: usize,
     pos: usize,
@@ -72,13 +79,15 @@ func rxBranch(p: &mut RxProgram, depth: usize) -> usize {
             var start: usize
             var end: usize
             var ahead = false
+            var negative = false
             if rxTake(p, 63) {
                 ahead = rxTake(p, 61)
-                if !ahead && !rxTake(p, 58) {
+                negative = !ahead && rxTake(p, 33)
+                if !ahead && !negative && !rxTake(p, 58) {
                     p.bad = true
                     break
                 }
-                if ahead {
+                if ahead || negative {
                     start = 20 + depth
                 }
             } else {
@@ -90,7 +99,9 @@ func rxBranch(p: &mut RxProgram, depth: usize) -> usize {
                 start = 2 * p.groups
                 end = start + 1
             }
-            first = rxEmit(p, if start == 0 {
+            first = rxEmit(p, if negative {
+                RxNegative
+            } else if start == 0 {
                 RxJump
             } else {
                 RxSave
@@ -101,21 +112,30 @@ func rxBranch(p: &mut RxProgram, depth: usize) -> usize {
                 p.bad = true
                 break
             }
-            last = rxEmit(p, if ahead {
+            last = rxEmit(p, if negative {
+                RxReject
+            } else if ahead {
                 RxRestore
             } else if end > 0 {
                 RxSave
             } else {
                 RxJump
-            }, if ahead {
+            }, if ahead || negative {
                 start
             } else {
                 end
             })
             p.items[inner].arg = last
+            if negative {
+                last = rxEmit(p, RxJump, 0)
+                p.items[first].arg = last
+            }
         } else {
             let offset = p.pos
-            if c == 94 || c == 36 {
+            if c == 92 && offset + 1 < p.pattern.len && p.pattern[offset + 1] >= 49 && p.pattern[offset + 1] <= 57 {
+                p.pos += 2
+                first = rxEmit(p, RxReference, 2 * (p.pattern[offset + 1] - 48) as usize)
+            } else if c == 94 || c == 36 {
                 p.pos += 1
                 first = rxEmit(p, if c == 94 {
                     RxStart
@@ -124,7 +144,7 @@ func rxBranch(p: &mut RxProgram, depth: usize) -> usize {
                 }, 0)
             } else {
                 var next = offset
-                let _sample = atomMatches(p.pattern, &mut next, 0)
+                let _sample = atomMatches(p.pattern, &mut next, 0, p.ignoreCase)
                 if next <= offset || (c == 91 && p.pattern[next - 1] != 93) {
                     p.bad = true
                     break
@@ -197,9 +217,43 @@ func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result
             var ok = true
             if op.op == RxByte {
                 var cursor = op.arg
-                ok = state.pos < src.len && atomMatches(p.pattern, &mut cursor, src[state.pos])
+                ok = state.pos < src.len && atomMatches(p.pattern, &mut cursor, src[state.pos], p.ignoreCase)
                 if ok {
                     state.pos += 1
+                }
+            } else if op.op == RxNegative {
+                // Continue only when every alternative inside (?!...) fails.
+                if count == pending.len {
+                    return false
+                }
+                pending[count] = state
+                pending[count].pc = op.arg
+                let slot = p.items[op.arg - 1].arg
+                state.marks[slot] = count as u32
+                count += 1
+            } else if op.op == RxReject {
+                count = state.marks[op.arg] as usize
+                ok = false
+            } else if op.op == RxReference {
+                let lo = state.marks[op.arg]
+                let hi = state.marks[op.arg + 1]
+                if lo > 0 && hi > lo {
+                    let n = (hi - lo) as usize
+                    if n > src.len - state.pos || n > fuel {
+                        ok = false
+                    } else {
+                        fuel -= n
+                        let captured = src[lo as usize - 1..hi as usize - 1]
+                        let next = src[state.pos..state.pos + n]
+                        ok = if p.ignoreCase {
+                            protocol.eqAsciiCI(captured, next)
+                        } else {
+                            text.Equal(captured, next)
+                        }
+                        if ok {
+                            state.pos += n
+                        }
+                    }
                 }
             } else if op.op == RxStart {
                 ok = state.pos == 0
@@ -316,6 +370,51 @@ func unicodeClassTest(st: &mut ScriptState, pattern: []u8, src: []u8) -> ?bool {
     return some(false)
 }
 
+// Regex values share the compact status field with HTTP responses.
+func regexFlags(rx: &mut Value, flags: []u8) {
+    rx.globalMatch = text.FindByte(flags, 103).is_some()
+    rx.status = if text.FindByte(flags, 105).is_some() {
+        1u16
+    } else {
+        0u16
+    }
+}
+
+func globalMatches(st: &mut ScriptState, rx: Value, input: Value) -> Value {
+    let vm = &mut st.vm
+    let pattern = rawValue(vm, rx)
+    if pattern.len > 512 {
+        return jsFail(vm)
+    }
+    var p = RxProgram.{ pattern: pattern, ignoreCase: rx.status != 0 }
+    let _entry = rxBranch(&mut p, 0)
+    if p.bad || p.pos != pattern.len {
+        return Value.{ kind: JNull }
+    }
+    let fields = nativeProperties(vm, rx)
+    putMember(vm, fields.n as usize, jsString(vm, b"lastIndex"), num(0))
+    let list = allocObject(vm, JArray, 0)
+    let src = rawValue(vm, input)
+    var pos: usize
+    while pos <= src.len && !vm.failed {
+        var state: RxState
+        if !rxFind(st, &p, src, pos, &mut state) {
+            break
+        }
+        let begin = state.marks[0] as usize - 1
+        jsPush(vm, list, Value.{ kind: JString, n: input.n + begin as i32, size: state.pos - begin })
+        pos = state.pos
+        if pos == begin {
+            pos += 1
+        }
+    }
+    return if sequenceLength(vm, list) > 0 {
+        list
+    } else {
+        Value.{ kind: JNull }
+    }
+}
+
 func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Value {
     let vm = &mut st.vm
     let data = if input.kind == JString {
@@ -326,7 +425,7 @@ func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Val
     let src = rawValue(vm, data)
     let pattern = rawValue(vm, rx)
     var state: RxState
-    var p = RxProgram.{ pattern: pattern }
+    var p = RxProgram.{ pattern: pattern, ignoreCase: rx.status != 0 }
     var start: usize
     var fields: Value
     var key: Value

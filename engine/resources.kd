@@ -106,7 +106,9 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             vm.sourceId = (AgentModule + vm.classics) as u8
             vm.referrers[vm.sourceId as usize] = jsString(vm, url[..n])
         }
+        vm.currentScript = load.node
         let _ran = runClassic(st, doc, data)
+        vm.currentScript = -1
         vm.sourceId = 0
     }
 }
@@ -211,7 +213,9 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             let first = doc.nodes[i].first_child
             if kind == protocol.SCRIPT && first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
                 let source = NodeText(doc, first)
+                st.vm.currentScript = node
                 let _ran = runClassic(st, doc, source)
+                st.vm.currentScript = -1
             }
             continue
         }

@@ -65,12 +65,45 @@ func attrMatches(doc: &Document, idx: i32, s: []u8) -> bool {
     if eq.is_none() {
         return GetAttr(doc, idx, text.TrimAscii(s)).is_some()
     }
-    let val = GetAttr(doc, idx, text.TrimAscii(s[..eq.val]))
+    let left = text.TrimAscii(s[..eq.val])
+    if left.len == 0 {
+        return false
+    }
+    let op = left[left.len - 1]
+    let operator = op == 42 || op == 94 || op == 36 || op == 126 || op == 124
+    let key = if operator {
+        text.TrimAscii(left[..left.len - 1])
+    } else {
+        left
+    }
+    let val = GetAttr(doc, idx, key)
     var want = text.TrimAscii(s[eq.val + 1..])
     if want.len >= 2 && (want[0] == 34 || want[0] == 39) && want[want.len - 1] == want[0] {
         want = want[1..want.len - 1]
     }
-    return val.is_some() && text.Equal(val.val, want)
+    if val.is_none() {
+        return false
+    }
+    if !operator {
+        return text.Equal(val.val, want)
+    }
+    let actual = val.val
+    if want.len == 0 || want.len > actual.len {
+        return false
+    }
+    if op == 42 {
+        return text.Find(actual, want).is_some()
+    }
+    if op == 36 {
+        return text.Equal(actual[actual.len - want.len..], want)
+    }
+    if op == 126 {
+        return hasClass(actual, want)
+    }
+    if !text.Equal(actual[..want.len], want) {
+        return false
+    }
+    return op == 94 || actual.len == want.len || actual[want.len] == 45
 }
 
 func pseudoMatches(doc: &Document, idx: i32, name: []u8) -> bool {

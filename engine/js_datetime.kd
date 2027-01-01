@@ -1,0 +1,308 @@
+pkg meo.engine
+
+import (
+    std.text
+    std.time
+)
+
+// The renderer has a navigation time sample and a UTC calendar. Restrict
+// explicit timezone requests to the zones it can actually represent.
+func newDateFormatter(vm: &mut Runtime, args: []Value) -> Value {
+    let locale = if args.len > 0 && args[0].kind == JString {
+        rawValue(vm, args[0]).as_str()
+    } else {
+        "en-US"
+    }
+    let opts = if args.len > 1 && args[1].kind == JObject {
+        args[1]
+    } else {
+        allocObject(vm, JObject, 0)
+    }
+    let zone = property(vm, opts, b"timeZone")
+    if zone.kind == JString {
+        let tz = rawValue(vm, zone).as_str()
+        if tz != "UTC" && tz != "Etc/UTC" && tz != "GMT" {
+            return jsFail(vm)
+        }
+    }
+    let fmt = allocObject(vm, JDateFmt, 0)
+    if vm.failed {
+        return Value.{  }
+    }
+    vm.objects[fmt.n as usize].bound = opts
+    vm.objects[fmt.n as usize].code = if locale == "en-GB" {
+        1usize
+    } else {
+        0usize
+    }
+    return fmt
+}
+
+struct DateParts {
+    buf: [256]u8,
+    used: usize,
+    parts: Value,
+}
+
+func addPart(vm: &mut Runtime, out: &mut DateParts, kind: str, bytes: []u8) {
+    if vm.failed || bytes.len == 0 {
+        return
+    }
+    if out.used + bytes.len > out.buf.len {
+        vm.failed = true
+        return
+    }
+    out.used = text.Put(out.buf[..], out.used, bytes)
+    if out.parts.kind == JArray {
+        let part = allocObject(vm, JObject, 0)
+        if vm.failed {
+            return
+        }
+        let k = jsString(vm, b"type")
+        let v = jsString(vm, b"value")
+        putMember(vm, part.n as usize, k, jsString(vm, kind.bytes()))
+        putMember(vm, part.n as usize, v, jsString(vm, bytes))
+        jsPush(vm, out.parts, part)
+    }
+}
+
+func addDigitPart(vm: &mut Runtime, out: &mut DateParts, kind: str, x: i64, two: bool) {
+    var buf: [25]u8
+    buf[0] = 48
+    let n = formatI64(buf[1..], x)
+    let start = if two {
+        n - 1
+    } else {
+        1usize
+    }
+    addPart(vm, out, kind, buf[start..n + 1])
+}
+
+func dateName(vm: &mut Runtime, out: &mut DateParts, kind: str, name: str, style: str) {
+    let end = if style == "short" {
+        3usize
+    } else if style == "narrow" {
+        1usize
+    } else {
+        name.len
+    }
+    addPart(vm, out, kind, name.bytes()[..end])
+}
+
+func relativeTime(vm: &mut Runtime, options: Value, args: []Value) -> Value {
+    if args.len < 2 || !isNumeric(args[0]) || args[1].kind != JString {
+        return jsFail(vm)
+    }
+    let amount = realValue(args[0])
+    let units = ["year", "quarter", "month", "week", "day", "hour", "minute", "second"]
+    let name = rawValue(vm, args[1])
+    let numeric = property(vm, options, b"numeric")
+    let auto = numeric.kind == JString && rawValue(vm, numeric).as_str() == "auto"
+    var buf: [96]u8
+    for unit in units {
+        if !name.as_str().starts_with(unit) || !(name.len == unit.len || (name.len == unit.len + 1 && name[unit.len] == 115)) {
+            continue
+        }
+        if auto && (amount == 0.0 || amount == 1.0 || amount == -1.0) {
+            if unit == "day" {
+                return jsString(vm, if amount < 0.0 {
+                    b"yesterday"
+                } else if amount > 0.0 {
+                    b"tomorrow"
+                } else {
+                    b"today"
+                })
+            }
+            if amount == 0.0 && unit == "second" {
+                return jsString(vm, b"now")
+            }
+            if unit != "second" && unit != "minute" && unit != "hour" {
+                let word = if amount < 0.0 {
+                    "last"
+                } else if amount > 0.0 {
+                    "next"
+                } else {
+                    "this"
+                }
+                return jsString(vm, (format(buf[..], "{} {}", word, unit) ?? "").bytes())
+            }
+        }
+        let magnitude = if amount < 0.0 {
+            -amount
+        } else {
+            amount
+        }
+        let value = realNumber(vm, magnitude)
+        let s = jsText(vm, value).as_str()
+        let suffix = if magnitude == 1.0 {
+            ""
+        } else {
+            "s"
+        }
+        let label = if amount < 0.0 {
+            format(buf[..], "{} {}{} ago", s, unit, suffix)
+        } else {
+            format(buf[..], "in {} {}{}", s, unit, suffix)
+        }
+        if label.is_none() {
+            return jsFail(vm)
+        }
+        return jsString(vm, label.val.bytes())
+    }
+    return jsFail(vm)
+}
+
+func formatDateParts(vm: &mut Runtime, fmt: Value, method: str, args: []Value) -> Value {
+    let gb = vm.objects[fmt.n as usize].code == 1
+    let opts = vm.objects[fmt.n as usize].bound
+    if vm.objects[fmt.n as usize].code == 2 && method == "format" {
+        return relativeTime(vm, opts, args)
+    }
+    let h12 = property(vm, opts, b"hour12")
+    let clock12 = if h12.kind == JBool {
+        truth(h12)
+    } else {
+        !gb
+    }
+    if method == "resolvedOptions" {
+        let obj = allocObject(vm, JObject, 0)
+        if vm.failed {
+            return Value.{  }
+        }
+        putMember(vm, obj.n as usize, jsString(vm, b"timeZone"), jsString(vm, b"UTC"))
+        putMember(vm, obj.n as usize, jsString(vm, b"locale"), jsString(vm, if gb {
+            b"en-GB"
+        } else {
+            b"en-US"
+        }))
+        putMember(vm, obj.n as usize, jsString(vm, b"hour12"), boolean(clock12))
+        putMember(vm, obj.n as usize, jsString(vm, b"hourCycle"), jsString(vm, if clock12 {
+            b"h12"
+        } else {
+            b"h23"
+        }))
+        return obj
+    }
+    if method != "format" && method != "formatToParts" {
+        return jsFail(vm)
+    }
+    let stamp = dateValue(vm, args)
+    if !isNumeric(stamp) {
+        return jsFail(vm)
+    }
+    let ms = realValue(stamp) as i64
+    let rest = (ms % 86400000 + 86400000) % 86400000
+    let days = (ms - rest) / 86400000
+    let civil = time.DateFromDays(days)
+    if civil.is_none() {
+        return jsFail(vm)
+    }
+    let d = civil.val
+    var out: DateParts
+    if method == "formatToParts" {
+        out.parts = allocObject(vm, JArray, 0)
+    }
+    let keys = ["weekday", "year", "month", "day", "hour", "minute", "second"]
+    var style: [7]str
+    var any = false
+    for i in 0..keys.len {
+        let opt = property(vm, opts, keys[i].bytes())
+        if opt.kind == JString {
+            style[i] = rawValue(vm, opt).as_str()
+            any = true
+        }
+    }
+    if !any {
+        style[1] = "numeric"
+        style[2] = "numeric"
+        style[3] = "numeric"
+    }
+    let words = style[2] == "long" || style[2] == "short" || style[2] == "narrow"
+    let calendar = style[1] != "" || style[2] != "" || style[3] != ""
+    if style[0] != "" {
+        let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        dateName(vm, &mut out, "weekday", names[((days + 4) % 7 + 7) as usize % 7], style[0])
+        if calendar {
+            addPart(vm, &mut out, "literal", b", ")
+        }
+    }
+    for i in 0..2 {
+        let month = if gb {
+            i == 1
+        } else {
+            i == 0
+        }
+        let index = if month {
+            2usize
+        } else {
+            3usize
+        }
+        if style[index] == "" {
+            continue
+        }
+        if i == 1 && style[5 - index] != "" {
+            addPart(vm, &mut out, "literal", if words {
+                b" "
+            } else {
+                b"/"
+            })
+        }
+        if month && words {
+            let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+            dateName(vm, &mut out, "month", months[d.month as usize - 1], style[index])
+        } else {
+            addDigitPart(vm, &mut out, keys[index], if month {
+                d.month
+            } else {
+                d.day
+            }, style[index] == "2-digit" || (gb && !words))
+        }
+    }
+    if style[1] != "" {
+        if style[2] != "" || style[3] != "" {
+            addPart(vm, &mut out, "literal", if !words {
+                b"/"
+            } else if gb || style[3] == "" {
+                b" "
+            } else {
+                b", "
+            })
+        }
+        addDigitPart(vm, &mut out, "year", d.year, style[1] == "2-digit")
+    }
+    var first = true
+    let hour = rest / 3600000
+    let numbers = [if clock12 {
+        (hour + 11) % 12 + 1
+    } else {
+        hour
+    }, rest / 60000 % 60, rest / 1000 % 60]
+    for i in 0..3 {
+        if style[i + 4] == "" {
+            continue
+        }
+        if !first {
+            addPart(vm, &mut out, "literal", b":")
+        } else if out.used > 0 {
+            addPart(vm, &mut out, "literal", if words {
+                b" at "
+            } else {
+                b", "
+            })
+        }
+        addDigitPart(vm, &mut out, keys[i + 4], numbers[i], !first || !clock12 || style[i + 4] == "2-digit")
+        first = false
+    }
+    if clock12 && style[4] != "" {
+        addPart(vm, &mut out, "literal", b" ")
+        addPart(vm, &mut out, "dayPeriod", if hour < 12 {
+            b"AM"
+        } else {
+            b"PM"
+        })
+    }
+    if out.parts.kind == JArray {
+        return out.parts
+    }
+    return jsString(vm, out.buf[..out.used])
+}

@@ -44,8 +44,15 @@ func regexChar(pattern: []u8, at: &mut usize) -> i32 {
     }
 }
 
-func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
+func atomMatches(pattern: []u8, at: &mut usize, c: u8, ignoreCase: bool) -> bool {
     let i = *at
+    let other = if ignoreCase && c >= 65 && c <= 90 {
+        c as i32 + 32
+    } else if ignoreCase && c >= 97 && c <= 122 {
+        c as i32 - 32
+    } else {
+        c as i32
+    }
     let ch = pattern[i]
     * at += 1
     if ch == 92 && *at < pattern.len {
@@ -61,13 +68,14 @@ func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
             return isWs(c)
         }
         * at = i
-        return c as i32 == regexChar(pattern, at)
+        let literal = regexChar(pattern, at)
+        return c as i32 == literal || other == literal
     }
     if ch == 46 {
         return c != 10 && c != 13
     }
     if ch != 91 {
-        return ch == c
+        return ch == c || ch as i32 == other
     }
     var hit = false
     let neg = *at < pattern.len && pattern[*at] == 94
@@ -97,10 +105,10 @@ func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
         if *at + 1 < pattern.len && pattern[*at] == 45 && pattern[*at + 1] != 93 {
             *at += 1
             let hi = regexChar(pattern, at)
-            if c as i32 >= lo && c as i32 <= hi {
+            if (c as i32 >= lo && c as i32 <= hi) || (other >= lo && other <= hi) {
                 hit = true
             }
-        } else if c as i32 == lo {
+        } else if c as i32 == lo || other == lo {
             hit = true
         }
     }
@@ -121,7 +129,7 @@ func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, patte
         var end: usize
         for i in 0..drop.len {
             end = 0
-            drop[i] = atomMatches(pat, &mut end, i as u8)
+            drop[i] = atomMatches(pat, &mut end, i as u8, pattern.status != 0)
         }
         if end == pat.len {
             let start = vm.used
@@ -146,7 +154,7 @@ func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, patte
     if pat.len > 512 || s.len > 8192 {
         return jsFail(vm)
     }
-    var program = RxProgram.{ pattern: pat }
+    var program = RxProgram.{ pattern: pat, ignoreCase: pattern.status != 0 }
     if pattern.kind == JRegex {
         let _entry = rxBranch(&mut program, 0)
         if program.bad || program.pos != pat.len {

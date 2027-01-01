@@ -14,6 +14,26 @@ func multilineField(doc: &Document, idx: i32) -> bool {
     return idx > 0 && idx as usize < doc.node_count && (text.Equal(NodeTag(doc, idx), b"textarea") || editableContent(doc, idx))
 }
 
+// Only one text field has focus. Save its initial value before the
+// document pool reuses the attribute storage for repeated keystrokes.
+struct FieldEdit {
+    target: i32,
+    initial: [2048]u8,
+    size: usize,
+}
+
+func editValue(doc: &mut Document, idx: i32, value: []u8) -> bool {
+    if doc.edit.target != idx {
+        let original = GetAttr(doc, idx, b"value") ?? b""
+        doc.edit.size = original.len
+        if original.len <= doc.edit.initial.len {
+            let _size = text.Put(doc.edit.initial[..], 0, original)
+        }
+        doc.edit.target = idx
+    }
+    return SetAttr(doc, idx, b"value", value)
+}
+
 func replaceField(doc: &mut Document, idx: i32, value: []u8) -> bool {
     if idx <= 0 || idx as usize >= doc.node_count || value.len > 2048 {
         return false
@@ -28,10 +48,10 @@ func replaceField(doc: &mut Document, idx: i32, value: []u8) -> bool {
         if submitButton(doc, idx) || protocol.eqAsciiCI(kind, b"file") || protocol.eqAsciiCI(kind, b"checkbox") || protocol.eqAsciiCI(kind, b"radio") || protocol.eqAsciiCI(kind, b"hidden") || protocol.eqAsciiCI(kind, b"button") || protocol.eqAsciiCI(kind, b"reset") {
             return false
         }
-        return SetAttr(doc, idx, b"value", value)
+        return editValue(doc, idx, value)
     }
     if text.Equal(tag, b"textarea") {
-        return SetAttr(doc, idx, b"value", value) && SetNodeText(doc, idx, value)
+        return editValue(doc, idx, value) && SetNodeText(doc, idx, value)
     }
     return editableContent(doc, idx) && SetNodeText(doc, idx, value)
 }

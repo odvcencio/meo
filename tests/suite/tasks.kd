@@ -21,7 +21,54 @@ func checkTemperature(b: &Browser, celsius: str, fahrenheit: str) uses /proc:exe
     assert(str.contains(page, format(buf[..], "placeholder=\\\"32\\\" value=\\\"{}\\\"", fahrenheit) ?? ""))
 }
 
+func checkTimestamp(b: &Browser, input: str, expected: str) uses /proc:exec {
+    taskType(b, taskRef(b, "textbox", "Timestamp"), input)
+    clickRef(b, taskRef(b, "button", "Timestamp to readable date"))
+    let page = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":1024}}\n")
+    assert(str.contains(page, expected), "Expected {}", expected)
+}
+
+func checkContrast(b: &Browser, background: str, ratio: str, rating: str) uses /proc:exec {
+    let boxes = ask(b, "{\"name\":\"find_elements\",\"arguments\":{\"role\":\"textbox\",\"name\":\"Hex Value\"}}\n")
+    let pattern = "\",\"role\":\"textbox\",\"name\":\"Hex Value"
+    let foreground = reference(boxes, pattern, false)
+    let back = reference(boxes, pattern, true)
+    assert(foreground != back)
+    taskType(b, foreground, "000000")
+    taskType(b, back, background)
+    let _tab = ask(b, "{\"name\":\"press_key\",\"arguments\":{\"key\":\"Tab\"}}\n")
+    let page = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":1024}}\n")
+    assert(str.contains(page, ratio) && str.contains(page, rating), "Expected {} and {}", ratio, rating)
+    var buf: [128]u8
+    let _view = ask(b, format(buf[..], "{{\"name\":\"scroll_to\",\"arguments\":{{\"ref\":\"e{}\"}}}}\n", foreground) ?? "")
+}
+
 func productionTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
+    if i == 5 {
+        clickRef(b, taskRef(b, "button", "Live mode OFF"))
+        let input = taskRef(b, "textbox", "Simply enter your string")
+        taskType(b, input, "a+b / c")
+        assert(str.contains(ask(b, "{\"name\":\"get_page_text\"}\n"), "a%2Bb%20%2F%20c"))
+        taskType(b, input, "Mèo & Kuda")
+        let result = ask(b, "{\"name\":\"get_page_text\"}\n")
+        assert(str.contains(result, "M%C3%A8o%20%26%20Kuda") && !str.contains(result, "a%2Bb%20%2F%20c"))
+        let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+        assert(str.contains(tree, "\"value\":\"M%C3%A8o%20%26%20Kuda\""))
+        println("PASS URL Encoder live UTF-8 output in page text and accessibility tree")
+        return
+    }
+    if i == 3 {
+        checkTimestamp(b, "1609459200000", "UTC: Friday, January 1, 2021 at 12:00:00 AM")
+        checkTimestamp(b, "1704067200", "UTC: Monday, January 1, 2024 at 12:00:00 AM")
+        println("PASS Epoch Converter timestamps in milliseconds and seconds")
+        return
+    }
+    if i == 4 {
+        checkContrast(b, "000000", "Contrast Ratio1:1", "WCAG AA:Fail")
+        checkContrast(b, "FFFFFF", "Contrast Ratio21:1", "WCAG AAA:Pass")
+        println("PASS WebAIM contrast ratios and WCAG ratings after focus changes")
+        return
+    }
     if i == 0 {
         taskType(b, taskRef(b, "textbox", "Celsius"), "37.5")
         checkTemperature(b, "37.5", "99.5")

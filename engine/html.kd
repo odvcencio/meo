@@ -103,6 +103,8 @@ struct DomNode {
     chosen: i32,
     disabled: bool,
     privateInput: bool,
+    fragment: bool,
+    templateContents: i32,
     morphItem: bool,
     lastRevision: u32,
     hasRevision: bool,
@@ -135,6 +137,7 @@ struct Document {
     sheets: [524288]u8,
     sheetBytes: usize,
     styleVersion: usize,
+    edit: FieldEdit,
     backgrounds: [32]Backdrop,
     backgroundCount: usize,
     grids: [64]Grid,
@@ -359,6 +362,7 @@ func NewDocument(doc: &mut Document) {
     doc.gridCount = 0
     doc.areaCount = 0
     doc.node_count = 1
+    doc.edit.target = 0
     doc.attr_count = 0
     doc.freeAttr = -1
     doc.pool_len = 0

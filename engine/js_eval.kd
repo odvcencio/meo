@@ -91,6 +91,11 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
         return boolean(objectLike(b) && inheritedSlot(vm, b.n as usize, a) != 0)
     }
     if op == "instanceof" {
+        if a.kind == JObject && vm.objects[a.n as usize].boxed && b.kind == JNative {
+            let value = vm.objects[a.n as usize].bound
+            let name = rawValue(vm, b).as_str()
+            return boolean(name == "Object" || (name == "Symbol" && value.kind == JSymbol) || (name == "Number" && isNumeric(value)) || (name == "Boolean" && value.kind == JBool) || (name == "String" && value.kind == JString))
+        }
         if (a.kind == JUrl || a.kind == JParams) && b.kind == JNative {
             let name = rawValue(vm, b).as_str()
             return boolean((a.kind == JUrl && name == "URL") || (a.kind == JParams && name == "URLSearchParams"))
@@ -118,8 +123,11 @@ func jsBinary(vm: &mut Runtime, op: str, a: Value, b: Value) -> Value {
     if op == "&&" || op == "||" || op == "??" {
         return b
     }
-    if (op == "+" || op == "+=") && (a.kind == JString || b.kind == JString) {
+    if (op == "+" || op == "+=") && (a.kind == JString || b.kind == JString || a.kind == JArray || b.kind == JArray) {
         return joinStrings(vm, a, b)
+    }
+    if (arithmetic || op == "+" || op == "%") && (a.kind == JUndefined || b.kind == JUndefined) {
+        return Value.{ kind: JNaN }
     }
     if arithmetic && a.kind == JString {
         let x = asNumber(vm, a)
@@ -366,11 +374,20 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
                 return arrayCall(st, doc, target, method, args)
             }
         }
+        if isDate(vm, receiver) && method == "toString" {
+            return dateCall(vm, receiver, method, args)
+        }
+        if receiver.kind == JArray && method == "toString" {
+            return joinedArray(vm, receiver, b",")
+        }
         if receiver.kind == JString && method == "toString" {
             return receiver
         }
-        if receiver.kind == JRegex || receiver.kind == JElement || receiver.kind == JParams || receiver.kind == JUrl {
+        if receiver.kind == JIterator || receiver.kind == JWalker || receiver.kind == JRegex || receiver.kind == JElement || receiver.kind == JParams || receiver.kind == JUrl {
             return nativeCall(st, doc, receiver, method, args)
+        }
+        if receiver.kind == JObject && borrowedMethod(method) {
+            return borrowedArray(st, doc, receiver, method, args)
         }
         if method == "isPrototypeOf" || method == "getTime" || method == "hasOwnProperty" || method == "propertyIsEnumerable" {
             return nativeCall(st, doc, receiver, method, args)
@@ -967,6 +984,9 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
         if op == "+" && isDate(vm, left) {
             return vm.objects[left.n as usize].bound
         }
+        if (op == "+" || op == "-") && (left.kind == JUndefined || left.kind == JNaN || objectLike(left)) {
+            return Value.{ kind: JNaN }
+        }
         if op == "+" && left.kind == JFraction {
             return left
         }
@@ -1224,6 +1244,13 @@ func runLoop(st: &mut ScriptState, doc: &mut Document, scope: usize, saved: Resu
             }
             if node.c != 0 && vm.code[node.c].b != 0 {
                 bindPattern(st, doc, local, vm.code[node.c].b, val, 0)
+            } else if node.c == 0 {
+                let owner = scopeFor(vm, scope, node.token)
+                putMember(vm, if owner == 0 {
+                    1usize
+                } else {
+                    owner
+                }, node.token, val)
             } else {
                 putMember(vm, local, node.token, val)
             }

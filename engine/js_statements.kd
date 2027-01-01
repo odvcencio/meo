@@ -235,13 +235,18 @@ func jsStatement(vm: &mut Runtime, p: &mut JsParser) -> usize {
         } else {
             var look = *p
             lex(&mut look)
-            if look.token.as_str() == "in" {
+            if look.token.as_str() == "in" || look.token.as_str() == "of" {
+                let op = if look.token.as_str() == "of" {
+                    Iterate
+                } else {
+                    Enumerate
+                }
                 let key = parseName(vm, p)
-                expect(p, "in")
+                lex(p)
                 let seq = sequenceExpr(vm, p)
                 expect(p, ")")
                 let body = jsStatement(vm, p)
-                return syntax(vm, p, Enumerate, key, seq, body, 0)
+                return syntax(vm, p, op, key, seq, body, 0)
             }
             if p.token.as_str() == ";" {
                 init = syntax(vm, p, Block, Value.{  }, 0, 0, 0)

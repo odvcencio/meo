@@ -49,6 +49,11 @@ const (
     JXhr: u8 = 36
     JUrl: u8 = 37
     JParams: u8 = 38
+    DeferredData: u8 = 39
+    JWalker: u8 = 40
+    JComputed: u8 = 41
+    JDateFmt: u8 = 42
+    JAttr: u8 = 43
     JBad: u8 = 255
 )
 
@@ -117,6 +122,7 @@ struct Listener {
 
 struct Runtime {
     epochSeconds: u32,
+    elapsedMillis: u64,
     editorEnabled: bool,
     previewSlot: i32,
     outputNode: Value,
@@ -159,6 +165,7 @@ struct Runtime {
     // Track the referring script through callbacks and lazy compilation.
     sourceId: u8,
     classics: usize,
+    currentScript: i32,
     referrers: [AgentModule + protocol.WEB_REQUESTS + 1]Value,
     namespaces: [AgentModule + 1]Value,
     metadata: [AgentModule + 1]Value,
@@ -221,6 +228,7 @@ func initRuntime(vm: &mut Runtime) {
     vm.scrollY = 0
     vm.measurements = 0
     vm.epochSeconds = 0
+    vm.elapsedMillis = 0
     vm.editorEnabled = false
     vm.previewSlot = 0
     vm.outputNode = Value.{  }
@@ -241,6 +249,7 @@ func initRuntime(vm: &mut Runtime) {
     vm.members = 0
     vm.inTurn = false
     vm.sourceId = 0
+    vm.currentScript = -1
     vm.classics = 0
     for i in 0..vm.scopes.len {
         vm.namespaces[i] = Value.{  }
@@ -328,6 +337,15 @@ func rawValue(vm: &Runtime, v: Value) -> []u8 {
 }
 
 func jsText(vm: &mut Runtime, v: Value) -> []u8 {
+    if isDate(vm, v) {
+        var empty: [0]Value
+        let label = dateCall(vm, v, "toString", empty[..])
+        return rawValue(vm, label)
+    }
+    if v.kind == JArray {
+        let value = joinedArray(vm, v, b",")
+        return rawValue(vm, value)
+    }
     if v.kind == JUrl {
         return rawValue(vm, vm.objects[v.n as usize].bound)
     }
@@ -613,7 +631,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"navigator") {
         return Value.{ kind: JNavigator }
     }
-    let globals = ["btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "URLSearchParams", "Array", "location", "history", "parseInt", "parseFloat", "isFinite", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
+    let globals = ["btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "getComputedStyle", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Intl", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "NodeFilter", "cancelAnimationFrame", "requestAnimationFrame", "URL", "URLSearchParams", "Array", "location", "history", "parseInt", "parseFloat", "isFinite", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

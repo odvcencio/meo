@@ -135,7 +135,7 @@ func compileBody(vm: &mut Runtime, index: usize) -> bool {
 }
 
 func objectLike(v: Value) -> bool {
-    return v.kind == JParams || v.kind == JUrl || v.kind == JXhr || v.kind == JPromise || v.kind == JIterator || v.kind == JBound || v.kind == JProxy || v.kind == JObject || v.kind == JFunction || v.kind == JArray
+    return v.kind == JAttr || v.kind == JDateFmt || v.kind == JWalker || v.kind == JParams || v.kind == JUrl || v.kind == JXhr || v.kind == JPromise || v.kind == JIterator || v.kind == JBound || v.kind == JProxy || v.kind == JObject || v.kind == JFunction || v.kind == JArray
 }
 
 func property(vm: &mut Runtime, obj: Value, name: []u8) -> Value {

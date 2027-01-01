@@ -49,9 +49,13 @@ func ResourceRequest(url: []u8, parts: &UrlParts, kind: u8, mut req: []mut u8) -
     return HttpRequest(url, parts, kind, b"", req)
 }
 
-// The first byte of a form selects one of two fixed content types.
+// Fixed modes select a method and content type.
 // No renderer-supplied bytes are interpolated into HTTP headers.
 func HttpRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, mut req: []mut u8) -> usize {
+    return buildRequest(url, parts, kind, form, false, req)
+}
+
+func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: bool, mut req: []mut u8) -> usize {
     let cors = corsResource(kind)
     var offset: usize
     var origin: []u8
@@ -62,7 +66,10 @@ func HttpRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, mut req: []m
         }
         origin = source.val
     }
-    let post = kind == KDB_POST || kind == PAGE_POST || (cors && (form[offset] & 3u8) != 0)
+    if preflight && (!cors || !needsPreflight(form[offset])) {
+        return 0
+    }
+    let post = !preflight && (kind == KDB_POST || kind == PAGE_POST || (cors && (form[offset] & 3u8) != 0))
     if cors {
         // corsFields checked the method and body above.
     } else if post {
@@ -89,7 +96,9 @@ func HttpRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, mut req: []m
             break
         }
     }
-    var rp = text.Put(req[..], 0, if post {
+    var rp = text.Put(req[..], 0, if preflight {
+        b"OPTIONS "
+    } else if post {
         b"POST "
     } else {
         b"GET "
@@ -109,7 +118,7 @@ func HttpRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, mut req: []m
         rp = formatUint(req[..], rp, parts.port as usize)
     }
     rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: ")
-    if cors && (form[offset] & 4u8) != 0 {
+    if cors && !preflight && (form[offset] & 4u8) != 0 {
         rp = text.Put(req, rp, b"application/json")
     } else if kind == KDB_DATA || kind == KDB_POST {
         rp = text.Put(req[..], rp, b"application/vnd.shimu.kdb1, application/vnd.kuda.kdb, application/octet-stream\r\nX-Requested-With: XMLHttpRequest")
@@ -123,8 +132,12 @@ func HttpRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, mut req: []m
         rp = text.Put(req, rp, b"\r\nReferer: ")
         rp = text.Put(req, rp, origin)
         rp = text.Put(req, rp, b"/")
-        if post {
-            rp = text.Put(req, rp, if (form[offset] & 3u8) == 1 {
+        if preflight {
+            rp = text.Put(req, rp, b"\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type")
+        } else if post {
+            rp = text.Put(req, rp, if needsPreflight(form[offset]) {
+                b"\r\nContent-Type: application/json"
+            } else if (form[offset] & 3u8) == 1 {
                 b"\r\nContent-Type: application/x-www-form-urlencoded"
             } else {
                 b"\r\nContent-Type: text/plain;charset=UTF-8"

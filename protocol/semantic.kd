@@ -123,12 +123,25 @@ func appendI32Ascii(mut dst: []mut u8, at: usize, v: i32) -> usize {
 }
 
 func FormatAXNodesJson(nodes: []AXNode, pool: []u8, mut out: []mut u8) -> usize {
+    var count: usize
+    return FormatAXPage(nodes, pool, out, &mut count)
+}
+
+// Reserve for the worst case of a single escaped entry, then charge
+// only the bytes written. The last item in a page is always complete.
+func FormatAXPage(nodes: []AXNode, pool: []u8, mut out: []mut u8, count: &mut usize) -> usize {
+    *count = 0
+    if out.len < 2 {
+        return 0
+    }
     var p = text.Put(out, 0, b"[")
     for i in 0..nodes.len {
-        if p + 128 >= out.len {
+        let nd = nodes[i]
+        let bytes = nd.role_len + nd.name_len + nd.val_len + nd.href_len
+        if 256 + 6 * (bytes as usize) > out.len - p {
             break
         }
-        let nd = nodes[i]
+        * count += 1
         if i > 0 {
             p = text.Put(out, p, b",")
         }

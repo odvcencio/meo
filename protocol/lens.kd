@@ -21,11 +21,11 @@ struct Lens {
     scroll: i32,
     title: []u8,
     count: usize,
-    items: [1024]Element,
+    items: [LENS_NODES]Element,
 }
 
 func EncodeLens(height: i32, scroll: i32, title: []u8, nodes: []AXNode, pool: []u8, mut out: []mut u8) -> usize {
-    if title.len > 1024 || nodes.len > MAX_AX_NODES || out.len < 16 {
+    if title.len > 1024 || nodes.len > LENS_NODES || out.len < 16 {
         return 0
     }
     PutI32Le(out, 0, height)

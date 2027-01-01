@@ -95,42 +95,6 @@ func parsePx(raw: []u8) -> i32 {
     }
 }
 
-func parseGridCols(raw: []u8) -> u8 {
-    let s = text.TrimAscii(raw)
-    if s.len == 0 {
-        return 0u8
-    }
-    if str.starts_with(s.as_str(), "repeat(") {
-        var n: u8
-        for i in 7..s.len {
-            if s[i] >= 48u8 && s[i] <= 57u8 {
-                n = n * 10u8 + (s[i] - 48u8)
-            } else {
-                break
-            }
-        }
-        if n > 8u8 {
-            return 8u8
-        }
-        return n
-    }
-    // Count whitespace-separated track tokens.
-    var cols: u8
-    var inTok = false
-    for i in 0..s.len {
-        if isWs(s[i]) {
-            inTok = false
-        } else if !inTok {
-            cols += 1u8
-            inTok = true
-        }
-    }
-    if cols > 8u8 {
-        return 8u8
-    }
-    return cols
-}
-
 func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
     let node = &mut doc.nodes[idx as usize]
     let em = protocol.FontSize(node.font_scale)
@@ -191,11 +155,10 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         }
     } else if protocol.eqAsciiCI(prop, b"flex-direction") {
         doc.nodes[idx as usize].flex_row = !protocol.eqAsciiCI(val, b"column")
-    } else if protocol.eqAsciiCI(prop, b"grid-template-columns") {
-        let cols = parseGridCols(val)
-        if cols > 0u8 {
-            doc.nodes[idx as usize].grid_cols = cols
-        }
+    } else if protocol.eqAsciiCI(prop, b"grid-area") {
+        node.gridArea = areaName(doc, val)
+    } else if protocol.eqAsciiCI(prop, b"grid-template-columns") || protocol.eqAsciiCI(prop, b"grid-template") || protocol.eqAsciiCI(prop, b"grid-template-areas") || protocol.eqAsciiCI(prop, b"column-gap") {
+        setGrid(doc, idx, prop, val, em)
     } else if protocol.eqAsciiCI(prop, b"background") || protocol.eqAsciiCI(prop, b"background-color") {
         let c = ParseColor(val)
         if c.is_some() {
@@ -235,6 +198,9 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         let px = cssLength(val, em)
         if px >= 0 {
             node.gap = px
+            if node.gridKey > 0 {
+                doc.grids[node.gridKey as usize - 1].columnGap = -1
+            }
         }
     } else if protocol.eqAsciiCI(prop, b"width") {
         node.req_w = widthRequest(val, em)
@@ -315,7 +281,7 @@ func applyUADefaults(doc: &mut Document, idx: i32, linked: bool) {
         doc.nodes[idx as usize].pad = 8i32
         doc.nodes[idx as usize].bold = true
         doc.nodes[idx as usize].margin = 4i32
-    } else if text.Equal(tag, b"input") {
+    } else if text.Equal(tag, b"input") || selectControl(doc, idx) {
         doc.nodes[idx as usize].bg = if linked {
             0x00ffffffu32
         } else {
@@ -383,6 +349,8 @@ func ApplyStyles(doc: &mut Document) {
 func ApplyStylesAt(doc: &mut Document, width: i32) {
     let linked = collectSheets(doc, width)
     propertyCount = 0
+    doc.gridCount = 0
+    doc.areaCount = 0
     declarationBudget = 33554432
     for i in 0..doc.node_count {
         scope[i] = 0
@@ -409,6 +377,8 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         node.req_h = 0
         node.req_w = 0
         node.grid_cols = 0
+        node.gridKey = 0
+        node.gridArea = 0
         node.minWidth = 0
         node.maxWidth = 0
         node.centerBox = false
@@ -457,7 +427,7 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
             node.display = DISP_NONE
         }
         cascade(doc, idx)
-        if node.bindingHidden || text.Equal(tag, b"noscript") || (text.Equal(tag, b"dialog") && GetAttr(doc, idx, b"open").is_none()) || GetAttr(doc, idx, b"popover").is_some() {
+        if (text.Equal(tag, b"input") && protocol.eqAsciiCI(GetAttr(doc, idx, b"type") ?? b"", b"hidden")) || node.bindingHidden || text.Equal(tag, b"noscript") || (text.Equal(tag, b"dialog") && GetAttr(doc, idx, b"open").is_none()) || GetAttr(doc, idx, b"popover").is_some() {
             node.display = DISP_NONE
         }
         // Clipped labels still contribute to a control's accessible name.

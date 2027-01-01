@@ -167,3 +167,24 @@ test "agent discovery is read only and module and keyboard permissions are indep
     assert(ParseToolCall(&p, module, &mut act, &mut err) == MCP_OK && act.kind == ACT_MODULE)
     assert(ParseToolCall(&p, b"{\"name\":\"eval_module\",\"arguments\":{\"code\":\"42\",\"imports\":false}}", &mut act, &mut err) == MCP_ERR_BAD_REQ)
 }
+
+test "agents can page the document and inspect choices before mutation is granted" {
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    var msg: []u8 = b""
+    let opts = b"{\"name\":\"list_options\",\"arguments\":{\"ref\":\"e5000\",\"name\":\"Việt\",\"offset\":2}}"
+    assert(ParseToolCall(&p, opts, &mut act, &mut msg) == MCP_OK && act.kind == ACT_OPTIONS && act.ref_id == 5000)
+    assert(protocol.GetU32Le(act.arg_buf[..], 4) == 2 && act.arg_buf[8..act.arg_len].as_str() == "Việt")
+    let select = b"{\"name\":\"select_option\",\"arguments\":{\"ref\":\"e5000\",\"label\":\"Tiếng Việt\"}}"
+    let scroll = b"{\"name\":\"scroll_to\",\"arguments\":{\"ref\":\"e9555\"}}"
+    assert(ParseToolCall(&p, select, &mut act, &mut msg) == MCP_ERR_DENIED)
+    assert(ParseToolCall(&p, scroll, &mut act, &mut msg) == MCP_ERR_DENIED)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_page_text\",\"arguments\":{\"limit\":4,\"offset\":21}}", &mut act, &mut msg) == MCP_OK && act.arg_len == 8 && protocol.GetU32Le(act.arg_buf[..], 0) == 21 && protocol.GetU32Le(act.arg_buf[..], 4) == 4)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_page_text\",\"arguments\":{\"limit\":1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_a11y_tree\",\"arguments\":{\"offset\":-1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    p.allow_mutate = true
+    assert(ParseToolCall(&p, select, &mut act, &mut msg) == MCP_OK && act.kind == ACT_SELECT && act.arg_buf[0] == 0 && act.arg_buf[1..act.arg_len].as_str() == "Tiếng Việt")
+    assert(ParseToolCall(&p, scroll, &mut act, &mut msg) == MCP_OK && act.ref_id == 9555)
+    assert(ParseToolCall(&p, b"{\"name\":\"scroll_to\",\"arguments\":{\"ref\":\"e5\",\"y\":1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"select_option\",\"arguments\":{\"ref\":\"e1\",\"value\":\"vi\",\"label\":\"en\"}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+}

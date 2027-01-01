@@ -181,3 +181,30 @@ test "spaces follow the source across nested inline boundaries" {
     assert(suffix.indent == prefix.lx + prefix.lw && prefix.lx > 0)
     assert(dot.lx == end.lx + end.lw)
 }
+
+test "grids place named areas across fixed, flexible and spanning tracks" {
+    var doc: Document
+    ParseHtml(&mut doc, """
+<html><style>
+.panel {display:grid; grid-template:auto 1fr auto / 12rem minmax(0, 1fr); column-gap:24px;
+  grid-template-areas:"title title" "aside content" "foot foot";}
+#title { grid-area:title; height:40px }
+#article { grid-area:content; height:180px }
+#sidebar { grid-area:aside; height:90px }
+#foot { grid-area:foot; height:10px }
+@media(max-width:600px){ .panel{grid-template-columns:1fr 2fr; column-gap:0} }
+</style><div class="panel"><div id="article">Content</div><div id="sidebar">Links</div><div id="title">Title</div><div id="foot">End</div></div></html>
+""".bytes())
+    let article = FindById(&doc, b"article") as usize
+    let side = FindById(&doc, b"sidebar") as usize
+    let title = FindById(&doc, b"title") as usize
+    let foot = FindById(&doc, b"foot") as usize
+    ApplyStylesAt(&mut doc, 1024)
+    let _wide = Layout(&mut doc, 1024)
+    assert(doc.nodes[title].lw == 1024 && doc.nodes[side].lw == 192)
+    assert(doc.nodes[article].lx == 216 && doc.nodes[article].lw == 808)
+    assert(doc.nodes[article].ly == 40 && doc.nodes[foot].ly == 220)
+    ApplyStylesAt(&mut doc, 480)
+    let _small = Layout(&mut doc, 480)
+    assert(doc.nodes[article].lx == 160 && doc.nodes[article].lw == 320)
+}

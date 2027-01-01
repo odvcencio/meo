@@ -10,8 +10,10 @@ import (
 struct AXGraph {
     count: usize,
     pool_len: usize,
-    nodes: [1024]protocol.AXNode,
-    pool: [65536]u8,
+    smallNodes: [1024]protocol.AXNode,
+    smallPool: [65536]u8,
+    nodes: []mut protocol.AXNode,
+    pool: []mut u8,
 }
 
 func axPoolAdd(g: &mut AXGraph, src: []u8, off_out: &mut u32, len_out: &mut u32) {
@@ -74,7 +76,7 @@ func roleForTag(tag: []u8) -> ?[]u8 {
 }
 
 func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
-    if g.count >= protocol.MAX_AX_NODES {
+    if g.count >= g.nodes.len {
         return
     }
     let nd = doc.nodes[idx as usize]
@@ -86,7 +88,14 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
         let tag = NodeTag(doc, idx)
         var roleOpt = GetAttr(doc, idx, b"role")
         if roleOpt.is_none() {
-            roleOpt = if editableContent(doc, idx) {
+            let toggle = toggleKind(doc, idx)
+            roleOpt = if selectControl(doc, idx) {
+                some(b"combobox")
+            } else if toggle == Checkbox {
+                some(b"checkbox")
+            } else if toggle == Radio {
+                some(b"radio")
+            } else if editableContent(doc, idx) {
                 some(b"textbox")
             } else if submitButton(doc, idx) {
                 some(b"button")
@@ -94,7 +103,7 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
                 roleForTag(tag)
             }
         }
-        if roleOpt.is_some() {
+        if roleOpt.is_some() && roleOpt.val.len <= 64 {
             let role = roleOpt.val
             var nameBuf: [256]u8
             var nameLen: usize
@@ -106,13 +115,14 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
                 if fallback.is_some() && fallback.val.len <= nameBuf.len {
                     nameLen = text.Put(nameBuf[..], 0, fallback.val)
                 }
-            } else if text.Equal(tag, b"input") || multilineField(doc, idx) {
+            } else if text.Equal(tag, b"input") || text.Equal(tag, b"select") || multilineField(doc, idx) {
+                nameLen = controlLabel(doc, idx, nameBuf[..])
                 let ph = GetAttr(doc, idx, if submitButton(doc, idx) {
                     b"value"
                 } else {
                     b"placeholder"
                 })
-                if ph.is_some() && ph.val.len <= nameBuf.len {
+                if nameLen == 0 && ph.is_some() && ph.val.len <= nameBuf.len {
                     nameLen = text.Put(nameBuf[..], 0, ph.val)
                 }
             } else if text.Equal(role, b"tab") || text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"p") || text.Equal(tag, b"th") || text.Equal(tag, b"td") || text.Equal(tag, b"li") {
@@ -121,7 +131,7 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
             let valAttr = GetAttr(doc, idx, b"value")
             let hrefAttr = GetAttr(doc, idx, b"href")
             let multiline = nd.codeEditor || multilineField(doc, idx)
-            let focusable = multiline || text.Equal(role, b"button") || text.Equal(role, b"tab") || nd.codeEditor || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"input")
+            let focusable = multiline || selectControl(doc, idx) || text.Equal(role, b"button") || text.Equal(role, b"tab") || nd.codeEditor || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"input")
             var ro: u32
             var rl: u32
             var no: u32
@@ -132,10 +142,10 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
             var hl: u32
             axPoolAdd(g, role, &mut ro, &mut rl)
             axPoolAdd(g, nameBuf[0..nameLen], &mut no, &mut nl)
-            if valAttr.is_some() {
+            if valAttr.is_some() && valAttr.val.len <= 2048 {
                 axPoolAdd(g, valAttr.val, &mut vo, &mut vl)
             }
-            if hrefAttr.is_some() {
+            if hrefAttr.is_some() && hrefAttr.val.len <= 2048 {
                 axPoolAdd(g, hrefAttr.val, &mut ho, &mut hl)
             }
             let slot = g.count
@@ -152,6 +162,10 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
 }
 
 func BuildAXGraph(doc: &Document, g: &mut AXGraph) {
+    if g.nodes.len == 0 {
+        g.nodes = g.smallNodes[..]
+        g.pool = g.smallPool[..]
+    }
     g.count = 0
     g.pool_len = 0
     buildAxWalk(doc, 0i32, 0u16, g)
@@ -228,6 +242,14 @@ func mdWalk(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usize {
             p = text.Put(out, p, b"### ")
         } else if text.Equal(tag, b"li") {
             p = text.Put(out, p, b"- ")
+        } else if selectControl(doc, idx) {
+            let label = optionLabel(doc, currentOption(doc, idx))
+            if label.len + 14 < out.len - p {
+                p = text.Put(out, p, b"[select ")
+                p = text.Put(out, p, label)
+                p = text.Put(out, p, b"]\n")
+            }
+            return p
         } else if text.Equal(tag, b"input") {
             let ph = GetAttr(doc, idx, b"placeholder")
             let val = GetAttr(doc, idx, b"value")
@@ -385,21 +407,7 @@ func findElements(g: &AXGraph, query: []u8, mut out: []mut u8) -> usize {
         if filter.val.len > 0 && !protocol.eqAsciiCI(role, filter.val) {
             continue
         }
-        if label.len > 0 {
-            if label.len > name.len {
-                continue
-            }
-            var matchName = false
-            for j in 0..name.len - label.len + 1 {
-                if protocol.eqAsciiCI(name[j..j + label.len], label) {
-                    matchName = true
-                    break
-                }
-            }
-            if !matchName {
-                continue
-            }
-        } else if filter.val.len == 0 && !node.focusable {
+        if !includesLabel(name, label) || (label.len == 0 && filter.val.len == 0 && !node.focusable) {
             continue
         }
         if skip > 0 {
@@ -417,4 +425,58 @@ func findElements(g: &AXGraph, query: []u8, mut out: []mut u8) -> usize {
         }
     }
     return protocol.FormatAXNodesJson(page[..count], g.pool[..g.pool_len], out)
+}
+
+// Resolve native labels and referenced text before falling back to hints.
+// Child controls never supply a label's text or reveal typed data.
+func controlLabel(doc: &Document, idx: i32, mut out: []mut u8) -> usize {
+    let refs = GetAttr(doc, idx, b"aria-labelledby") ?? b""
+    var at: usize
+    var n: usize
+    while at < refs.len && n < out.len {
+        while at < refs.len && isWs(refs[at]) {
+            at += 1
+        }
+        let first = at
+        while at < refs.len && !isWs(refs[at]) {
+            at += 1
+        }
+        if at == first {
+            break
+        }
+        let label = FindById(doc, refs[first..at])
+        if label > 0 && label != idx {
+            if n > 0 {
+                n = text.Put(out, n, b" ")
+            }
+            n = collectLabel(doc, label, out, n, true)
+        }
+    }
+    if n > 0 {
+        return n
+    }
+    let id = GetAttr(doc, idx, b"id") ?? b""
+    var parent = doc.nodes[idx as usize].parent
+    while parent > 0 {
+        if text.Equal(NodeTag(doc, parent), b"label") && GetAttr(doc, parent, b"for").is_none() {
+            return collectLabel(doc, parent, out, 0, true)
+        }
+        parent = doc.nodes[parent as usize].parent
+    }
+    if id.len > 0 {
+        for i in 1..doc.node_count {
+            let label = i as i32
+            if text.Equal(NodeTag(doc, label), b"label") && text.Equal(GetAttr(doc, label, b"for") ?? b"", id) && connected(doc, label) {
+                n = collectLabel(doc, label, out, 0, true)
+                if n > 0 {
+                    return n
+                }
+            }
+        }
+    }
+    let title = GetAttr(doc, idx, b"title") ?? b""
+    if title.len > 0 && title.len <= out.len {
+        return text.Put(out, 0, title)
+    }
+    return 0
 }

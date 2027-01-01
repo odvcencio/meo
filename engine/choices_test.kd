@@ -1,0 +1,87 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "dropdowns expose labels, skip unavailable options and dispatch both events before submission" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form action='/search'><label for='s'>Language</label><select id='s' name='lang'><option selected value='initial'>Default</option><optgroup disabled><option value='x'>Locked</option></optgroup><optgroup><option value='vn'>Tiếng Việt</option></optgroup><option hidden value='opaque'>Private</option></select><input type=submit id=go></form>")
+    ApplyStyles(&mut doc)
+    let _layout = Layout(&mut doc, 800)
+    let idx = FindById(&doc, b"s")
+    assert(doc.nodes[idx as usize].lh > 0 && doc.nodes[idx as usize].lh < 60)
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    var buf: [2048]u8
+    var q: [64]u8
+    let p = protocol.PutField(q[..], 4, b"combobox")
+    let end = text.Put(q[..], p, b"language")
+    let found = findElements(&ax, q[..end], buf[..])
+    assert(str.contains(buf[..found].as_str(), "\"name\":\"Language\""))
+    protocol.PutU32Le(q[..], 0, idx as u32)
+    protocol.PutU32Le(q[..], 4, 0)
+    let n = listOptions(&doc, &ax, q[..8], buf[..])
+    assert(buf[..n].as_str() == "[{\"label\":\"Default\",\"selected\":true},{\"label\":\"Locked\",\"disabled\":true},{\"label\":\"Tiếng Việt\"}]", "{}", buf[..n].as_str())
+    assert(!chooseOption(&mut doc, idx, b"\x01x") && !chooseOption(&mut doc, idx, b"\x01opaque"))
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const s=document.getElementById('s');s.oninput=e=>console.log(e.type,e.target.value);s.addEventListener('change',e=>console.log(e.type,s.selectedIndex,s.options[2].selected))"))
+    assert(chooseOption(&mut doc, idx, b"\x00Tiếng Việt") && Dispatch(&mut st, &mut doc, idx, false))
+    assert(st.console_buf[..st.console_len].as_str() == "input vn\nchange 2 true\n", "{}", st.console_buf[..st.console_len].as_str())
+    let written = Submit(&mut st, &mut doc, FindById(&doc, b"go"), false, b"https://example.com/", buf[..])
+    assert(buf[..written].as_str() == "https://example.com/search?lang=vn")
+    assert(runClassic(&mut st, &mut doc, b"s.selectedIndex=0;console.log(s.value);s.value='vn';console.log(s.selectedIndex)"))
+    assert(st.console_buf[..st.console_len].as_str().ends_with("initial\n2\n"))
+}
+
+test "cancelled checkboxes restore their state and radios stay within their form" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form action='/filter'><label><input type=checkbox id=c name=flag>Only active</label><input type=checkbox id=cancel><input id=a type=radio checked name=sort value=date><input id=b type=radio name=sort value=price><button id=send>Apply</button></form><form><input type=radio id=d name=sort checked></form>")
+    let c = FindById(&doc, b"c")
+    var label: [64]u8
+    let n = controlLabel(&doc, c, label[..])
+    assert(label[..n].as_str() == "Only active")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"document.getElementById('cancel').addEventListener('click',e=>e.preventDefault());document.addEventListener('change',e=>console.log(e.target.id,e.target.checked))"))
+    let cancel = FindById(&doc, b"cancel")
+    assert(Dispatch(&mut st, &mut doc, cancel, true) && !doc.nodes[cancel as usize].checked)
+    assert(Dispatch(&mut st, &mut doc, c, true))
+    assert(Dispatch(&mut st, &mut doc, FindById(&doc, b"b"), true))
+    assert(!doc.nodes[FindById(&doc, b"a") as usize].checked && doc.nodes[FindById(&doc, b"d") as usize].checked)
+    assert(st.console_buf[..st.console_len].as_str() == "c true\nb true\n")
+    var out: [512]u8
+    let sent = Submit(&mut st, &mut doc, FindById(&doc, b"send"), false, b"https://example.com/", out[..])
+    assert(out[..sent].as_str() == "https://example.com/filter?flag=on&sort=price")
+}
+
+test "reading pages preserve UTF-8 boundaries and return complete accessible entries" {
+    var q: [8]u8
+    protocol.PutU32Le(q[..], 4, 4)
+    var buf: [2048]u8
+    let src = b"Mèo🐈!"
+    let a = textPage(src, q[..], buf[..])
+    assert(a == 8 && protocol.GetU32Le(buf[..], 0) == 4 && buf[4..a].as_str() == "Mèo")
+    protocol.PutU32Le(q[..], 0, 4)
+    protocol.PutU32Le(q[..], 4, 5)
+    let b = textPage(src, q[..], buf[..])
+    assert(b == 9 && protocol.GetU32Le(buf[..], 0) == 0 && buf[4..b].as_str() == "🐈!")
+    protocol.PutU32Le(q[..], 0, 6)
+    assert(textPage(src, q[..], buf[..]) == 0)
+    var doc: Document
+    ParseHtml(&mut doc, b"<label for=q>Search</label><input id=q><a href='/'>Home</a><a><img alt='Tiếng Việt'></a>")
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    protocol.PutU32Le(q[..], 0, 0)
+    protocol.PutU32Le(q[..], 4, 1)
+    let tree = accessiblePage(&ax, q[..], buf[..])
+    assert(protocol.GetU32Le(buf[..], 0) == 1 && str.contains(buf[4..tree].as_str(), "Search") && !str.contains(buf[4..tree].as_str(), "Home"))
+    protocol.PutU32Le(q[..], 0, 1)
+    let more = accessiblePage(&ax, q[..], buf[..])
+    assert(str.contains(buf[4..more].as_str(), "Home") && protocol.GetU32Le(buf[..], 0) == 2)
+    let img = ax.nodes[2].dom_node as i32
+    let length = collectLabel(&doc, img, buf[..3], 0, true)
+    assert(length == 2 && buf[..length].as_str() == "Ti")
+}

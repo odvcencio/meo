@@ -12,7 +12,9 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
     if previewEnabled && !preparePreview(origin, broker) {
         return false
     }
-    var payload: [protocol.DOCUMENT_BYTES + 2072 + 2 * protocol.STORE_BYTES]u8
+    // The broker response is unpacked into resourceBody before this
+    // synchronous load, so its receive buffer can now hold the envelope.
+    let payload = fetchReply[..protocol.DOCUMENT_BYTES + 2072 + 2 * protocol.STORE_BYTES]
     if html.len > protocol.DOCUMENT_BYTES || base.len > 2048 {
         return false
     }
@@ -63,6 +65,14 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
         }
         var size: usize
         if kind == protocol.CORS_DATA {
+            var at: usize
+            let api = protocol.ReadField(request[..sizeIn], 1, &mut at)
+            if api.is_some() && at < sizeIn && protocol.needsPreflight(request[at]) {
+                if requests == protocol.RESOURCE_LIMIT {
+                    break
+                }
+                requests += 1
+            }
             let limit = if budget < protocol.CORS_BYTES + 2 {
                 budget
             } else {
@@ -305,7 +315,7 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
             return true
         }
     }
-    var body: [protocol.DOCUMENT_BYTES]u8
+    let body = resourceBody[..protocol.DOCUMENT_BYTES]
     var finalUrl: [2048]u8
     var finalLen: usize
     let html = fetchViaNetBroker(broker, policy, target, 0, b"", body[..], finalUrl[..], &mut finalLen)
@@ -339,7 +349,7 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
         let allowed = op == protocol.OP_POINTER || (op == protocol.OP_KEY && payload.len == 1 && payload[0] == 13) || ((op == protocol.OP_ACT_CLICK || (op == protocol.OP_ACT_KEY && payload.len == 1 && payload[0] == 13)) && policy.allow_mutate && protocol.ClientOrigin(postOrigin.bytes(), url[..* urlLen]))
         return sendForm(reply.val, allowed, policy, origin, broker, url, urlLen)
     }
-    if reply.val[0] == protocol.ANONYMOUS_GET || reply.val[0] == protocol.CORS_DATA || reply.val[0] == protocol.JS_PAIR || reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
+    if reply.val[0] == protocol.SCRIPT || reply.val[0] == protocol.ANONYMOUS_GET || reply.val[0] == protocol.CORS_DATA || reply.val[0] == protocol.JS_PAIR || reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
         return driveRequests(origin, url[..* urlLen], broker, policy, reply.val) && pullStorage(origin, url[..* urlLen])
     }
     if str.starts_with(reply.val.as_str(), "about:") {
@@ -359,9 +369,14 @@ func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &m
     if act.kind == agent.ACT_CLICK {
         return interact(protocol.OP_ACT_CLICK, pay[0..4], policy, origin, broker, url, urlLen)
     }
-    if act.kind == agent.ACT_TYPE {
+    if act.kind == agent.ACT_TYPE || act.kind == agent.ACT_SELECT {
         let n = text.Put(pay[..], 4, act.arg_buf[0..act.arg_len])
-        return interact(protocol.OP_ACT_TYPE, pay[..n], policy, origin, broker, url, urlLen)
+        let op = if act.kind == agent.ACT_SELECT {
+            protocol.OP_ACT_SELECT
+        } else {
+            protocol.OP_ACT_TYPE
+        }
+        return interact(op, pay[..n], policy, origin, broker, url, urlLen)
     }
     return false
 }
@@ -378,7 +393,7 @@ func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, ori
     if allowed && action.is_some() && next < packet.len && packet.len - next <= protocol.FORM_BYTES + 1 {
         n = protocol.ResourceUrl(base, action.val, target[..])
     }
-    var body: [protocol.DOCUMENT_BYTES]u8
+    let body = resourceBody[..protocol.DOCUMENT_BYTES]
     var final: [2048]u8
     var length: usize
     var size: usize

@@ -1,0 +1,110 @@
+pkg meo.engine
+
+import meo.protocol
+
+func importMeta(vm: &mut Runtime, script: u8) -> Value {
+    let id = script as usize
+    guard id > 0 && id <= AgentModule else {
+        return jsFail(vm)
+    }
+    if vm.metadata[id].kind == JUndefined {
+        let meta = allocObject(vm, JObject, 0)
+        let url = jsString(vm, b"url")
+        if vm.failed {
+            return Value.{  }
+        }
+        putMember(vm, meta.n as usize, url, vm.referrers[id])
+        vm.metadata[id] = meta
+    }
+    return vm.metadata[id]
+}
+
+func queueImport(vm: &mut Runtime, script: u8, args: []Value) -> Value {
+    let promise = newPromise(vm)
+    guard args.len == 1 && args[0].kind == JString && args[0].size > 0 && args[0].size <= 2048 else {
+        settle(vm, promise, Value.{  }, true)
+        return promise
+    }
+    let base = if script == 0 {
+        vm.origin
+    } else {
+        vm.referrers[script as usize]
+    }
+    return queueJs(vm, JsJob.{ kind: ImportJob, arg: args[0], key: base, promise: promise })
+}
+
+func importUrl(load: &PageLoad, importer: []u8, ref: str, mapped: bool, mut out: []mut u8) -> usize {
+    guard ref.starts_with("/") || ref.starts_with("./") || ref.starts_with("../") || ref.starts_with("https://") || ref.starts_with("http://") else {
+        return 0
+    }
+    let base = if mapped {
+        load.base[..load.baseLen]
+    } else {
+        importer
+    }
+    return protocol.resourceRef(base, ref.bytes(), load.web, out)
+}
+
+func resolveNamespace(vm: &mut Runtime, dep: usize, promise: Value, ok: bool) {
+    vm.failed = false
+    let exports = if ok {
+        moduleNamespace(vm, dep)
+    } else {
+        Value.{  }
+    }
+    settle(vm, promise, exports, exports.kind != JObject)
+}
+
+// Reuse the page graph, including failures, across imports and events.
+// A new import suspends its parent until the dependency's own awaits finish.
+func startImport(load: &mut PageLoad, vm: &mut Runtime) -> bool {
+    for i in 0..vm.jobCount {
+        if vm.jobs[i].kind != ImportJob {
+            continue
+        }
+        let job = removeJob(vm, i)
+        vm.failed = false
+        vm.keep = true
+        let request = rawValue(vm, job.arg)
+        var mapped: [2048]u8
+        let matchPath = resolveImport(load, request, mapped[..])
+        let ref = if matchPath.is_some() {
+            mapped[..matchPath.val].as_str()
+        } else {
+            request.as_str()
+        }
+        var url: [2048]u8
+        let n = importUrl(load, rawValue(vm, job.key), ref, matchPath.is_some(), url[..])
+        let dep = moduleIndex(load, url[..n])
+        if n == 0 {
+            settle(vm, job.promise, Value.{  }, true)
+        } else if dep != 0 {
+            let m = &load.modules[dep - 1]
+            if !m.done && m.request.kind == JPromise {
+                settle(vm, job.promise, m.request, false)
+            } else {
+                resolveNamespace(vm, dep, job.promise, m.done && !m.failed)
+            }
+        } else if pushModule(load, url[..n], Value.{  }, false) {
+            load.modules[load.active - 1].request = job.promise
+        } else {
+            settle(vm, job.promise, Value.{  }, true)
+        }
+        return true
+    }
+    return false
+}
+
+// Clicks, agent evaluations and document scripts share one job queue.
+// An import can settle from cache without a round trip to the broker.
+func scriptRequest(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, mut out: []mut u8) -> usize {
+    drainJs(st, doc)
+    while !st.aborted && startImport(load, &mut st.vm) {
+        let n = runModules(load, st, doc, out)
+        if n > 0 {
+            return n
+        }
+        drainJs(st, doc)
+    }
+    return jsRequest(st, doc, out)
+}

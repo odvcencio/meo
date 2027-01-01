@@ -1,0 +1,285 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+// Walk native options in document order without adding an accessibility
+// node for every entry of a long, closed language or country picker.
+func nextOption(doc: &Document, select: i32, last: i32) -> i32 {
+    var item = if last <= 0 {
+        doc.nodes[select as usize].first_child
+    } else {
+        doc.nodes[last as usize].next_sibling
+    }
+    var group = if last > 0 {
+        doc.nodes[last as usize].parent
+    } else {
+        select
+    }
+    while item > 0 || group != select {
+        if item <= 0 {
+            item = doc.nodes[group as usize].next_sibling
+            group = select
+            continue
+        }
+        let tag = NodeTag(doc, item)
+        if text.Equal(tag, b"option") {
+            return item
+        }
+        if group == select && text.Equal(tag, b"optgroup") {
+            group = item
+            item = doc.nodes[item as usize].first_child
+        } else {
+            item = doc.nodes[item as usize].next_sibling
+        }
+    }
+    return -1
+}
+
+func optionDisabled(doc: &Document, idx: i32) -> bool {
+    let parent = doc.nodes[idx as usize].parent
+    return doc.nodes[idx as usize].disabled || GetAttr(doc, idx, b"disabled").is_some() || (parent > 0 && GetAttr(doc, parent, b"disabled").is_some())
+}
+
+func optionText(doc: &Document, item: i32) -> []u8 {
+    let first = doc.nodes[item as usize].first_child
+    if first > 0 && doc.nodes[first as usize].kind == NODE_TEXT {
+        return text.TrimAscii(NodeText(doc, first))
+    }
+    return b""
+}
+
+func optionLabel(doc: &Document, item: i32) -> []u8 {
+    if item <= 0 {
+        return b""
+    }
+    return GetAttr(doc, item, b"label") ?? optionText(doc, item)
+}
+
+func optionValue(doc: &Document, item: i32) -> []u8 {
+    return GetAttr(doc, item, b"value") ?? optionText(doc, item)
+}
+
+func currentOption(doc: &Document, select: i32) -> i32 {
+    let chosen = doc.nodes[select as usize].chosen
+    if chosen < 0 {
+        return -1
+    }
+    var item = nextOption(doc, select, 0)
+    var current = -1i32
+    while item > 0 {
+        if chosen == item {
+            return item
+        }
+        if GetAttr(doc, item, b"selected").is_some() || (current < 0 && !optionDisabled(doc, item)) {
+            current = item
+        }
+        item = nextOption(doc, select, item)
+    }
+    return current
+}
+
+func selectValue(doc: &Document, select: i32) -> ?[]u8 {
+    let item = currentOption(doc, select)
+    if item < 0 || optionDisabled(doc, item) {
+        return none
+    }
+    return some(optionValue(doc, item))
+}
+
+func selectControl(doc: &Document, idx: i32) -> bool {
+    return idx > 0 && idx as usize < doc.node_count && text.Equal(NodeTag(doc, idx), b"select") && !doc.nodes[idx as usize].privateInput && GetAttr(doc, idx, b"multiple").is_none()
+}
+
+func matchOption(doc: &Document, select: i32, query: []u8, byValue: bool) -> i32 {
+    var item = nextOption(doc, select, 0)
+    while item > 0 {
+        if (byValue && text.Equal(optionValue(doc, item), query)) || (!byValue && protocol.eqAsciiCI(optionLabel(doc, item), query)) {
+            return item
+        }
+        item = nextOption(doc, select, item)
+    }
+    return -1
+}
+
+func chooseOption(doc: &mut Document, idx: i32, data: []u8) -> bool {
+    guard selectControl(doc, idx) && connected(doc, idx) && !doc.nodes[idx as usize].disabled && data.len >= 1 && data.len <= 2048 && data[0] <= 1 else {
+        return false
+    }
+    let item = matchOption(doc, idx, data[1..], data[0] == 1)
+    guard item > 0 && !optionDisabled(doc, item) && GetAttr(doc, item, b"hidden").is_none() else {
+        return false
+    }
+    doc.nodes[idx as usize].chosen = item
+    return true
+}
+
+func includesLabel(name: []u8, label: []u8) -> bool {
+    if label.len == 0 {
+        return true
+    }
+    if label.len > name.len {
+        return false
+    }
+    for j in 0..name.len - label.len + 1 {
+        if protocol.eqAsciiCI(name[j..j + label.len], label) {
+            return true
+        }
+    }
+    return false
+}
+
+// Report option labels and state only. The value submitted by a form
+// may contain opaque data, so it stays in the origin cell.
+func listOptions(doc: &Document, graph: &AXGraph, query: []u8, mut out: []mut u8) -> usize {
+    guard query.len >= 8 && query.len <= 264 else {
+        return 0
+    }
+    let idx = FindDomByRef(graph, protocol.GetU32Le(query, 0))
+    guard selectControl(doc, idx) else {
+        return 0
+    }
+    let current = currentOption(doc, idx)
+    var skip = protocol.GetU32Le(query, 4)
+    var count: usize
+    var pos = text.Put(out, 0, b"[")
+    var item = nextOption(doc, idx, 0)
+    while item > 0 && count < 24 {
+        let label = optionLabel(doc, item)
+        if GetAttr(doc, item, b"hidden").is_none() && includesLabel(label, query[8..]) {
+            if skip > 0 {
+                skip -= 1u32
+            } else {
+                if pos + 72 + label.len * 6 > out.len {
+                    return 0
+                }
+                if count > 0 {
+                    pos = text.Put(out, pos, b",")
+                }
+                pos = text.Put(out, pos, b"{\"label\":\"")
+                pos = protocol.AppendJsonEscaped(out, pos, label)
+                pos = text.Put(out, pos, b"\"")
+                if item == current {
+                    pos = text.Put(out, pos, b",\"selected\":true")
+                }
+                if optionDisabled(doc, item) {
+                    pos = text.Put(out, pos, b",\"disabled\":true")
+                }
+                pos = text.Put(out, pos, b"}")
+                count += 1
+            }
+        }
+        item = nextOption(doc, idx, item)
+    }
+    return text.Put(out, pos, b"]")
+}
+
+const (
+    Checkbox: u8 = 1
+    Radio: u8 = 2
+)
+
+func toggleKind(doc: &Document, idx: i32) -> u8 {
+    if !text.Equal(NodeTag(doc, idx), b"input") {
+        return 0
+    }
+    let kind = GetAttr(doc, idx, b"type") ?? b""
+    if protocol.eqAsciiCI(kind, b"checkbox") {
+        return Checkbox
+    }
+    if protocol.eqAsciiCI(kind, b"radio") {
+        return Radio
+    }
+    return 0
+}
+
+func radioPeer(doc: &Document, idx: i32) -> i32 {
+    let name = GetAttr(doc, idx, b"name") ?? b""
+    if name.len == 0 {
+        return -1
+    }
+    let owner = formOwner(doc, idx)
+    for i in 1..doc.node_count {
+        let peer = i as i32
+        if peer != idx && doc.nodes[i].checked && toggleKind(doc, peer) == Radio && text.Equal(GetAttr(doc, peer, b"name") ?? b"", name) && formOwner(doc, peer) == owner && connected(doc, peer) {
+            return peer
+        }
+    }
+    return -1
+}
+
+// A click listener sees the prospective state. Cancelling the default
+// action restores the previous radio selection and emits no change.
+func toggleInput(st: &mut ScriptState, doc: &mut Document, idx: i32, kind: u8) -> bool {
+    let old = doc.nodes[idx as usize].checked
+    let peer = if kind == Radio {
+        radioPeer(doc, idx)
+    } else {
+        -1i32
+    }
+    if peer > 0 {
+        doc.nodes[peer as usize].checked = false
+    }
+    doc.nodes[idx as usize].checked = kind == Radio || !old
+    let ok = fireEvent(st, doc, idx, "click")
+    if st.vm.prevented || !ok {
+        doc.nodes[idx as usize].checked = old
+        if peer > 0 {
+            doc.nodes[peer as usize].checked = true
+        }
+        return ok
+    }
+    if old != doc.nodes[idx as usize].checked && connected(doc, idx) {
+        let input = fireEvent(st, doc, idx, "input")
+        return fireEvent(st, doc, idx, "change") && input
+    }
+    return true
+}
+
+func optionOwner(doc: &Document, item: i32) -> i32 {
+    var parent = doc.nodes[item as usize].parent
+    if parent > 0 && text.Equal(NodeTag(doc, parent), b"optgroup") {
+        parent = doc.nodes[parent as usize].parent
+    }
+    return if selectControl(doc, parent) {
+        parent
+    } else {
+        -1i32
+    }
+}
+
+func selectProperty(vm: &mut Runtime, doc: &Document, idx: i32, key: str) -> Value {
+    let chosen = currentOption(doc, idx)
+    if key == "value" {
+        return jsString(vm, if chosen > 0 {
+            optionValue(doc, chosen)
+        } else {
+            b""
+        })
+    }
+    var options: Value
+    if key == "options" {
+        options = allocObject(vm, JArray, 0)
+    }
+    var item = nextOption(doc, idx, 0)
+    var count: i32
+    while item > 0 && !vm.failed {
+        if key == "selectedIndex" && item == chosen {
+            return num(count)
+        }
+        if key == "options" {
+            jsPush(vm, options, element(item))
+        }
+        item = nextOption(doc, idx, item)
+        count += 1
+    }
+    return if key == "length" {
+        num(count)
+    } else if key == "selectedIndex" {
+        num(-1)
+    } else {
+        options
+    }
+}

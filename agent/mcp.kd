@@ -48,6 +48,8 @@ const (
     ACT_MODULE: u8 = 21
     ACT_FIND: u8 = 22
     ACT_KEY: u8 = 23
+    ACT_OPTIONS: u8 = 24
+    ACT_SELECT: u8 = 25
 )
 
 func readNumber(args: []u8, field: []u8) -> ?u32 {
@@ -109,7 +111,7 @@ func parseRefId(raw: []u8) -> u32 {
         }
         i += 1
     }
-    return if got {
+    return if got && v <= protocol.MAX_DOM_NODES as u32 {
         v
     } else {
         0u32
@@ -160,6 +162,56 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         act.kind = ACT_FIND
         return MCP_OK
     }
+    if name == "list_options" || name == "select_option" {
+        var ref: [32]u8
+        let n = jsonFindStrField(args, b"ref", ref[..])
+        act.ref_id = parseRefId(ref[..n ?? 0usize])
+        if act.ref_id == 0 {
+            *err_out = b"invalid select reference"
+            return MCP_ERR_BAD_REQ
+        }
+        if name == "list_options" {
+            let offset = readNumber(args, b"offset")
+            let label = jsonFindStrField(args, b"name", act.arg_buf[8..264])
+            if (offset.is_none() && json.FindFieldValue(args, b"offset").is_some()) || (label.is_none() && json.FindFieldValue(args, b"name").is_some()) {
+                *err_out = b"invalid name or offset"
+                return MCP_ERR_BAD_REQ
+            }
+            protocol.PutU32Le(act.arg_buf[..], 0, act.ref_id)
+            protocol.PutU32Le(act.arg_buf[..], 4, offset ?? 0u32)
+            act.arg_len = 8 + (label ?? 0usize)
+            act.kind = ACT_OPTIONS
+            return MCP_OK
+        }
+        if !policy.allow_mutate {
+            *err_out = b"mutation denied (pass --allow-mutate)"
+            return MCP_ERR_DENIED
+        }
+        let value = json.FindFieldValue(args, b"value").is_some()
+        let label = json.FindFieldValue(args, b"label").is_some()
+        if value == label {
+            *err_out = b"expected either label or value"
+            return MCP_ERR_BAD_REQ
+        }
+        let selector = if value {
+            b"value"
+        } else {
+            b"label"
+        }
+        let len = jsonFindStrField(args, selector, act.arg_buf[1..])
+        if len.is_none() {
+            *err_out = b"expected a string"
+            return MCP_ERR_BAD_REQ
+        }
+        act.kind = ACT_SELECT
+        act.arg_buf[0] = if value {
+            1u8
+        } else {
+            0u8
+        }
+        act.arg_len = len.val + 1
+        return MCP_OK
+    }
     if name == "press_key" {
         if !policy.allow_mutate {
             *err_out = b"mutation denied (pass --allow-mutate)"
@@ -205,7 +257,15 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
             *err_out = b"mutation denied (pass --allow-mutate)"
             return MCP_ERR_DENIED
         }
-        if workspace == ACT_SWITCH_TAB || workspace == ACT_CLOSE_TAB || workspace == ACT_SCROLL {
+        if workspace == ACT_SCROLL && json.FindFieldValue(args, b"ref").is_some() {
+            var ref: [32]u8
+            let len = jsonFindStrField(args, b"ref", ref[..])
+            act.ref_id = parseRefId(ref[..len ?? 0usize])
+            if act.ref_id == 0 || json.FindFieldValue(args, b"y").is_some() {
+                *err_out = b"expected either ref or y"
+                return MCP_ERR_BAD_REQ
+            }
+        } else if workspace == ACT_SWITCH_TAB || workspace == ACT_CLOSE_TAB || workspace == ACT_SCROLL {
             let value = readNumber(args, if workspace == ACT_SCROLL {
                 b"y"
             } else {
@@ -224,12 +284,32 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         act.kind = ACT_LIST_TABS
         return MCP_OK
     }
-    if name == "get_a11y_tree" {
-        act.kind = ACT_GET_A11Y
-        return MCP_OK
-    }
-    if name == "get_page_text" {
-        act.kind = ACT_GET_TEXT
+    if name == "get_a11y_tree" || name == "get_page_text" {
+        let tree = name == "get_a11y_tree"
+        let offset = readNumber(args, b"offset")
+        let count = readNumber(args, b"limit")
+        let maximum = if tree {
+            protocol.MAX_AX_NODES
+        } else {
+            protocol.READ_PAGE_BYTES
+        }
+        if (offset.is_none() && json.FindFieldValue(args, b"offset").is_some()) || (count.is_none() && json.FindFieldValue(args, b"limit").is_some()) || (count.is_some() && (count.val as usize > maximum || count.val < (if tree {
+            1u32
+        } else {
+            4u32
+        }
+        ))) {
+            *err_out = b"invalid page offset or limit"
+            return MCP_ERR_BAD_REQ
+        }
+        act.kind = if tree {
+            ACT_GET_A11Y
+        } else {
+            ACT_GET_TEXT
+        }
+        protocol.PutU32Le(act.arg_buf[..], 0, offset ?? 0u32)
+        protocol.PutU32Le(act.arg_buf[..], 4, count ?? (maximum as u32))
+        act.arg_len = 8
         return MCP_OK
     }
     if name == "extract_tables" {
@@ -344,11 +424,13 @@ func ToolsListJson() -> []u8 {
   {"name":"reload","inputSchema":{"type":"object","properties":{}}},
   {"name":"get_viewport","description":"Read active tab ID, document height, scroll offset and viewport dimensions in pixels.","inputSchema":{"type":"object","properties":{}}},
   {"name":"get_screenshot","description":"Capture the active page viewport as a PNG image. Excludes the browser controls and other tabs.","inputSchema":{"type":"object","properties":{}}},
-  {"name":"scroll_to","description":"Scroll to an absolute document y coordinate, clamped to page bounds.","inputSchema":{"type":"object","properties":{"y":{"type":"integer","minimum":0,"maximum":999999999}},"required":["y"]}},
+  {"name":"scroll_to","description":"Scroll to an element ref or to an absolute y coordinate in pixels.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"y":{"type":"integer","minimum":0,"maximum":999999999}},"oneOf":[{"required":["y"]},{"required":["ref"]}]}},
   {"name":"find_elements","description":"Find up to 24 accessible elements by exact role and part of their name. With no filters, list focusable controls. Pass offset for more.","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
+  {"name":"list_options","description":"List up to 24 visible labels in a native single select by ref. Filter by part of a label, and page using offset.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
+  {"name":"select_option","description":"Select a native dropdown option by ref and one exact label or value. Fires input and change when the selection changes.","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"label":{"type":"string"},"value":{"type":"string"}},"required":["ref"],"oneOf":[{"required":["label"]},{"required":["value"]}]}},
   {"name":"press_key","inputSchema":{"type":"object","properties":{"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},
-  {"name":"get_a11y_tree","description":"Read element references and document-relative boxes on the active page.","inputSchema":{"type":"object","properties":{}}},
-  {"name":"get_page_text","inputSchema":{"type":"object","properties":{}}},
+  {"name":"get_a11y_tree","description":"Read accessible nodes and boxes. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8192}}}},
+  {"name":"get_page_text","description":"Read Markdown in UTF-8 byte ranges. For more, pass next_offset back as offset.","inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":122880}}}},
   {"name":"extract_tables","inputSchema":{"type":"object","properties":{}}},
   {"name":"click","inputSchema":{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]}},
   {"name":"type_text","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},

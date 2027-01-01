@@ -20,6 +20,7 @@ const (
     CleanupJob: u8 = 11
     XhrJob: u8 = 12
     CorsFetchJob: u8 = 13
+    ImportJob: u8 = 14
 )
 
 // An await saves only the unfinished branches of its own invocation.
@@ -51,7 +52,7 @@ func queueJs(vm: &mut Runtime, job: JsJob) -> Value {
         return jsFail(vm)
     }
     vm.jobs[vm.jobCount] = job
-    if job.kind != XhrJob && job.kind != CorsFetchJob && job.kind != TimerJob && job.kind != FetchJob && job.kind != ManagedJob && (job.depends.kind != JPromise || readMember(vm, job.depends.n as usize, num(0)).n != 0) {
+    if job.kind != ImportJob && job.kind != XhrJob && job.kind != CorsFetchJob && job.kind != TimerJob && job.kind != FetchJob && job.kind != ManagedJob && (job.depends.kind != JPromise || readMember(vm, job.depends.n as usize, num(0)).n != 0) {
         vm.jobOrder += 1
         vm.jobs[vm.jobCount].order = vm.jobOrder
     }

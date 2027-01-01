@@ -256,7 +256,14 @@ func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, ori
         if action == compositor.SCROLL {
             desk.scrollTo = act.number as i32
         }
-        if !windowStep(action, policy, origin, broker, url, urlLen) {
+        if action == compositor.SCROLL && act.ref_id != 0 {
+            var ref: [4]u8
+            var reply: [8]u8
+            protocol.PutU32Le(ref[..], 0, act.ref_id)
+            if ipcCall(origin, protocol.OP_SCROLL, 1u8, ref[..], reply[..]).is_none() {
+                return text.Put(out, 0, b"{\"ok\":false,\"error\":\"element unavailable\"}")
+            }
+        } else if !windowStep(action, policy, origin, broker, url, urlLen) {
             return text.Put(out, 0, b"{\"ok\":false,\"error\":\"tab or history action unavailable\"}")
         }
         * dirty = true

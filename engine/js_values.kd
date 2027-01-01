@@ -297,7 +297,7 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return boolean(vm.prevented)
         }
         if name == "type" {
-            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal", "blur", "keyup"]
+            let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal", "blur", "keyup", "change"]
             return jsString(vm, names[obj.n as usize].bytes())
         }
     }

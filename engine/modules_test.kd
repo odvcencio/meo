@@ -97,3 +97,55 @@ test "agent modules return the awaited default export without leaking their map"
     }
     assert(load.count == 1)
 }
+
+test "dynamic imports await nested modules and share live namespaces with static imports" {
+    var st: ScriptState
+    InitScript(&mut st)
+    var doc: Document
+    ParseHtml(&mut doc, b"<script type='importmap'>{\"imports\":{\"lazy\":\"./lib/index.js\"}}</script><script type='module'>const ns=await import('lazy');ns.inc();console.log(ns.count,ns.path);</script><script type='module'>import * as ns from 'lazy'; const again=await import('./lib/index.js'); console.log(ns===again,again.count);</script>")
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.com/app/")
+    var out: [2049]u8
+    let a = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
+    assert(a > 0 && out[0] == protocol.SCRIPT && out[1..a].as_str() == "https://example.com/app/lib/index.js")
+    let b = Advance(&mut load, &mut doc, &mut st, b"const ns=await import('./init.js'); export let count=ns.default;export const path=import.meta.url;export function inc(){count++}", false, out[..])
+    assert(b > 0 && out[1..b].as_str() == "https://example.com/app/lib/init.js")
+    assert(Advance(&mut load, &mut doc, &mut st, b"export default 7", false, out[..]) == 0)
+    assert(st.console_buf[..st.console_len].as_str() == "8 https://example.com/app/lib/index.js\ntrue 8\n", "{}", st.console_buf[..st.console_len].as_str())
+    assert(load.count == 4 && st.vm.rejected == 0)
+}
+
+test "a click resolves import relative to the external classic script and handles a denied dependency" {
+    var st: ScriptState
+    InitScript(&mut st)
+    var doc: Document
+    ParseHtml(&mut doc, b"<button>Open</button><script src='./app/main.js'></script>")
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.com/")
+    var out: [2049]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) > 0)
+    let source = b"document.querySelector('button').addEventListener('click',()=>{import('./ui.js').then(m=>console.log(m.default)).catch(()=>console.log('unavailable'))})"
+    assert(Advance(&mut load, &mut doc, &mut st, source, false, out[..]) == 0)
+    assert(Dispatch(&mut st, &mut doc, 1, true))
+    let n = scriptRequest(&mut load, &mut st, &mut doc, out[..])
+    assert(n > 1 && out[0] == protocol.SCRIPT && out[1..n].as_str() == "https://example.com/app/ui.js")
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
+    assert(Dispatch(&mut st, &mut doc, 1, true))
+    assert(scriptRequest(&mut load, &mut st, &mut doc, out[..]) == 0)
+    assert(st.console_buf[..st.console_len].as_str() == "unavailable\nunavailable\n")
+}
+
+test "concurrent imports evaluate once and do not grant access to another host" {
+    var st: ScriptState
+    InitScript(&mut st)
+    var doc: Document
+    ParseHtml(&mut doc, b"<script>Promise.all([import('./one.js'),import('./one.js')]).then(pair=>console.log(pair[0]===pair[1])); import('https://other.example/').catch(()=>console.log('denied'))</script>")
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.com/")
+    var out: [2049]u8
+    let n = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
+    assert(n > 0 && out[1..n].as_str() == "https://example.com/one.js")
+    assert(Advance(&mut load, &mut doc, &mut st, b"console.log('once');export default 1", false, out[..]) == 0)
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(load.count == 1 && str.contains(log, "once\n") && str.contains(log, "true\n") && str.contains(log, "denied\n"), "{}", log)
+}

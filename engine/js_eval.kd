@@ -675,6 +675,9 @@ func callJs(st: &mut ScriptState, doc: &mut Document, scope: usize, node: Syntax
     }
     if callee.op == Variable && callee.token.kind == JString {
         let name = rawValue(vm, callee.token).as_str()
+        if name == "import" && node.op == Call {
+            return queueImport(vm, callee.sourceId, args[..n])
+        }
         if name == "super" && fn.kind == JFunction {
             let self = jsString(vm, b"this")
             receiver = jsName(vm, scope, self)
@@ -831,6 +834,9 @@ func evaluate(st: &mut ScriptState, doc: &mut Document, scope: usize, index: usi
         return callJs(st, doc, scope, node)
     }
     if node.op == Property {
+        if node.b == 0 && node.token.size == 4 && vm.code[node.a].op == Variable && rawValue(vm, node.token).as_str() == "meta" && rawValue(vm, vm.code[node.a].token).as_str() == "import" {
+            return importMeta(vm, node.sourceId)
+        }
         let obj = evaluate(st, doc, scope, node.a)
         if node.c == 1 && (obj.kind == JNull || obj.kind == JUndefined) {
             return Value.{  }

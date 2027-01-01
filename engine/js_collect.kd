@@ -75,6 +75,8 @@ func collectFrames(vm: &mut Runtime) {
     for i in 0..vm.scopes.len {
         markObject(g, vm.scopes[i])
         markObject(g, vm.exported[i])
+        markValue(g, vm.namespaces[i])
+        markValue(g, vm.metadata[i])
     }
     markValue(g, vm.outputNode)
     markValue(g, vm.editor)
@@ -143,6 +145,8 @@ func collectFrames(vm: &mut Runtime) {
     }
     for i in 0..vm.scopes.len {
         vm.scopes[i] = g.objects[vm.scopes[i]] as usize
+        relocate(g, &mut vm.namespaces[i])
+        relocate(g, &mut vm.metadata[i])
         // Named exports refer to the live binding by slot number. These
         // numbers move with the member array, like the imported aliases.
         let table = vm.exported[i]

@@ -66,6 +66,7 @@ struct Syntax {
     arrow: bool,
     op: u8,
     exportKind: u8,
+    sourceId: u8,
     token: Value,
     a: usize,
     b: usize,
@@ -149,16 +150,24 @@ struct Runtime {
     smallObjects: [6144]JsObject,
     objects: []mut JsObject,
     allocated: usize,
+    // Track the referring script through callbacks and lazy compilation.
+    sourceId: u8,
+    classics: usize,
+    referrers: [AgentModule + protocol.RESOURCE_LIMIT + 1]Value,
+    namespaces: [AgentModule + 1]Value,
+    metadata: [AgentModule + 1]Value,
     scopes: [AgentModule + 1]usize,
     exported: [AgentModule + 1]usize,
     savedObjects: usize,
     savedMembers: usize,
     savedBytes: usize,
     inTurn: bool,
-    expandos: [4096]usize,
+    smallExpandos: [4096]usize,
+    expandos: []mut usize,
     listeners: [384]Listener,
     listenerCount: usize,
-    inlineCode: [8192]usize,
+    smallInline: [8192]usize,
+    inlineCode: []mut usize,
     origin: Value,
     locationChange: Value,
     userActivation: bool,
@@ -221,7 +230,11 @@ func initRuntime(vm: &mut Runtime) {
     vm.compiled = 0
     vm.members = 0
     vm.inTurn = false
+    vm.sourceId = 0
+    vm.classics = 0
     for i in 0..vm.scopes.len {
+        vm.namespaces[i] = Value.{  }
+        vm.metadata[i] = Value.{  }
         vm.scopes[i] = 0
         vm.exported[i] = 0
     }
@@ -230,6 +243,10 @@ func initRuntime(vm: &mut Runtime) {
     vm.locationChange = Value.{  }
     vm.userActivation = false
     vm.listenerCount = 0
+    if vm.expandos.len == 0 {
+        vm.expandos = vm.smallExpandos[..]
+        vm.inlineCode = vm.smallInline[..]
+    }
     for i in 0..vm.expandos.len {
         vm.expandos[i] = 0
     }

@@ -339,3 +339,21 @@ test "agents can edit multiline text and discover controls without reading priva
     let size = findElements(&ax, query[..n], reply[..])
     assert(str.contains(reply[..size].as_str(), "Review") && !str.contains(reply[..size].as_str(), "first"))
 }
+
+test "fetch and XHR encode the same JSON preflight mode while rejecting arbitrary headers" {
+    var st: ScriptState
+    InitScript(&mut st)
+    var doc: Document
+    st.vm.origin = jsString(&mut st.vm, b"https://app.example/")
+    var req: [protocol.PAIR_BYTES]u8
+    assert(runClassic(&mut st, &mut doc, b"fetch('https://api.example/graphql',{method:'POST',headers:{'Content-Type':'application/json; charset=UTF-8',Accept:'application/json'},body:'{}'});let x=new XMLHttpRequest();x.open('POST','https://api.example/graphql');x.setRequestHeader('Accept','application/json');x.setRequestHeader('Content-Type','application/json');x.send('{}')"))
+    for i in 0..2 {
+        let n = jsRequest(&mut st, &mut doc, req[..])
+        var at: usize
+        let url = protocol.ReadField(req[..n], 1, &mut at)
+        assert(url.is_some() && req[0] == protocol.CORS_DATA && req[at] == 7 && req[at + 1..n].as_str() == "{}", "request {}", i)
+        jsReply(&mut st, &mut doc, b"\xc8\x00{}")
+    }
+    assert(runClassic(&mut st, &mut doc, b"fetch('https://api.example/graphql',{method:'POST',headers:{'Content-Type':'application/json','X-Other':'invalid'},body:'{}'}).catch(()=>console.log('refused'))"))
+    assert(jsRequest(&mut st, &mut doc, req[..]) == 0 && st.console_buf[..st.console_len].as_str() == "refused\n")
+}

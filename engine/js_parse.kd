@@ -142,7 +142,7 @@ func syntax(vm: &mut Runtime, p: &mut JsParser, op: u8, token: Value, a: usize, 
         return 0
     }
     vm.compiled += 1
-    vm.code[vm.compiled] = Syntax.{ op: op, token: token, a: a, b: b, c: c }
+    vm.code[vm.compiled] = Syntax.{ sourceId: vm.sourceId, op: op, token: token, a: a, b: b, c: c }
     return vm.compiled
 }
 

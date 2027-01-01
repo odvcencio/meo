@@ -141,6 +141,39 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             paintSvg(doc, idx, vw, vh, ps)
             return
         }
+        if selectControl(doc, idx) {
+            let label = optionLabel(doc, currentOption(doc, idx))
+            let width = nd.lw - nd.pad - nd.padRight - 14
+            if width > 0 {
+                emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.padTop, width, nd.lh, 1u8, false, false, nd.fg, label[..protocol.Fit(label, width, 1u8, false)])
+                for line in 0..4 {
+                    let d = line as i32
+                    emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx + nd.lw - 14 + d, nd.ly + nd.lh / 2 - 2 + d, 8 - d * 2, 1, nd.fg)
+                }
+            }
+            return
+        }
+        let toggle = toggleKind(doc, idx)
+        if toggle != 0 {
+            if nd.checked && nd.lw >= 12 && nd.lh >= 12 {
+                let x = nd.lx + nd.lw / 2
+                let y = nd.ly + nd.lh / 2
+                if toggle == Radio {
+                    emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, x - 4, y - 4, 8, 8, nd.fg)
+                } else {
+                    for i in 0..9 {
+                        let d = i as i32
+                        let delta = if d < 3 {
+                            d
+                        } else {
+                            6 - d
+                        }
+                        emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, x - 5 + d, y - 1 + delta, 2, 2, nd.fg)
+                    }
+                }
+            }
+            return
+        }
         if text.Equal(tag, b"input") {
             let val = GetAttr(doc, idx, b"value")
             let ph = GetAttr(doc, idx, b"placeholder")

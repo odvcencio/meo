@@ -45,6 +45,8 @@ func toolLabel(kind: u8) -> str {
         agent.ACT_TYPE => "Enter text",
         agent.ACT_CLICK => "Click element",
         agent.ACT_FIND => "Find elements",
+        agent.ACT_OPTIONS => "List options",
+        agent.ACT_SELECT => "Select option",
         agent.ACT_KEY => "Press key",
         agent.ACT_MODULE => "Evaluate module",
         agent.ACT_EVAL_SCRIPT => "Evaluate script",
@@ -107,32 +109,54 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
-    if act.kind == agent.ACT_FIND {
-        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 2u8, act.arg_buf[..act.arg_len], scratch[..])
+    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_OPTIONS {
+        let options = act.kind == agent.ACT_OPTIONS
+        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, if options {
+            3u8
+        } else {
+            2u8
+        }, act.arg_buf[..act.arg_len], scratch[..])
         if r.is_some() && r.val.len + 32 <= resp_out.len && validResult(r.val) {
-            let p = text.Put(resp_out, 0, b"{\"ok\":true,\"matches\":")
+            let p = text.Put(resp_out, 0, if options {
+                b"{\"ok\":true,\"options\":"
+            } else {
+                b"{\"ok\":true,\"matches\":"
+            })
             let end = text.Put(resp_out, p, r.val)
             return text.Put(resp_out, end, b"}")
         }
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"element lookup failed\"}")
     }
-    if act.kind == agent.ACT_GET_A11Y {
-        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 0u8, b"", scratch[..])
-        if r.is_some() {
-            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"a11y\":")
-            p = text.Put(resp_out, p, r.val)
-            p = text.Put(resp_out, p, b"}")
-            return p
+    if act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT {
+        let tree = act.kind == agent.ACT_GET_A11Y
+        let op = if tree {
+            protocol.OP_QUERY_A11Y
+        } else {
+            protocol.OP_QUERY_MARKDOWN
         }
-    }
-    if act.kind == agent.ACT_GET_TEXT {
-        let r = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 0u8, b"", scratch[..])
-        if r.is_some() {
-            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"text\":\"")
-            p = protocol.AppendJsonEscaped(resp_out, p, r.val)
-            p = text.Put(resp_out, p, b"\"}")
-            return p
+        let r = ipcCall(origin, op, 4u8, act.arg_buf[..act.arg_len], scratch[..])
+        if r.is_some() && r.val.len >= 4 {
+            let next = protocol.GetU32Le(r.val, 0)
+            let data = r.val[4..]
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,")
+            if tree {
+                if !validResult(data) || data.len + 64 > resp_out.len {
+                    return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"invalid accessibility page\"}")
+                }
+                p = text.Put(resp_out, p, b"\"a11y\":")
+                p = text.Put(resp_out, p, data)
+            } else {
+                p = text.Put(resp_out, p, b"\"text\":\"")
+                p = protocol.AppendJsonEscaped(resp_out, p, data)
+                p = text.Put(resp_out, p, b"\"")
+            }
+            if next != 0 {
+                p = text.Put(resp_out, p, b",\"next_offset\":")
+                p = protocol.appendU32Ascii(resp_out, p, next)
+            }
+            return text.Put(resp_out, p, b"}")
         }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"invalid page range\"}")
     }
     if act.kind == agent.ACT_EXTRACT_TABLES {
         let r = ipcCall(origin, protocol.OP_QUERY_TABLES, 0u8, b"", scratch[..])
@@ -165,6 +189,12 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_KEY && policy.allow_mutate && interact(protocol.OP_ACT_KEY, act.arg_buf[..1], policy, origin, netCell, cur_url, cur_url_len) {
         return text.Put(resp_out, 0, b"{\"ok\":true,\"pressed\":true}")
     }
+    if act.kind == agent.ACT_SELECT {
+        if mutate(act, policy, origin, netCell, cur_url, cur_url_len) {
+            return text.Put(resp_out, 0, b"{\"ok\":true,\"selected\":true}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"option unavailable\"}")
+    }
     if (act.kind == agent.ACT_CLICK || act.kind == agent.ACT_TYPE) && mutate(act, policy, origin, netCell, cur_url, cur_url_len) {
         if act.kind == agent.ACT_CLICK {
             return text.Put(resp_out, 0, b"{\"ok\":true,\"clicked\":true}")
@@ -195,8 +225,6 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"action failed\"}")
 }
 
-// Single supervisor, single surface. Keep the 4 MiB pixel buffer out of
-// the stack shared with IPC frames, PNG encoding and the live listeners.
 func validResult(data: []u8) -> bool {
     let v = json.ReadValue(data, 0)
     return v.err == 0 && json.SkipWs(data, v.val.end) == data.len

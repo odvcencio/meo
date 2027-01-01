@@ -119,3 +119,13 @@ test "cross-origin modules and data keep distinct response types" {
     assert(!accepts(protocol.CORS_STYLE, js) && !accepts(protocol.CORS_IMAGE, html))
     assert(!accepts(protocol.CORS_SCRIPT, b"HTTP/1.1 302 Found\r\nContent-Type: application/javascript\r\nLocation: https://other.example/\r\n\r\n"))
 }
+
+test "a JSON preflight needs an allowed header and a successful nonredirect response" {
+    assert(preflightAllowed(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Headers: X-Foo, Content-Type\r\nAccess-Control-Allow-Methods: GET,POST\r\n\r\n"))
+    assert(preflightAllowed(b"HTTP/1.1 200 OK\r\naccess-control-allow-headers: *\r\n\r\n"))
+    assert(!preflightAllowed(b"HTTP/1.1 403 Error\r\nAccess-Control-Allow-Headers: *\r\n\r\n"))
+    assert(!preflightAllowed(b"HTTP/1.1 307 Redirect\r\nAccess-Control-Allow-Headers: *\r\n\r\n"))
+    assert(!preflightAllowed(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: X-Content-Type\r\n\r\n"))
+    assert(!preflightAllowed(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET\r\n\r\n"))
+    assert(!preflightAllowed(b"HTTP/1.1 200 OK\r\n\r\nAccess-Control-Allow-Headers: Content-Type"))
+}

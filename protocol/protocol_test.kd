@@ -235,7 +235,7 @@ test "the broker builds the complete CORS header set from fixed fields" {
     assert(str.contains(req[..post].as_str(), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 5\r\n"))
     assert(req[..post].as_str().ends_with("\r\n\r\nq=Vue"))
     form[n] = 3
-    assert(HttpRequest(url, &parts, CORS_DATA, form[..end], req[..]) == 0)
+    assert(HttpRequest(url, &parts, CORS_SCRIPT, form[..end], req[..]) == 0)
     form[n] = 2
     assert(HttpRequest(url, &parts, CORS_DATA, form[..n + 2050], req[..]) == 0)
     assert(HttpRequest(url, &parts, CORS_DATA, form[..n], req[..]) == 0)
@@ -268,4 +268,27 @@ test "public resources retain the host allowlist and never inherit local access"
     assert(HttpRequest(script, &parts, CORS_SCRIPT, form[..n + 1], req[..]) > 0)
     form[n] = 2
     assert(HttpRequest(script, &parts, CORS_SCRIPT, form[..n + 1], req[..]) == 0)
+}
+
+test "JSON preflight withholds the body and identifies only the required header" {
+    var form: [256]u8
+    let n = PutField(form[..], 0, b"https://app.example")
+    form[n] = 7
+    let end = text.Put(form[..], n + 1, b"{\"query\":1}")
+    let url = b"https://api.example:8443/query?q=a#anchor"
+    var parts: UrlParts
+    assert(ParseUrl(url, &mut parts))
+    var req: [8192]u8
+    let a = buildRequest(url, &parts, WEB_DATA, form[..end], true, req[..])
+    let opt = req[..a].as_str()
+    assert(opt.starts_with("OPTIONS /query?q=a HTTP/1.1\r\nHost: api.example:8443\r\n"))
+    assert(str.contains(opt, "Origin: https://app.example\r\n"))
+    assert(str.contains(opt, "Access-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n"))
+    assert(opt.ends_with("\r\n\r\n") && !str.contains(opt, "Content-Length:") && !str.contains(opt, "Authorization:") && !str.contains(opt, "Cookie:"))
+    let b = HttpRequest(url, &parts, WEB_DATA, form[..end], req[..])
+    let post = req[..b].as_str()
+    assert(post.starts_with("POST /query?q=a HTTP/1.1\r\n") && str.contains(post, "Content-Type: application/json\r\nContent-Length: 11\r\n"))
+    assert(!str.contains(post, "Access-Control-Request-") && post.ends_with("\r\n\r\n{\"query\":1}"))
+    form[n] = 1
+    assert(buildRequest(url, &parts, WEB_DATA, form[..end], true, req[..]) == 0)
 }

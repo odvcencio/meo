@@ -21,7 +21,7 @@ var propertyCount: usize
 // across the entire DOM. Bound that work independently of sheet size.
 var declarationBudget: usize
 
-var scope: [4096]usize
+var scope: [protocol.MAX_DOM_NODES]usize
 
 func defineProperty(idx: usize, key: []u8, val: []u8) {
     if propertyCount == properties.len || key.len > 64 || val.len > 256 {

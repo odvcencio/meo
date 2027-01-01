@@ -1,0 +1,354 @@
+// Store templates once per grid container. Area identifiers are local to
+// the computed style pass, so changing sheets cannot leak old placements.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+struct AreaName {
+    bytes: [48]u8,
+    length: usize,
+}
+
+struct Track {
+    request: i32,
+    fraction: i32,
+    maximum: i32,
+    intrinsic: bool,
+}
+
+struct Grid {
+    tracks: [8]Track,
+    columnGap: i32,
+    columns: u8,
+    slots: [96]u8,
+    rows: usize,
+}
+
+func areaName(doc: &mut Document, name: []u8) -> u8 {
+    if name.len == 0 || name.len > 48 || text.Equal(name, b".") || text.Equal(name, b"auto") {
+        return 0
+    }
+    for i in 0..doc.areaCount {
+        let id = &doc.areaNames[i]
+        if text.Equal(id.bytes[..id.length], name) {
+            return (i + 1) as u8
+        }
+    }
+    if doc.areaCount == doc.areaNames.len {
+        return 0
+    }
+    let id = &mut doc.areaNames[doc.areaCount]
+    id.length = text.Put(id.bytes[..], 0, name)
+    doc.areaCount += 1
+    return doc.areaCount as u8
+}
+
+func gridFraction(s: []u8) -> i32 {
+    var pos: usize
+    let n = numeric(s, &mut pos)
+    if n >= 0 && protocol.eqAsciiCI(s[pos..], b"fr") {
+        return n
+    }
+    return 1000
+}
+
+func gridTrack(token: []u8, em: i32) -> Track {
+    var s = token
+    var track: Track
+    if s.as_str().starts_with("minmax(") && s[s.len - 1] == 41 {
+        let comma = delimiter(s, 7, 44, 44)
+        if comma < s.len - 1 {
+            track.request = widthRequest(text.TrimAscii(s[7..comma]), em)
+            s = text.TrimAscii(s[comma + 1..s.len - 1])
+            track.maximum = widthRequest(s, em)
+        }
+    } else {
+        track.request = widthRequest(s, em)
+        if track.request != 0 || text.Equal(s, b"0") {
+            return track
+        }
+    }
+    if text.Equal(s, b"min-content") || text.Equal(s, b"max-content") {
+        track.intrinsic = true
+    } else {
+        track.fraction = gridFraction(s)
+    }
+    return track
+}
+
+// A track function may contain spaces. Only split between top-level tokens.
+func gridColumns(g: &mut Grid, val: []u8, em: i32) -> u8 {
+    var s = text.TrimAscii(val)
+    var count: usize
+    while s.len > 0 && count < g.tracks.len {
+        var end: usize
+        var depth: usize
+        while end < s.len {
+            if depth == 0 && isWs(s[end]) {
+                break
+            }
+            if s[end] == 40 {
+                depth += 1
+            } else if depth > 0 && s[end] == 41 {
+                depth -= 1
+            }
+            end += 1
+        }
+        var token = s[..end]
+        var copies = 1usize
+        if token.as_str().starts_with("repeat(") && token[end - 1] == 41 {
+            let n = text.ScanU64(token[7..], 65535)
+            let comma = delimiter(token, 7, 44, 44)
+            if n.ok && comma < end - 1 {
+                copies = n.val as usize
+                token = text.TrimAscii(token[comma + 1..end - 1])
+            }
+        }
+        let track = gridTrack(token, em)
+        while copies > 0 && count < g.tracks.len {
+            g.tracks[count] = track
+            count += 1
+            copies -= 1
+        }
+        s = text.TrimAscii(s[end..])
+    }
+    return count as u8
+}
+
+func gridAreas(doc: &mut Document, key: usize, val: []u8) -> u8 {
+    let g = &mut doc.grids[key]
+    g.rows = 0
+    var s = text.TrimAscii(val)
+    var columns: usize
+    while s.len > 0 && (s[0] == 34 || s[0] == 39) && g.rows < 12 {
+        let end = text.FindByte(s[1..], s[0])
+        if end.is_none() {
+            break
+        }
+        var row = text.TrimAscii(s[1..1 + end.val])
+        var col: usize
+        while row.len > 0 && col < 8 {
+            var n: usize
+            while n < row.len && !isWs(row[n]) {
+                n += 1
+            }
+            g.slots[g.rows * 8 + col] = areaName(doc, row[..n])
+            col += 1
+            row = text.TrimAscii(row[n..])
+        }
+        if col == 0 || (columns > 0 && columns != col) {
+            g.rows = 0
+            return 0
+        }
+        columns = col
+        for i in col..8 {
+            g.slots[g.rows * 8 + i] = 0
+        }
+        g.rows += 1
+        s = text.TrimAscii(s[2 + end.val..])
+    }
+    return columns as u8
+}
+
+func setGrid(doc: &mut Document, idx: i32, prop: []u8, val: []u8, em: i32) {
+    let node = &mut doc.nodes[idx as usize]
+    if node.gridKey == 0 {
+        if doc.gridCount == doc.grids.len {
+            return
+        }
+        doc.grids[doc.gridCount] = Grid.{ columnGap: -1 }
+        for i in 0..8 {
+            doc.grids[doc.gridCount].tracks[i].fraction = 1000
+        }
+        doc.gridCount += 1
+        node.gridKey = doc.gridCount as u8
+    }
+    let g = &mut doc.grids[node.gridKey as usize - 1]
+    if protocol.eqAsciiCI(prop, b"column-gap") {
+        g.columnGap = cssLength(val, em)
+        return
+    }
+    if protocol.eqAsciiCI(prop, b"grid-template-areas") {
+        let n = gridAreas(doc, node.gridKey as usize - 1, val)
+        if n > g.columns {
+            node.grid_cols = n
+        } else if g.columns > 0 {
+            node.grid_cols = g.columns
+        }
+        return
+    }
+    var cols = val
+    if protocol.eqAsciiCI(prop, b"grid-template") {
+        let slash = delimiter(val, 0, 47, 47)
+        if slash == val.len {
+            return
+        }
+        let _areas = gridAreas(doc, node.gridKey as usize - 1, val[..slash])
+        cols = val[slash + 1..]
+    }
+    let count = gridColumns(g, cols, em)
+    if count > 0 {
+        node.grid_cols = count
+        g.columns = count
+    }
+}
+
+struct GridArea {
+    first: u8,
+    last: u8,
+    left: u8,
+    right: u8,
+}
+
+// Resolve fixed tracks before assigning the remaining space to fr tracks.
+// A minmax ceiling constrains the result, even on wide displays.
+func gridWidths(g: &Grid, cols: usize, width: i32, mut widths: []mut i32) {
+    var rest = width
+    var weight: i32
+    for i in 0..cols {
+        let t = g.tracks[i]
+        if !t.intrinsic {
+            widths[i] = resolveWidth(t.request, width)
+        }
+        rest -= widths[i]
+        weight += t.fraction
+    }
+    if rest <= 0 || weight <= 0 {
+        return
+    }
+    for i in 0..cols {
+        let t = g.tracks[i]
+        let max = resolveWidth(t.maximum, width)
+        if t.fraction > 0 {
+            widths[i] += ((rest as i64) * (t.fraction as i64) / (weight as i64)) as i32
+        }
+        if max > 0 && widths[i] > max {
+            widths[i] = max
+        }
+    }
+}
+
+func layoutGrid(doc: &mut Document, idx: i32, x: i32, y: i32, width: i32) -> i32 {
+    let node = &doc.nodes[idx as usize]
+    let cols = node.grid_cols as usize
+    var g: Grid
+    g.columnGap = -1
+    for i in 0..cols {
+        g.tracks[i].fraction = 1000
+    }
+    if node.gridKey > 0 {
+        g = doc.grids[node.gridKey as usize - 1]
+    }
+    let gap = if g.columnGap >= 0 {
+        g.columnGap
+    } else {
+        node.gap
+    }
+    let space = width - gap * (cols as i32 - 1)
+    var areas: [129]GridArea
+    for r in 0..g.rows {
+        for i in 0..cols {
+            let id = g.slots[r * 8 + i]
+            if id > 0 {
+                let a = &mut areas[id as usize]
+                if a.first == 0 {
+                    a.left = i as u8
+                    a.first = (r + 1) as u8
+                }
+                a.right = (i + 1) as u8
+                a.last = (r + 1) as u8
+            }
+        }
+    }
+    var widths: [8]i32
+    var col: usize
+    var child = node.first_child
+    while child >= 0 {
+        let nd = &doc.nodes[child as usize]
+        if nd.display != DISP_NONE {
+            let a = areas[nd.gridArea as usize]
+            let slot = if a.first > 0 {
+                a.left as usize
+            } else {
+                col
+            }
+            if a.first == 0 {
+                col = (col + 1) % cols
+            }
+            if g.tracks[slot].intrinsic && a.right <= a.left + 1 {
+                let w = inlineWidth(doc, child)
+                let ceiling = width / cols as i32
+                if w > widths[slot] {
+                    widths[slot] = if w > ceiling {
+                        ceiling
+                    } else {
+                        w
+                    }
+                }
+            }
+        }
+        child = nd.next_sibling
+    }
+    gridWidths(&g, cols, space, widths[..])
+    var edges: [9]i32
+    edges[0] = x
+    for i in 0..cols {
+        edges[i + 1] = edges[i] + widths[i] + gap
+    }
+    // A tall sidebar contributes height at the end of its row span.
+    var bottoms: [13]i32
+    var top = y
+    var end = y
+    for row in 1..g.rows + 2 {
+        let auto = row > g.rows
+        col = 0
+        var bottom = end
+        child = node.first_child
+        while child >= 0 {
+            let nd = &doc.nodes[child as usize]
+            let a = areas[nd.gridArea as usize]
+            if nd.display != DISP_NONE && ((auto && a.first == 0) || a.first as usize == row) {
+                let left = if auto {
+                    col
+                } else {
+                    a.left as usize
+                }
+                let right = if auto {
+                    col + 1
+                } else {
+                    a.right as usize
+                }
+                let w = edges[right] - edges[left] - gap
+                let h = layoutNode(doc, child, edges[left], top, if w > 0 {
+                    w
+                } else {
+                    1i32
+                })
+                if auto {
+                    if top + h > bottom {
+                        bottom = top + h
+                    }
+                    col += 1
+                    if col == cols {
+                        top = bottom + node.gap
+                        col = 0
+                    }
+                } else if top + h > bottoms[a.last as usize] {
+                    bottoms[a.last as usize] = top + h
+                }
+            }
+            child = nd.next_sibling
+        }
+        if auto {
+            return bottom - y
+        }
+        if bottoms[row] > top {
+            end = bottoms[row]
+            top = end + node.gap
+        }
+    }
+    return top - y
+}

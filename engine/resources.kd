@@ -97,7 +97,17 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             nd.imageKey = nd.backgroundKey
         }
     } else if load.pending == protocol.SCRIPT {
+        let ref = GetAttr(doc, load.node, b"src") ?? b""
+        var url: [2048]u8
+        let n = protocol.resourceRef(load.base[..load.baseLen], ref, load.web, url[..])
+        let vm = &mut st.vm
+        if n > 0 && vm.classics < protocol.RESOURCE_LIMIT {
+            vm.classics += 1
+            vm.sourceId = (AgentModule + vm.classics) as u8
+            vm.referrers[vm.sourceId as usize] = jsString(vm, url[..n])
+        }
         let _ran = runClassic(st, doc, data)
+        vm.sourceId = 0
     }
 }
 
@@ -118,7 +128,9 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             readyDocument(st, doc)
         }
         st.scope = 0
-        load.active = 0
+        while load.active > 0 {
+            finishModule(load, st, false)
+        }
         st.loading = false
         st.fetchLen = 0
         load.pending = 0
@@ -224,7 +236,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         return text.Put(out, 1, ref)
     }
     readyDocument(st, doc)
-    let pending = jsRequest(st, doc, out)
+    let pending = scriptRequest(load, st, doc, out)
     if pending > 0 {
         load.pending = out[0]
         return pending

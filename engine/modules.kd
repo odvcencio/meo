@@ -19,6 +19,7 @@ struct Module {
     component: bool,
     running: bool,
     completion: Value,
+    request: Value,
     done: bool,
     failed: bool,
 }
@@ -125,6 +126,7 @@ func initModule(m: &mut Module, url: []u8, source: Value, inlineCode: bool, pare
     m.component = false
     m.running = false
     m.completion = Value.{  }
+    m.request = Value.{  }
     m.failed = false
     m.done = false
 }
@@ -140,6 +142,10 @@ func finishModule(load: &mut PageLoad, st: &mut ScriptState, ok: bool) {
     }
     m.done = true
     m.failed = !ok
+    if m.request.kind == JPromise {
+        resolveNamespace(&mut st.vm, load.active, m.request, ok)
+        m.request = Value.{  }
+    }
     load.active = m.parent
     st.scope = 0
     st.exporting = false
@@ -283,6 +289,9 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             drainJs(st, doc)
             let status = readMember(&st.vm, m.completion.n as usize, num(0))
             if status.n == 0 {
+                if startImport(load, &mut st.vm) {
+                    continue
+                }
                 let size = jsRequest(st, doc, out)
                 if size != 0 {
                     load.pending = out[0]
@@ -307,6 +316,7 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
                 } else {
                     0usize
                 }
+                st.vm.referrers[load.active] = jsString(&mut st.vm, m.url[..m.urlLen])
                 m.completion = startJsModule(st, doc, load.active, s.src[s.pos..], base)
                 if m.completion.kind != JPromise {
                     finishModule(load, st, false)
@@ -349,13 +359,8 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             continue
         }
         var url: [2048]u8
-        let base = if target.is_some() {
-            load.base[..load.baseLen]
-        } else {
-            m.url[..m.urlLen]
-        }
-        let n = protocol.resourceRef(base, ref.bytes(), load.web, url[..])
-        if n == 0 || !(ref.starts_with("/") || ref.starts_with("./") || ref.starts_with("../") || ref.starts_with("https://") || ref.starts_with("http://")) {
+        let n = importUrl(load, m.url[..m.urlLen], ref, target.is_some(), url[..])
+        if n == 0 {
             finishModule(load, st, false)
             continue
         }

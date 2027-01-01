@@ -16,7 +16,7 @@ func patchMarkup(doc: &mut Document, target: i32, source: []u8) -> bool {
         return false
     }
     ParseHtml(&mut fragmentSource, source)
-    if fragmentSource.node_count >= protocol.MAX_DOM_NODES {
+    if fragmentSource.node_count >= fragmentSource.nodes.len {
         return false
     }
     var depth: usize

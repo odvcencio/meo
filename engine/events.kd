@@ -131,11 +131,21 @@ func Dispatch(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool) 
         st.vm.userActivation = false
     }
     collectFrames(&mut st.vm)
+    let kind = toggleKind(doc, node)
+    if click && kind != 0 {
+        return toggleInput(st, doc, node, kind)
+    }
     let delivered = fireEvent(st, doc, node, if click {
         "click"
     } else {
         "input"
     })
+    if !click && selectControl(doc, node) && connected(doc, node) {
+        let changed = fireEvent(st, doc, node, "change")
+        if !changed {
+            return false
+        }
+    }
     let count = st.count
     for i in 0..count {
         let h = &st.handlers[i]

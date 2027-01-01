@@ -288,7 +288,9 @@ func displayEditor(e: &mut Editor, vm: &Runtime, doc: &Document, screen: &mut Do
             let _ready = openView(&mut e.view, runtime, filename, &e.past[e.selected])
         }
     }
-    copyDom(screen, doc)
+    guard copyDom(screen, doc) else {
+        return false
+    }
     for i in 0..vm.listenerCount {
         let listener = vm.listeners[i]
         if listener.node > 0 && listener.node as usize < doc.node_count && text.Equal(NodeTag(doc, listener.node), b"div") && text.Equal(rawValue(vm, listener.event), b"click") && inEditorTabs(doc, listener.node, host) {

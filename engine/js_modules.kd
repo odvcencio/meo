@@ -86,10 +86,25 @@ func linkNamespace(vm: &mut Runtime, module: usize, dep: usize, name: []u8) -> b
     if scope == 0 || vm.scopes[dep] == 0 || findMember(vm, scope, key) != 0 {
         return false
     }
+    let exports = moduleNamespace(vm, dep)
+    if exports.kind != JObject {
+        return false
+    }
+    putMember(vm, scope, key, exports)
+    return !vm.failed
+}
+
+func moduleNamespace(vm: &mut Runtime, dep: usize) -> Value {
+    if vm.namespaces[dep].kind == JObject {
+        return vm.namespaces[dep]
+    }
+    if vm.scopes[dep] == 0 {
+        return Value.{  }
+    }
     let exports = allocObject(vm, JObject, 0)
     let obj = exports.n as usize
     if vm.failed {
-        return false
+        return Value.{  }
     }
     var i = vm.objects[vm.scopes[dep]].head
     while i > 0 {
@@ -101,7 +116,7 @@ func linkNamespace(vm: &mut Runtime, module: usize, dep: usize, name: []u8) -> b
                 entry.key
             }
             if !namespaceMember(vm, obj, field, i) {
-                return false
+                return Value.{  }
             }
         }
         i = entry.prev
@@ -111,15 +126,15 @@ func linkNamespace(vm: &mut Runtime, module: usize, dep: usize, name: []u8) -> b
         while i > 0 {
             let entry = vm.props[i]
             if entry.value.kind != JNumber || !namespaceMember(vm, obj, entry.key, entry.value.n as usize) {
-                return false
+                return Value.{  }
             }
             i = entry.prev
         }
     }
     vm.objects[obj].closed = true
     vm.objects[obj].frozen = true
-    putMember(vm, scope, key, exports)
-    return !vm.failed
+    vm.namespaces[dep] = exports
+    return exports
 }
 
 func startJsModule(st: &mut ScriptState, doc: &mut Document, module: usize, source: []u8, base: usize) -> Value {
@@ -128,7 +143,9 @@ func startJsModule(st: &mut ScriptState, doc: &mut Document, module: usize, sour
     vm.returning = false
     vm.paused = false
     let local = moduleScope(vm, module)
+    vm.sourceId = module as u8
     let root = compileStored(vm, source, base)
+    vm.sourceId = 0
     if local == 0 || (root == 0 && text.TrimAscii(source).len > 0) {
         return Value.{  }
     }

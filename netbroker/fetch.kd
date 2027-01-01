@@ -128,6 +128,21 @@ func headerContainsCI(hdrVal: []u8, needle: []u8) -> bool {
 var wire: [protocol.SCRIPT_WIRE]u8
 
 func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+    if protocol.corsResource(config.resource) {
+        var offset: usize
+        guard !local && cert.len == 0 && protocol.corsFields(config.form, &mut offset).is_some() else {
+            fail protocol.PolicyErr.OriginDenied
+        }
+        if protocol.needsPreflight(config.form[offset]) {
+            let _allowed = exchange(config, false, url, b"", true, max_body, body_out, next_url_out, next_url_len, body_len)?
+        }
+    }
+    return exchange(config, local, url, cert, false, max_body, body_out, next_url_out, next_url_len, body_len)?
+}
+
+// The preflight opens its own anonymous connection. The actual response
+// must independently pass the same origin check, including on HTTP errors.
+func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
     *next_url_len = 0
     * body_len = 0
     var parts: protocol.UrlParts
@@ -158,7 +173,7 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
         fail protocol.PolicyErr.BadUrl
     }
     var req: [4096 + protocol.FORM_BYTES + 1]u8
-    let rp = protocol.HttpRequest(url, &parts, config.resource, config.form, req[..])
+    let rp = protocol.buildRequest(url, &parts, config.resource, config.form, preflight, req[..])
     if rp == 0 {
         fail protocol.PolicyErr.BadUrl
     }
@@ -175,6 +190,8 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
     }
     let raw = if protocol.scriptResource(config.resource) {
         wire[..]
+    } else if config.resource == 0 || config.resource == protocol.PAGE_POST {
+        wire[..protocol.DOCUMENT_BYTES + 65536]
     } else {
         wire[..524288]
     }
@@ -211,6 +228,9 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
                 headerDone = true
                 let headers = raw[..end.val]
                 let code = parseStatusCode(headers)
+                if preflight {
+                    break
+                }
                 if code >= 300u16 && code < 400u16 && ExtractHeader(headers, b"location").is_some() {
                     break
                 }
@@ -234,6 +254,12 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
         if source.is_none() || !permitsOrigin(raw[..total], source.val) {
             fail protocol.PolicyErr.OriginDenied
         }
+    }
+    if preflight {
+        guard preflightAllowed(raw[..total]) else {
+            fail protocol.PolicyErr.OriginDenied
+        }
+        return 204u16
     }
     guard accepts(config.resource, raw[..total]) else {
         fail protocol.PolicyErr.BadUrl

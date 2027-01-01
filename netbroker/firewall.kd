@@ -74,3 +74,33 @@ func permitsOrigin(raw: []u8, source: []u8) -> bool {
     }
     return found
 }
+
+// Header names match whole tokens. Credentials are never sent on this path.
+func allowsToken(list: []u8, expected: []u8) -> bool {
+    var start: usize
+    while start < list.len {
+        let stop = start + (text.FindByte(list[start..], 44) ?? (list.len - start))
+        let token = text.TrimAscii(list[start..stop])
+        if protocol.eqAsciiCI(token, expected) || token.as_str() == "*" {
+            return true
+        }
+        start = stop + 1
+    }
+    return false
+}
+
+func preflightAllowed(raw: []u8) -> bool {
+    let end = text.Find(raw, b"\r\n\r\n")
+    guard end.is_some() && end.val <= 65536 else {
+        return false
+    }
+    let headers = raw[..end.val]
+    let status = parseStatusCode(headers)
+    guard status >= 200 && status < 300 else {
+        return false
+    }
+    // POST is safelisted. Only the JSON content type needs permission.
+    let fields = ExtractHeader(headers, b"access-control-allow-headers") ?? b""
+    let methods = ExtractHeader(headers, b"access-control-allow-methods")
+    return allowsToken(fields, b"content-type") && (methods.is_none() || allowsToken(methods.val, b"POST"))
+}

@@ -10,6 +10,12 @@ func publicModules(b: &Browser) uses /proc:exec, /io/stdout:wo {
     let story = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"const res=await fetch('https://hacker-news.firebaseio.com/v0/item/2.json');const story=await res.json();export default {status:res.status,title:story.title}\"}}\n")
     assert(str.contains(story, "A Student's Guide to Startups"))
     println("PASS CORS fetch and top-level await")
+    let lazy = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"const name='clsx';const m=await import(name);export default m.clsx('on','demand')\",\"imports\":{\"clsx\":\"https://cdn.jsdelivr.net/npm/clsx@2.1.1/dist/clsx.mjs\"}}}\n")
+    assert(str.contains(lazy, "\"on demand\""))
+    println("PASS dynamic npm import and top-level await")
+    let country = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"const res=await fetch('https://countries.trevorblades.com/',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({query:'{ country(code: \\\"VN\\\") { name emoji } }'})});const data=await res.json(); export default {status:res.status,country:data.data.country}\"}}\n")
+    assert(str.contains(country, "\"status\":200") && str.contains(country, "\"Vietnam\"") && str.contains(country, "🇻🇳"))
+    println("PASS anonymous OPTIONS and JSON POST returned Vietnam from the Countries GraphQL API")
     let classes = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"imports\":{\"clsx\":\"https://cdn.jsdelivr.net/npm/clsx@2.1.1/dist/clsx.mjs\"},\"code\":\"import cx, {clsx as classes} from 'clsx'; export default cx('browser',classes({agent:true,other:false}))\"}}\n")
     assert(str.contains(classes, "\"browser agent\""))
     println("PASS npm default import")
@@ -42,13 +48,47 @@ func agentSearch(b: &Browser) uses /proc:exec, /io/stdout:wo {
     println("PASS docs.rs filtered lookup, keyboard submission and result navigation")
 }
 
+func wikipedia(b: &Browser) uses /proc:exec, /io/stdout:wo {
+    let controls = ask(b, "{\"name\":\"find_elements\",\"arguments\":{\"role\":\"combobox\"}}\n")
+    let select = reference(controls, "\",\"role\":\"combobox\"", false)
+    var buf: [256]u8
+    let list = format(buf[..], "{{\"name\":\"list_options\",\"arguments\":{{\"ref\":\"e{}\",\"name\":\"Việt\"}}}}\n", select) ?? ""
+    assert(str.contains(ask(b, list), "\"Tiếng Việt\""))
+    var choose: [256]u8
+    let change = format(choose[..], "{{\"name\":\"select_option\",\"arguments\":{{\"ref\":\"e{}\",\"label\":\"Tiếng Việt\"}}}}\n", select) ?? ""
+    let _selected = ask(b, change)
+    assert(str.contains(ask(b, list), "\"label\":\"Tiếng Việt\",\"selected\":true"))
+    let fields = ask(b, "{\"name\":\"find_elements\",\"arguments\":{\"role\":\"textbox\",\"name\":\"Search Wikipedia\"}}\n")
+    let query = reference(fields, "\",\"role\":\"textbox\"", false)
+    let _text = ask(b, format(buf[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"e{}\",\"text\":\"Mèo\"}}}}\n", query) ?? "")
+    let _enter = ask(b, "{\"name\":\"press_key\",\"arguments\":{\"key\":\"Enter\"}}\n")
+    assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "vi.wikipedia.org/wiki/M%C3%A8o"))
+    let first = ask(b, "{\"name\":\"get_a11y_tree\",\"arguments\":{\"limit\":5}}\n")
+    assert(str.contains(first, "\"next_offset\":5"))
+    let second = ask(b, "{\"name\":\"get_a11y_tree\",\"arguments\":{\"offset\":5,\"limit\":5}}\n")
+    assert(str.contains(second, "\"next_offset\":10"))
+    let intro = ask(b, "{\"name\":\"get_page_text\",\"arguments\":{\"limit\":4096}}\n")
+    let key = b"\"next_offset\":"
+    let start = text.Find(intro.bytes(), key)
+    assert(start.is_some())
+    let offset = text.ScanU64(intro.bytes()[start.val + key.len..], 4096u64)
+    assert(offset.ok && offset.val >= 4093)
+    let rest = ask(b, format(buf[..], "{{\"name\":\"get_page_text\",\"arguments\":{{\"offset\":{}}}}}\n", offset.val) ?? "")
+    assert(str.contains(rest, "Felis catus") && str.contains(rest, "Chính sách cookie"))
+    let results = ask(b, "{\"name\":\"find_elements\",\"arguments\":{\"role\":\"heading\",\"name\":\"Phân loại khoa học\"}}\n")
+    let heading = reference(results, "\",\"role\":\"heading\"", false)
+    let view = ask(b, format(buf[..], "{{\"name\":\"scroll_to\",\"arguments\":{{\"ref\":\"e{}\"}}}}\n", heading) ?? "")
+    assert(str.contains(view, "Mèo") && !str.contains(view, "\"y\":0,"))
+    println("PASS Wikipedia search for Mèo in Tiếng Việt, full article through footer, paged accessibility and scroll to heading")
+}
+
 func agents() -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
     let extra = os.argc() - 2
     if extra > 4 || extra % 2 != 0 {
         return 2
     }
-    let urls = ["https://example.com/", "https://docs.rs/", "https://hn.algolia.com/"]
-    let shots = ["modules.png", "agent-docs.png", "agent-search.png"]
+    let urls = ["https://example.com/", "https://docs.rs/", "https://hn.algolia.com/", "https://www.wikipedia.org/"]
+    let shots = ["modules.png", "agent-docs.png", "agent-search.png", "agent-wiki.png"]
     for i in 0..urls.len {
         var args = ["--agent", "--renderer", "gpu", "--window-shot", shots[i], urls[i], "", "", "", "", ""]
         var count = 6usize
@@ -80,8 +120,10 @@ func agents() -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
             assert(str.contains(policy, "\"web_resources\":true") && str.contains(policy, "\"allow_script\":false"))
             if i == 1 {
                 agentSearch(&b)
-            } else {
+            } else if i == 2 {
                 searchHosted(&b)
+            } else {
+                wikipedia(&b)
             }
         }
         finishBrowser(&b, child.val)

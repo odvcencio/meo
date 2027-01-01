@@ -11,8 +11,7 @@ const (
     NODE_DOC: u8 = 0u8
     NODE_ELEM: u8 = 1u8
     NODE_TEXT: u8 = 2u8
-    MAX_ATTRS: usize = 4096
-    MAX_POOL: usize = protocol.DOCUMENT_BYTES
+    MAX_ATTRS: usize = 32768
 )
 
 struct Attr {
@@ -91,6 +90,8 @@ struct DomNode {
     gap: i32,
     flex_row: bool,
     grid_cols: u8,
+    gridKey: u8,
+    gridArea: u8,
     req_w: i32,
     req_h: i32,
     // Interactive state.
@@ -98,6 +99,8 @@ struct DomNode {
     caret: usize,
     focused: bool,
     checked: bool,
+    // Zero follows the initial HTML, -1 explicitly clears the selection.
+    chosen: i32,
     disabled: bool,
     privateInput: bool,
     morphItem: bool,
@@ -123,18 +126,25 @@ struct Document {
     pool_len: usize,
     title_off: u32,
     title_len: u32,
-    nodes: [4096]DomNode,
-    attrs: [4096]Attr,
-    pool: [MAX_POOL]u8,
+    smallNodes: [4096]DomNode,
+    smallAttrs: [4096]Attr,
+    nodes: []mut DomNode,
+    attrs: []mut Attr,
+    smallPool: [491520]u8,
+    pool: []mut u8,
     sheets: [524288]u8,
     sheetBytes: usize,
     styleVersion: usize,
     backgrounds: [32]Backdrop,
     backgroundCount: usize,
+    grids: [64]Grid,
+    gridCount: usize,
+    areaNames: [128]AreaName,
+    areaCount: usize,
 }
 
 func poolAdd(doc: &mut Document, src: []u8, off_out: &mut u32, len_out: &mut u32) -> bool {
-    if doc.pool_len + src.len > MAX_POOL {
+    if doc.pool_len + src.len > doc.pool.len {
         *off_out = 0u32
         * len_out = 0u32
         return false
@@ -148,7 +158,7 @@ func poolAdd(doc: &mut Document, src: []u8, off_out: &mut u32, len_out: &mut u32
 }
 
 func poolAddLower(doc: &mut Document, src: []u8, off_out: &mut u32, len_out: &mut u32) -> bool {
-    if doc.pool_len + src.len > MAX_POOL {
+    if doc.pool_len + src.len > doc.pool.len {
         *off_out = 0u32
         * len_out = 0u32
         return false
@@ -313,10 +323,19 @@ func isTagChar(c: u8) -> bool {
 }
 
 func NewDocument(doc: &mut Document) {
+    if doc.nodes.len == 0 {
+        doc.nodes = doc.smallNodes[..]
+        doc.attrs = doc.smallAttrs[..]
+    }
+    if doc.pool.len == 0 {
+        doc.pool = doc.smallPool[..]
+    }
     doc.usedPixels = 0
     doc.sheetBytes = 0
     doc.styleVersion = 0
     doc.backgroundCount = 0
+    doc.gridCount = 0
+    doc.areaCount = 0
     doc.node_count = 1
     doc.attr_count = 0
     doc.freeAttr = -1
@@ -327,7 +346,7 @@ func NewDocument(doc: &mut Document) {
 }
 
 func appendNode(doc: &mut Document, parent: i32, kind: u8) -> i32 {
-    if doc.node_count >= protocol.MAX_DOM_NODES || parent < 0i32 || (parent as usize) >= doc.node_count {
+    if doc.node_count >= doc.nodes.len || parent < 0i32 || (parent as usize) >= doc.node_count {
         return -1i32
     }
     let idx = doc.node_count as i32
@@ -407,7 +426,7 @@ func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
             // typing n characters consumes n*(n+1)/2 bytes of the pool.
             let off = doc.attrs[a as usize].val_off as usize
             let capacity = doc.attrs[a as usize].valCapacity as usize
-            if val.len <= capacity || (off + capacity == doc.pool_len && val.len <= MAX_POOL - off) {
+            if val.len <= capacity || (off + capacity == doc.pool_len && val.len <= doc.pool.len - off) {
                 let end = text.Put(doc.pool[..], off, val)
                 if end > doc.pool_len {
                     doc.pool_len = end
@@ -447,7 +466,7 @@ func SetAttr(doc: &mut Document, idx: i32, name: []u8, val: []u8) -> bool {
             return true
         }
     }
-    if doc.attr_count >= MAX_ATTRS && free < 0 {
+    if doc.attr_count >= doc.attrs.len && free < 0 {
         return false
     }
     var no: u32
@@ -516,7 +535,7 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
     if first >= 0i32 && first == doc.nodes[idx as usize].last_child && doc.nodes[first as usize].kind == NODE_TEXT {
         return SetNodeText(doc, first, txt)
     }
-    if txt.len > MAX_POOL - doc.pool_len {
+    if txt.len > doc.pool.len - doc.pool_len {
         return false
     }
     // Keep the slot of every surviving node. Retire the old subtree only
@@ -554,30 +573,38 @@ func CollectText(doc: &Document, idx: i32, mut out: []mut u8, at: usize) -> usiz
     return collectLabel(doc, idx, out, at, false)
 }
 
+func appendLabel(mut out: []mut u8, pos: usize, data: []u8) -> usize {
+    if pos >= out.len {
+        return out.len
+    }
+    var len = data.len
+    if len > out.len - pos {
+        len = out.len - pos
+        while len > 0 && (data[len] & 192u8) == 128u8 {
+            len -= 1
+        }
+    }
+    return text.Put(out, pos, data[..len])
+}
+
 func collectLabel(doc: &Document, idx: i32, mut out: []mut u8, at: usize, accessible: bool) -> usize {
     var p = at
     let nd = doc.nodes[idx as usize]
     if accessible && (nd.ariaHidden || (nd.display == DISP_NONE && !nd.clipped)) {
         return p
     }
+    if accessible && (nd.privateInput || text.Equal(NodeTag(doc, idx), b"select") || text.Equal(NodeTag(doc, idx), b"textarea") || editableContent(doc, idx)) {
+        return p
+    }
     if accessible && text.Equal(NodeTag(doc, idx), b"img") {
-        return text.Put(out, p, GetAttr(doc, idx, b"alt") ?? b"")
+        return appendLabel(out, p, GetAttr(doc, idx, b"alt") ?? b"")
     }
     if nd.kind == NODE_TEXT {
         let t = NodeText(doc, idx)
         if nd.spaceBefore && p > 0 && p < out.len && !isWs(out[p - 1]) {
             p = text.Put(out, p, b" ")
         }
-        if p < out.len {
-            let rem = out.len - p
-            let n = if t.len < rem {
-                t.len
-            } else {
-                rem
-            }
-            p = text.Put(out, p, t[0..n])
-        }
-        return p
+        return appendLabel(out, p, t)
     }
     var c = nd.first_child
     while c >= 0i32 {
@@ -804,7 +831,7 @@ func ParseHtml(doc: &mut Document, html: []u8) {
                 if GetAttr(doc, el, b"disabled").is_some() {
                     doc.nodes[el as usize].disabled = true
                 }
-            } else if text.Equal(tag, b"button") && GetAttr(doc, el, b"disabled").is_some() {
+            } else if (text.Equal(tag, b"button") || text.Equal(tag, b"select") || text.Equal(tag, b"option") || text.Equal(tag, b"textarea")) && GetAttr(doc, el, b"disabled").is_some() {
                 doc.nodes[el as usize].disabled = true
             }
             // Raw text elements (<style>, <script>).

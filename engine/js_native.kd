@@ -974,6 +974,8 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                     5i32
                 } else if name == "keyup" {
                     6i32
+                } else if name == "change" {
+                    7i32
                 } else {
                     0i32
                 }

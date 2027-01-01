@@ -3,6 +3,7 @@
 pkg main
 
 import (
+    meo.protocol
     std.http
     std.text
 )
@@ -40,7 +41,7 @@ func reference(tree: str, pattern: str, last: bool) -> usize {
             continue
         }
         let start = i + 9
-        let num = text.ScanU64(data[start..], 4096u64)
+        let num = text.ScanU64(data[start..], protocol.MAX_DOM_NODES as u64)
         if num.ok && data[start + num.consumed..].as_str().starts_with(pattern) {
             id = num.val as usize
             if !last {
@@ -76,9 +77,26 @@ func searchDocs(b: &Browser) uses /proc:exec {
 }
 
 func repository(b: &Browser) uses /proc:exec {
-    let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    var tree = ask(b, "{\"name\":\"get_a11y_tree\",\"arguments\":{\"limit\":128}}\n")
     let skip = reference(tree, "\",\"role\":\"link\",\"name\":\"Skip to content\"", false)
-    assert(str.contains(tree, "README.md") && str.contains(tree, "\"name\":\"Mèo\""))
+    var readme = false
+    var heading = false
+    var offset: u64
+    while !readme || !heading {
+        readme = readme || str.contains(tree, "README.md")
+        heading = heading || str.contains(tree, "\"name\":\"Mèo\"")
+        let key = b"\"next_offset\":"
+        let next = text.Find(tree.bytes(), key)
+        if next.is_none() || (readme && heading) {
+            break
+        }
+        let cursor = text.ScanU64(tree.bytes()[next.val + key.len..], protocol.MAX_AX_NODES as u64)
+        assert(cursor.ok && cursor.val > offset)
+        offset = cursor.val
+        var request: [160]u8
+        tree = ask(b, format(request[..], "{{\"name\":\"get_a11y_tree\",\"arguments\":{{\"offset\":{},\"limit\":128}}}}\n", offset) ?? "")
+    }
+    assert(readme && heading)
     clickRef(b, skip)
     assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "#start-of-content"))
     let skipped = ask(b, "{\"name\":\"get_viewport\"}\n")

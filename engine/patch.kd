@@ -139,12 +139,26 @@ func simpleText(doc: &Document, batch: &PatchBatch) -> bool {
 // arrays. Images, stylesheets, script state and display data stay in place.
 var patchStage: Document
 
-func copyDom(dst: &mut Document, src: &Document) {
+func copyDom(dst: &mut Document, src: &Document) -> bool {
+    if dst.nodes.len == 0 {
+        NewDocument(dst)
+    }
+    guard src.node_count <= dst.nodes.len && src.attr_count <= dst.attrs.len && src.pool_len <= dst.pool.len else {
+        return false
+    }
     dst.node_count = src.node_count
     dst.attr_count = src.attr_count
     dst.freeAttr = src.freeAttr
     dst.pool_len = src.pool_len
     dst.styleVersion = src.styleVersion
+    dst.gridCount = src.gridCount
+    dst.areaCount = src.areaCount
+    for i in 0..src.gridCount {
+        dst.grids[i] = src.grids[i]
+    }
+    for i in 0..src.areaCount {
+        dst.areaNames[i] = src.areaNames[i]
+    }
     for i in 0..src.node_count {
         dst.nodes[i] = src.nodes[i]
     }
@@ -152,6 +166,7 @@ func copyDom(dst: &mut Document, src: &Document) {
         dst.attrs[i] = src.attrs[i]
     }
     let _size = text.Put(dst.pool[..], 0, src.pool[..src.pool_len])
+    return true
 }
 
 func applyKdb(st: &mut ScriptState, doc: &mut Document, frame: []u8) -> bool {
@@ -188,7 +203,9 @@ func commitBatch(st: &mut ScriptState, doc: &mut Document, frame: []u8, batch: &
         }
         return true
     }
-    copyDom(&mut patchStage, doc)
+    guard copyDom(&mut patchStage, doc) else {
+        return false
+    }
     for i in 0..batch.count {
         let idx = batch.targets[i]
         let op = &batch.ops[i]
@@ -199,7 +216,9 @@ func commitBatch(st: &mut ScriptState, doc: &mut Document, frame: []u8, batch: &
             return false
         }
     }
-    copyDom(doc, &patchStage)
+    guard copyDom(doc, &patchStage) else {
+        return false
+    }
     // Listeners can observe the whole committed state. Invalid frames
     // cannot leak a signal or leave a partial DOM mutation.
     for i in 0..batch.count {

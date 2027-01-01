@@ -115,6 +115,8 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             }
             if protocol.scriptResource(transport.resource) {
                 policy.max_body_bytes = protocol.SCRIPT_BYTES
+            } else if transport.resource == 0 || transport.resource == protocol.PAGE_POST {
+                policy.max_body_bytes = protocol.DOCUMENT_BYTES
             }
             let maxBody = if protocol.scriptResource(transport.resource) {
                 protocol.SCRIPT_BYTES

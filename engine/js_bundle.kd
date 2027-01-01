@@ -112,6 +112,11 @@ func compileBody(vm: &mut Runtime, index: usize) -> bool {
     if node.c == 0 {
         return true
     }
+    let previous = vm.sourceId
+    vm.sourceId = node.sourceId
+    defer {
+        vm.sourceId = previous
+    }
     let oldBytes = vm.used
     let oldCode = vm.compiled
     var p = JsParser.{ src: rawValue(vm, node.token), base: node.token.n as usize + 1 }

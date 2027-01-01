@@ -186,6 +186,23 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     if key == "type" && text.Equal(NodeTag(doc, idx), b"input") {
         return jsString(vm, GetAttr(doc, idx, b"type") ?? b"text")
     }
+    if (key == "value" || key == "selectedIndex" || key == "options" || key == "length") && selectControl(doc, idx) {
+        return selectProperty(vm, doc, idx, key)
+    }
+    if (key == "value" || key == "selected" || key == "text" || key == "label") && text.Equal(NodeTag(doc, idx), b"option") {
+        if key == "value" {
+            return jsString(vm, optionValue(doc, idx))
+        }
+        if key == "selected" {
+            let owner = optionOwner(doc, idx)
+            return boolean(owner > 0 && currentOption(doc, owner) == idx)
+        }
+        return jsString(vm, if key == "label" {
+            optionLabel(doc, idx)
+        } else {
+            optionText(doc, idx)
+        })
+    }
     if key == "checked" {
         return boolean(node.checked)
     }
@@ -210,7 +227,7 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
 }
 
 func attrWritable(name: str) -> bool {
-    return name == "v-cloak" || name == "alt" || name == "width" || name == "height" || name == "lang" || name == "dir" || name == "for" || name == "autocomplete" || name == "spellcheck" || name == "role" || name == "tabindex" || name == "tabIndex" || name == "type" || name == "rel" || name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
+    return name == "v-cloak" || name == "alt" || name == "width" || name == "height" || name == "lang" || name == "dir" || name == "for" || name == "autocomplete" || name == "spellcheck" || name == "role" || name == "tabindex" || name == "tabIndex" || name == "type" || name == "rel" || name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "selected" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
 }
 
 func changeAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove: bool) -> bool {
@@ -417,7 +434,7 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         return
     }
     let name = jsText(vm, key).as_str()
-    if obj.kind == JElement && (name == "onclick" || name == "oninput") && value.kind == JFunction {
+    if obj.kind == JElement && (name == "onclick" || name == "oninput" || name == "onchange") && value.kind == JFunction {
         if vm.listenerCount == vm.listeners.len {
             vm.failed = true
             return
@@ -479,7 +496,40 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         ok = patchMarkup(doc, obj.n, val)
     } else if name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
         ok = SetNodeText(doc, obj.n, val)
+    } else if name == "value" && selectControl(doc, obj.n) {
+        doc.nodes[obj.n as usize].chosen = matchOption(doc, obj.n, val, true)
+        return
+    } else if name == "selectedIndex" && value.kind == JNumber && selectControl(doc, obj.n) {
+        var item = nextOption(doc, obj.n, 0)
+        var i: i32
+        while i < value.n && item > 0 {
+            i += 1
+            item = nextOption(doc, obj.n, item)
+        }
+        doc.nodes[obj.n as usize].chosen = if value.n < 0 {
+            -1i32
+        } else {
+            item
+        }
+        return
+    } else if name == "selected" && text.Equal(NodeTag(doc, obj.n), b"option") {
+        let owner = optionOwner(doc, obj.n)
+        if owner > 0 {
+            if truth(value) {
+                doc.nodes[owner as usize].chosen = obj.n
+            } else if currentOption(doc, owner) == obj.n {
+                doc.nodes[owner as usize].chosen = -1
+            }
+            return
+        }
+        ok = changeAttr(doc, obj.n, name, b"", !truth(value))
     } else if name == "hidden" || name == "checked" || name == "disabled" {
+        if name == "checked" && truth(value) && toggleKind(doc, obj.n) == Radio {
+            let peer = radioPeer(doc, obj.n)
+            if peer > 0 {
+                doc.nodes[peer as usize].checked = false
+            }
+        }
         ok = changeAttr(doc, obj.n, name, b"", !truth(value))
     } else {
         ok = changeScriptAttr(doc, obj.n, if name == "className" {

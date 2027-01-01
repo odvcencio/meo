@@ -74,7 +74,7 @@ func ipcCall(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8, mut out:
 var bulkFrame: [protocol.SCRIPT_FRAME]u8
 
 func sendIpc(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8) -> bool uses /proc:exec {
-    let limit = if op == protocol.OP_RESOURCE || op == protocol.OP_NET_DECODE {
+    let limit = if op == protocol.OP_LOAD_DOC || op == protocol.OP_RESOURCE || op == protocol.OP_NET_DECODE {
         protocol.SCRIPT_FRAME
     } else {
         MAX_IPC

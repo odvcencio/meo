@@ -63,6 +63,24 @@ func clampScroll(y: i32, height: i32, vh: i32) -> i32 {
 
 var doc: engine.Document
 
+// The renderer owns the larger document and JS tables. Library users
+// and isolated tests still have the smaller inline arenas by default.
+var documentPool: [protocol.DOCUMENT_BYTES]u8
+
+var domNodes: [protocol.MAX_DOM_NODES]engine.DomNode
+
+var attributes: [engine.MAX_ATTRS]engine.Attr
+
+var domProperties: [protocol.MAX_DOM_NODES]usize
+
+var inlineHandlers: [protocol.MAX_DOM_NODES * 2]usize
+
+var axNodes: [protocol.MAX_AX_NODES]protocol.AXNode
+
+var axStrings: [1048576]u8
+
+var markdown: [protocol.DOCUMENT_BYTES + 262144]u8
+
 var rx: [protocol.SCRIPT_FRAME]u8
 
 var strings: [16777216]u8
@@ -100,6 +118,11 @@ var runtimeSize: usize
 var load: engine.PageLoad
 
 func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
+    doc.pool = documentPool[..]
+    doc.nodes = domNodes[..]
+    doc.attrs = attributes[..]
+    script.vm.expandos = domProperties[..]
+    script.vm.inlineCode = inlineHandlers[..]
     // Optional inherited memfd shared memory on FD 3 for zero-copy DisplayList export.
     var shm = cell.ShmAttach(3, 262144)
     let hasShm = shm.err == 0
@@ -110,6 +133,8 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     }
     engine.NewDocument(&mut doc)
     var ax: engine.AXGraph
+    ax.nodes = axNodes[..]
+    ax.pool = axStrings[..]
     resetScript()
     var builtin = false
     var vw: i32 = 960i32
@@ -234,6 +259,10 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 }
                 load.web = web
                 load.viewport = vw
+                if pay.len - start > protocol.DOCUMENT_BYTES {
+                    sendResp(protocol.OP_RESP_ERR, b"document too large")
+                    continue
+                }
                 engine.ParseHtml(&mut doc, pay[start..])
                 if hdr.flags == 1 || hdr.flags == 2 || hdr.flags == 3 || hdr.flags == 4 {
                     let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
@@ -276,22 +305,42 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_SCROLL && pay.len == 4 {
-            ps.scroll = clampScroll(protocol.GetI32Le(pay, 0), height, vh)
+            var y = protocol.GetI32Le(pay, 0)
+            if hdr.flags == 1 {
+                let node = engine.FindDomByRef(&ax, protocol.GetU32Le(pay, 0))
+                if node <= 0 || node as usize >= visible.node_count {
+                    sendResp(protocol.OP_RESP_ERR, b"element unavailable")
+                    continue
+                }
+                y = visible.nodes[node as usize].ly - 16
+            }
+            ps.scroll = clampScroll(y, height, vh)
             sendResp(protocol.OP_RESP_OK, b"")
             continue
         }
         if hdr.op == protocol.OP_PAGE_INFO {
             let title: []u8 = doc.pool[doc.title_off as usize..(doc.title_off + doc.title_len) as usize]
+            let count = if ax.count > protocol.LENS_NODES {
+                protocol.LENS_NODES
+            } else {
+                ax.count
+            }
             let n = protocol.EncodeLens(height, ps.scroll, if title.len <= 1024 {
                 title
             } else {
                 b""
-            }, ax.nodes[..ax.count], ax.pool[..ax.pool_len], tx[..])
+            }, ax.nodes[..count], ax.pool[..ax.pool_len], tx[..])
             sendResp(protocol.OP_RESP_OK, tx[..n])
             continue
         }
         if hdr.op == protocol.OP_QUERY_A11Y {
-            if hdr.flags == 2 {
+            if hdr.flags == 4 {
+                let n = engine.accessiblePage(&ax, pay, tx[..])
+                sendResp(protocol.OP_RESP_OK, tx[..n])
+            } else if hdr.flags == 3 {
+                let n = engine.listOptions(visible, &ax, pay, tx[..])
+                sendResp(protocol.OP_RESP_OK, tx[..n])
+            } else if hdr.flags == 2 {
                 let n = engine.findElements(&ax, pay, tx[..])
                 sendResp(protocol.OP_RESP_OK, tx[..n])
             } else if hdr.flags == 1u8 {
@@ -304,7 +353,13 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_QUERY_MARKDOWN {
-            let n = engine.ExtractMarkdown(visible, tx[..])
+            var n: usize
+            if hdr.flags == 4 {
+                let size = engine.ExtractMarkdown(visible, markdown[..])
+                n = engine.textPage(markdown[..size], pay, tx[..])
+            } else {
+                n = engine.ExtractMarkdown(visible, tx[..])
+            }
             sendResp(protocol.OP_RESP_OK, tx[0..n])
             continue
         }
@@ -340,7 +395,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             sendResp(protocol.OP_RESP_OK, script.console_buf[0..script.console_len])
             continue
         }
-        if hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE || hdr.op == protocol.OP_POINTER || hdr.op == protocol.OP_KEY {
+        if hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE || hdr.op == protocol.OP_ACT_SELECT || hdr.op == protocol.OP_POINTER || hdr.op == protocol.OP_KEY {
             var target = -1i32
             var activate = true
             if hdr.op == protocol.OP_POINTER && pay.len == 8 {
@@ -358,12 +413,26 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                     }
                     activate = false
                 }
-            } else if (hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE) && pay.len >= 4 {
+            } else if (hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE || hdr.op == protocol.OP_ACT_SELECT) && pay.len >= 4 {
                 target = engine.FindDomByRef(&ax, protocol.GetU32Le(pay, 0))
             }
             if target < 0i32 || target as usize >= visible.node_count || visible.nodes[target as usize].disabled {
                 sendResp(protocol.OP_RESP_ERR, b"unavailable control")
                 continue
+            }
+            var selectionChanged = false
+            if hdr.op == protocol.OP_ACT_SELECT {
+                if !engine.selectControl(&doc, target) {
+                    sendResp(protocol.OP_RESP_ERR, b"not a native single select")
+                    continue
+                }
+                let old = engine.currentOption(&doc, target)
+                if !engine.chooseOption(&mut doc, target, pay[4..]) {
+                    sendResp(protocol.OP_RESP_ERR, b"option unavailable")
+                    continue
+                }
+                selectionChanged = old != engine.currentOption(&doc, target)
+                activate = false
             }
             let previous = focused(&doc)
             if !builtin && previous > 0 && previous != target {
@@ -375,7 +444,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                     sendResp(protocol.OP_RESP_ERR, b"unavailable editor control")
                     continue
                 }
-                let n = engine.jsRequest(&mut script, &mut doc, tx[..])
+                let n = engine.scriptRequest(&mut load, &mut script, &mut doc, tx[..])
                 if n > 0 {
                     load.pending = tx[0]
                 } else {
@@ -400,7 +469,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                     ok = builtinClick(&mut doc, target)
                 }
             }
-            if !builtin && (activate || hdr.op == protocol.OP_ACT_TYPE || (hdr.op == protocol.OP_KEY && pay[0] != 9)) {
+            if !builtin && (activate || selectionChanged || hdr.op == protocol.OP_ACT_TYPE || (hdr.op == protocol.OP_KEY && pay[0] != 9)) {
                 ok = engine.Dispatch(&mut script, &mut doc, target, activate) && ok
                 if hdr.op == protocol.OP_KEY && pay[0] == 13 {
                     engine.fieldEvent(&mut script, &mut doc, target, "keyup")
@@ -435,7 +504,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 if activate && !script.vm.prevented && text.Equal(engine.NodeTag(&doc, target), b"a") && href.len > 0 && !href.as_str().starts_with("javascript:") {
                     sendResp(protocol.OP_RESP_OK, href)
                 } else {
-                    let n = engine.jsRequest(&mut script, &mut doc, tx[..])
+                    let n = engine.scriptRequest(&mut load, &mut script, &mut doc, tx[..])
                     if n > 0 {
                         load.pending = tx[0]
                     }
@@ -472,7 +541,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             let ok = engine.runClassic(&mut script, &mut doc, pay)
             rebuild(&mut doc, &mut ax, vw)
             if ok {
-                let n = engine.jsRequest(&mut script, &mut doc, tx[..])
+                let n = engine.scriptRequest(&mut load, &mut script, &mut doc, tx[..])
                 if n > 0 {
                     load.pending = tx[0]
                 }

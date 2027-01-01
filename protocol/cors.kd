@@ -26,19 +26,23 @@ func corsAllowed(source: []u8, target: []u8, page: []u8, url: []u8) -> bool {
 }
 
 // The supervisor supplies the Origin. No free-form header names or
-// values cross the cell boundary. Only two simple POST types and GET.
+// values cross the cell boundary. JSON POST requires a preflight.
 func corsFields(data: []u8, offset: &mut usize) -> ?[]u8 {
     let origin = ReadField(data, 0, offset)
     if origin.is_none() || !corsOrigin(origin.val) || *offset >= data.len {
         return none
     }
     // Bit 2 requests application/json. The lower bits select GET,
-    // form POST or text POST. No other flags are accepted.
+    // form, text or JSON POST. No other flags are accepted.
     let mode = data[*offset] & 3u8
-    if data[*offset] > 6 || mode > 2 || data.len - *offset > 2049 || (mode == 0 && data.len - *offset != 1) {
+    if data[*offset] > 7 || data.len - *offset > 2049 || (mode == 0 && data.len - *offset != 1) {
         return none
     }
     return origin
+}
+
+func needsPreflight(mode: u8) -> bool {
+    return mode == 3 || mode == 7
 }
 
 func corsResource(kind: u8) -> bool {

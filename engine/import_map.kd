@@ -117,6 +117,8 @@ func moduleResult(load: &mut PageLoad, vm: &mut Runtime) -> ?[]u8 {
     }
     defer {
         vm.scopes[id] = 0
+        vm.metadata[id] = Value.{  }
+        vm.namespaces[id] = Value.{  }
         vm.exported[id] = 0
     }
     if !load.modules[id - 1].done || load.modules[id - 1].failed || vm.scopes[id] == 0 {

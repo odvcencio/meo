@@ -25,10 +25,10 @@ const (
     FORM_BYTES: usize = 8192
     FORM_REQUEST: usize = 10246
     FORM_BOUNDARY = "----MeoFormBoundary7ca802f1df"
-    // Leave room for the base URL, response fields and framing in 512 KiB IPC.
-    DOCUMENT_BYTES: usize = 491520
-    // Only external scripts may use the larger data path. Reserve space
-    // for HTTP headers and chunk framing, plus the message envelope.
+    // Documents and scripts share the bulk transport. The largest
+    // document still leaves room for the page URL and both storage maps.
+    DOCUMENT_BYTES: usize = 4194304
+    // Reserve space for HTTP headers, chunk framing and the message envelope.
     SCRIPT_BYTES: usize = 6291456
     SCRIPT_WIRE: usize = SCRIPT_BYTES + 65536
     SCRIPT_FRAME: usize = SCRIPT_WIRE + 4096

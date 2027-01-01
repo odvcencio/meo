@@ -1,0 +1,85 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+// Return the continuation offset first. Zero means the reader reached
+// the end. No cursor lives in the renderer or survives a navigation.
+func textPage(markdown: []u8, query: []u8, mut out: []mut u8) -> usize {
+    guard query.len == 8 && out.len >= 8 else {
+        return 0
+    }
+    let start = protocol.GetU32Le(query, 0) as usize
+    let limit = protocol.GetU32Le(query, 4) as usize
+    guard start <= markdown.len && limit >= 4 && limit <= protocol.READ_PAGE_BYTES else {
+        return 0
+    }
+    if start < markdown.len && (markdown[start] & 192u8) == 128u8 {
+        return 0
+    }
+    var end = start
+    var escaped: usize
+    while end < markdown.len && end - start < limit && end - start < out.len - 4 {
+        let ch = markdown[end]
+        escaped += if ch < 32 {
+            6usize
+        } else if ch == 34 || ch == 92 {
+            2usize
+        } else {
+            1usize
+        }
+        if escaped > protocol.READ_PAGE_BYTES {
+            break
+        }
+        end += 1
+    }
+    while end > start && end < markdown.len && (markdown[end] & 192u8) == 128u8 {
+        end -= 1
+    }
+    if end == start && end < markdown.len {
+        return 0
+    }
+    protocol.PutU32Le(out, 0, if end < markdown.len {
+        end as u32
+    } else {
+        0u32
+    })
+    return text.Put(out, 4, markdown[start..end])
+}
+
+// Bound the JSON size before serialization so a long URL or label can
+// never cut an object in half. Element references are document-relative.
+func accessiblePage(g: &AXGraph, query: []u8, mut out: []mut u8) -> usize {
+    guard query.len == 8 && out.len >= 6 else {
+        return 0
+    }
+    let start = protocol.GetU32Le(query, 0) as usize
+    let limit = protocol.GetU32Le(query, 4) as usize
+    guard start <= g.count && limit > 0 && limit <= protocol.MAX_AX_NODES else {
+        return 0
+    }
+    let stop = if g.count - start > limit {
+        start + limit
+    } else {
+        g.count
+    }
+    let bytes = if out.len > protocol.READ_PAGE_BYTES {
+        protocol.READ_PAGE_BYTES
+    } else {
+        out.len
+    }
+    var count: usize
+    let n = protocol.FormatAXPage(g.nodes[start..stop], g.pool[..g.pool_len], out[4..bytes], &mut count)
+    if count == 0 && start < stop {
+        return 0
+    }
+    let end = start + count
+    protocol.PutU32Le(out, 0, if end < g.count {
+        end as u32
+    } else {
+        0u32
+    })
+    return 4 + n
+}

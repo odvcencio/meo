@@ -8,10 +8,12 @@ const (
     MEO_MAGIC: str = "MEO1"
     MEO_HEADER_LEN: usize = 8
     MAX_FRAME_BYTES: usize = 8388608
-    MAX_DOM_NODES: usize = 4096
+    MAX_DOM_NODES: usize = 16384
     MAX_DOM_DEPTH: usize = 128
     MAX_DISPLAY_CMDS: usize = 8192
-    MAX_AX_NODES: usize = 1024
+    MAX_AX_NODES: usize = 8192
+    LENS_NODES: usize = 1024
+    READ_PAGE_BYTES: usize = 122880
     MAX_SCRIPT_STEPS: usize = 150000
     MAX_BODY_BYTES: usize = 1048576
     MAX_REDIRECTS: usize = 5
@@ -42,6 +44,7 @@ const (
     OP_PREVIEW_RUNTIME: u8 = 28
     OP_MODULE_RESULT: u8 = 29
     OP_ACT_KEY: u8 = 30
+    OP_ACT_SELECT: u8 = 31
     OP_FRAGMENT: u8 = 25u8
     OP_RESP_OK: u8 = 128u8
     OP_RESP_ERR: u8 = 129u8

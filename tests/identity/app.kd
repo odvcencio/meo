@@ -14,7 +14,8 @@ const page = """
 <img src="assets/dawn.png" alt="Sunrise over the bay" width="480">
 <h1 id="title">Loading</h1>
 <div id="stops"></div>
-<input id="name" placeholder="Your name">
+<form action="/ticket" method="post" data-shimu-managed><input id="name" name="guest" placeholder="Your name">
+<input type="hidden" name="private" value="private-canary"><button>Issue ticket</button></form>
 <button id="join">Join trip</button>
 <p id="status">Waiting</p>
 <div id="options"><div id="kayaks"></div><div id="meals"></div><img src="orchid.jpg" width="32" alt="Orchid"><img src="mint.webp" width="32" alt="Mint"><img src="gold.webp" width="32" alt="Gold"></div>
@@ -123,6 +124,32 @@ func sunrise() -> []u8 {
 }
 
 func response(index: usize, request: []u8, mut out: []mut u8) -> usize {
+    if index == 18 || index == 19 {
+        var body = b"<form method=post action='/save'><input name='q' value='A+B'><button>Submit</button></form>"
+        if index == 18 {
+            assert(request.as_str().starts_with("GET /form HTTP/1.1\r\n"))
+        } else {
+            assert(request.as_str().starts_with("POST /save HTTP/1.1\r\n"))
+            assert(str.contains(request.as_str(), "Content-Type: application/x-www-form-urlencoded\r\n"))
+            assert(str.contains(request.as_str(), "\r\n\r\nq=A%2BB"))
+            body = b"<p>Submission accepted</p>"
+        }
+        let header = format(out, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", body.len) ?? ""
+        return text.Put(out, header.len, body)
+    }
+    if index == 17 {
+        assert(request.as_str().starts_with("POST /ticket HTTP/1.1\r\n"))
+        assert(str.contains(request.as_str(), "Content-Type: multipart/form-data; boundary="))
+        assert(str.contains(request.as_str(), "Origin: https://localhost:"))
+        assert(str.contains(request.as_str(), "name=\"guest\"\r\n\r\nMinh\r\n"))
+        assert(!str.contains(request.as_str(), "private"))
+        var b: [512]u8
+        var w: kdb.Writer
+        assert(w.Init(b[..]) && w.Html(42, b"<strong>Ticket issued</strong><script>discard-this</script><img src='/bad'>"))
+        let len = w.Finish()
+        let header = format(out, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.shimu.kdb1\r\nContent-Length: {}\r\n\r\n", len) ?? ""
+        return text.Put(out, header.len, b[..len])
+    }
     if index >= 13 {
         return boardResponse(index, request, out)
     }
@@ -197,6 +224,8 @@ func readTree(reader: i32) -> usize uses /proc:exec {
 func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
     let n = readTree(reader)
     let field = control(output[..n], "\",\"role\":\"textbox\",\"name\":\"Your name\"")
+    let ticket = control(output[..n], "\",\"role\":\"button\",\"name\":\"Issue ticket\"")
+    assert(ticket.len > 1)
     let button = control(output[..n], "\",\"role\":\"button\",\"name\":\"Join trip\"")
     let kayaks = control(output[..n], "\",\"role\":\"button\",\"name\":\"Kayaks 0\"")
     let meals = control(output[..n], "\",\"role\":\"button\",\"name\":\"Meals 0\"")
@@ -210,6 +239,7 @@ func interact(reader: i32, writer: i32) -> usize uses /proc:exec {
     var buffer: [512]u8
     let commands = format(buffer[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"{}\",\"text\":\"Minh\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}\n{{\"name\":\"get_page_text\"}}\n{{\"name\":\"get_policy\"}}\n", field, button) ?? ""
     assert(commands.len > 0 && proc.cell_pipe_write(writer, commands.bytes()).err == 0)
+    clickAndRead(writer, ticket)
     return n
 }
 

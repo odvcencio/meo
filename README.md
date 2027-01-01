@@ -126,7 +126,7 @@ The default policy lets agents inspect the page and call `navigate`. Use `--allo
 
 ## Load styles, images and scripts
 
-Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. The network worker requires a 200 response with the matching media type and no content compression. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 1 MiB of response bodies. Mèo stops starting requests after 15 seconds.
+Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. Each request must match the page's scheme, host and port and pass the navigation policy. Mèo accepts identity and gzip responses and limits decoded documents to 480 KiB. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 1 MiB of response bodies. Mèo stops starting requests after 15 seconds.
 
 - Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries.
 - Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations, axis-aligned scaling and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
@@ -154,6 +154,12 @@ Submit same-origin GET search forms with Enter or a submit button. Mèo includes
 
 The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Promise chains support `then`, `catch` and `Promise.all`. Microtasks run before the next request. The supervisor processes requests serially, including `setTimeout` delays of 0–100 ms. The browser waits for this work before completing the action.
 
+### Submit a form
+
+Click Submit or press Enter in a text field. A same-origin POST can send up to 8 KiB of public form data. Mèo supports named text and search inputs, single selects and the clicked submitter. It omits password, hidden and disabled inputs, and does not upload files. Ordinary POST forms use URL encoding by default and can specify `enctype="multipart/form-data"`. Mèo displays a successful HTML reply. It refuses POST redirects and never resends a body on reload.
+
+For agents, `--allow-mutate` alone does not authorize POST. To test an app you control, add `--allow-post-origin https://app.example.org` with the exact HTTPS origin, including a nonstandard port if needed. This grants permission to submit forms on that origin. Use a test account.
+
 ### Run a reactive Shimu app
 
 Start the [departures server](examples/departures/main.kd) from the repository root. In a second terminal, open the board in your local Linux build.
@@ -174,7 +180,7 @@ Use a managed form to update the page without a script.
 </form>
 ```
 
-Mèo requests the same-origin action URL as written. It sends no form fields. Set `method="get"` explicitly. Managed POSTs are unsupported. The form exposes `data-shimu-form-state` as `pending`, `success` or `error`, with `aria-busy` during the request. For versioned responses Mèo ignores revisions at or below the last one applied to that form.
+Managed GETs request the same-origin action URL as written and send no form fields. Set `method="post"` or omit the method for a managed POST. It sends multipart form data by default. Set `enctype="application/x-www-form-urlencoded"` for URL encoding. Both methods expect a KDB1 response. The form exposes `data-shimu-form-state` as `pending`, `success` or `error`, with `aria-busy` during the request. For versioned responses Mèo ignores revisions at or below the last one applied to that form.
 
 ### Send KDB1 frames
 
@@ -199,7 +205,7 @@ Mèo implements the ten operations in Shimu v0.11.0 within the renderer’s DOM 
 | Operation | Effect |
 | --- | --- |
 | `TEXT`, `APPEND_TEXT` | Replace the contents or append a text node. |
-| `HTML` | Display markup literally, following Shimu’s default behavior without a sanitizer. |
+| `HTML` | Rebuild up to 8 KiB of markup using [allowed formatting, list and table elements](engine/fragment.kd). Mèo keeps link text and drops links, scripts, styles, event handlers, controls and resource loads. |
 | `ATTR`, `PROP` | Update public attributes and properties such as `title`, `value` and `disabled`. Use attribute flag 1 with an empty value to remove an attribute. |
 | `CLASS`, `STYLE` | Add, remove or toggle one class, or set or clear one supported inline declaration. |
 | `REMOVE` | Detach an element. |
@@ -307,7 +313,7 @@ The runner checks terminal output, permission defaults, script evaluation and th
 
 A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
-The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates 11 HTTPS requests during startup and two more when the user joins a trip. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independent component counters, the new party size, filtered availability and a Shimu receipt. A second session loads the departures board over mutual TLS and submits three managed forms. The runner checks the computed totals, retained note and three painted rows in `departures.png`. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates 11 HTTPS requests during startup and two more when the user joins a trip. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independent component counters, the new party size, filtered availability and a Shimu receipt. It submits a multipart POST and checks the sanitized reply. Separate sessions verify that an agent can submit an ordinary URL-encoded POST only with explicit permission for that origin. A second session loads the departures board over mutual TLS and submits three managed forms. The runner checks the computed totals, retained note and three painted rows in `departures.png`. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
 
 ### Verify a physical Linux console
 
@@ -321,17 +327,21 @@ Follow the instructions in the bottom bar within 90 seconds. Move the pointer, c
 
 ### Test live HTTPS browsing
 
-Run this optional check in the extracted test directory. It contacts four public sites. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
+Run these optional checks in the extracted test directory. Together they contact six public sites. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
 
 ```sh
+./e2e --browse
 ./e2e --web
 ```
 
 ```powershell
+.\e2e.exe --browse --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
 
-The shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one. It collapses and reopens a [comment thread](https://news.ycombinator.com/item?id=1) with the site's own script. It opens [SQLite](https://www.sqlite.org/index.html), clicks Search, types `json` after the page timer moves focus, closes and reopens the search box, then submits the form and checks the results.
+The `--browse` check searches [docs.rs](https://docs.rs/) for `serde`, follows the result and verifies the documentation. It then opens [Mèo on GitHub](https://github.com/odvcencio/meo), clicks **Skip to content** and jumps to the README heading. It saves `serde.png` and `github.png` and prints `MEO_BROWSE_OK`.
+
+With `--web`, the shipping browser opens [Go documentation](https://go.dev/doc/) through MCP. The test checks the Markdown and accessibility tree, then verifies that the host allowlist blocks a second site and the original tab stays active. In a separate session, an input cell types the address of [IANA](https://www.iana.org/), clicks **Root Zone Management**, opens Reader, scrolls the page and goes back. It opens [Hacker News](https://news.ycombinator.com/) in another tab, switches tabs and closes the second one. It collapses and reopens a [comment thread](https://news.ycombinator.com/item?id=1) with the site's own script. It opens [SQLite](https://www.sqlite.org/index.html), clicks Search, types `json` after the page timer moves focus, closes and reopens the search box, then submits the form and checks the results.
 
 A successful run prints `MEO_WEB_OK` and writes `docs.png`, `iana.png`, `root.png`, `news.png`, `thread.png`, `collapsed.png`, `search.png` and `results.png`. It checks URLs, page content, visible headline links and the header and text pixels in the Go and Hacker News captures. Site changes or network failures can fail this test. Run `e2e` without arguments for the offline checks.
 

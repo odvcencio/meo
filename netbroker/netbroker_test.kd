@@ -60,7 +60,7 @@ test "only successful responses with matching media types can become subresource
     assert(accepts(protocol.SCRIPT, js) && !accepts(protocol.STYLE, js))
     assert(!accepts(protocol.IMAGE, b"HTTP/1.1 302 Found\r\nContent-Type: image/png\r\nLocation: /other\r\n\r\n"))
     assert(!accepts(protocol.SCRIPT, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"))
-    assert(!accepts(protocol.JSON_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n"))
+    assert(accepts(protocol.JSON_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n"))
     assert(accepts(protocol.JS_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n\r\n"))
     assert(accepts(protocol.JS_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n"))
     assert(!accepts(protocol.JS_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"))
@@ -68,10 +68,32 @@ test "only successful responses with matching media types can become subresource
     assert(accepts(protocol.JS_DATA, patch) && !accepts(protocol.SCRIPT, patch) && !accepts(protocol.JSON_DATA, patch))
     assert(accepts(protocol.JS_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.shimu.kdb1\r\n\r\n"))
     assert(accepts(protocol.KDB_DATA, patch))
+    assert(accepts(protocol.KDB_POST, patch) && !accepts(protocol.PAGE_POST, patch))
+    assert(accepts(protocol.PAGE_POST, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"))
+    assert(!accepts(protocol.PAGE_POST, b"HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Type: text/html\r\n\r\n"))
     assert(accepts(protocol.KDB_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.shimu.kdb1\r\n\r\n"))
     assert(!accepts(protocol.KDB_DATA, js))
     assert(!accepts(protocol.KDB_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"))
     assert(!accepts(protocol.KDB_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"))
     assert(!accepts(protocol.JS_DATA, js))
     assert(!accepts(protocol.STYLE, b"HTTP/1.1 200 OK\r\n\r\n"))
+}
+
+test "decode gzip after HTTP framing and enforce the expanded budget" {
+    let data: [25]u8 = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16, 54, 5, 0, 0, 0]
+    var out: [8]u8
+    var raw: [200]u8
+    let heads = ["Content-Length: 25\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n19\r\n", "\r\n"]
+    for i in 0..heads.len {
+        var n = text.Put(raw[..], 0, b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n")
+        n = text.Put(raw[..], n, heads[i].bytes())
+        n = text.Put(raw[..], n, data[..])
+        if i == 1 {
+            n = text.Put(raw[..], n, b"\r\n0\r\n\r\n")
+        }
+        let reply = DecodeLocalResponse(raw[..n], true, out[..])
+        assert(reply.is_some() && reply.val.as_str() == "hello")
+        assert(DecodeLocalResponse(raw[..n], true, out[..4]).is_none())
+        assert(DecodeLocalResponse(raw[..n - 3], true, out[..]).is_none())
+    }
 }

@@ -13,7 +13,7 @@ var localRoots: [524272]u8
 
 var localSize: usize
 
-func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlParts, resource: u8, mut out: []mut u8) -> ?[]u8 uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /factotum:ctl {
+func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlParts, resource: u8, form: []u8, mut out: []mut u8) -> ?[]u8 uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /factotum:ctl {
     guard localSize != 0 && publicSize != 0 else {
         return none
     }
@@ -37,8 +37,8 @@ func localLogin(broker: &mut cell.CellHandle, url: []u8, parts: &protocol.UrlPar
     guard n != 0 && tls.ConnectMtlsComplete(&mut conn, socket.val, signature[..n], 6000).err == 0 && tls.IsOpen(&conn) else {
         return none
     }
-    var request: [4096]u8
-    let size = protocol.ResourceRequest(url, parts, resource, request[..])
+    var request: [4096 + protocol.FORM_BYTES + 1]u8
+    let size = protocol.HttpRequest(url, parts, resource, form, request[..])
     guard size > 0 && tls.Write(&mut conn, socket.val, request[..size]).err == 0 else {
         return none
     }

@@ -174,3 +174,20 @@ test "Vietnamese tone marks use the same metric slots in the renderer and superv
     }
     assert(fontColumn(0x1ea1u32) < FONT_COLUMNS && fontColumn(0x1f600u32) == FONT_COLUMNS)
 }
+
+test "POST framing keeps the body separate from the URL and rejects invalid encodings" {
+    let url = b"https://example.org:9443/order?day=3#details"
+    var parts: UrlParts
+    assert(ParseUrl(url, &mut parts))
+    var buf: [8192]u8
+    var data: [64]u8
+    let end = text.Put(data[..], 1, b"q=A%2BB")
+    let n = HttpRequest(url, &parts, PAGE_POST, data[..end], buf[..])
+    let raw = buf[..n].as_str()
+    assert(raw.starts_with("POST /order?day=3 HTTP/1.1\r\nHost: example.org:9443\r\n"))
+    assert(str.contains(raw, "Origin: https://example.org:9443\r\n"))
+    assert(str.contains(raw, "Content-Length: 7\r\n") && str.contains(raw, "\r\n\r\nq=A%2BB"))
+    assert(HttpRequest(url, &parts, JS_DATA, data[..end], buf[..]) == 0)
+    data[0] = 2
+    assert(HttpRequest(url, &parts, KDB_POST, data[..end], buf[..]) == 0)
+}

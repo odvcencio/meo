@@ -86,7 +86,7 @@ test "a Shimu island can change a target several times and emit a committed sign
     assert(packet.SetClass(b"state", b"active", true))
     assert(packet.Push(kdb.KDB_STYLE, b"state", b"color", b"#123456"))
     assert(packet.Push(kdb.KDB_PROP, b"field", b"value", b"ready"))
-    assert(packet.Push(kdb.KDB_HTML, b"state", b"", b"<i>literal</i>"))
+    assert(packet.Push(kdb.KDB_HTML, b"state", b"", b"<i onclick='bad()' style='color:red'>literal</i><script>bad()</script><img src='/bad'><a href='/bad'> ok</a>"))
     assert(packet.Push(kdb.KDB_APPEND_TEXT, b"state", b"", b"!"))
     assert(packet.Push(kdb.KDB_REMOVE, b"gone", b"", b""))
     assert(packet.Push(kdb.KDB_MORPH_LIST, b"items", b"", b"one\ntwo\nthree"))
@@ -96,10 +96,14 @@ test "a Shimu island can change a target several times and emit a committed sign
     assert(doc.nodes[1].fg == 0x123456 && doc.nodes[1].pad == 4)
     assert((GetAttr(&doc, 1, b"aria-live") ?? b"").as_str() == "polite" && FindById(&doc, b"gone") < 0)
     assert(runClassic(&mut st, &mut doc, b"console.log(document.querySelectorAll('li').length,document.querySelectorAll('i').length);"))
-    assert(str.contains(st.console_buf[..st.console_len].as_str(), "3 0\n"))
+    assert(str.contains(st.console_buf[..st.console_len].as_str(), "3 1\n"))
     var out: [128]u8
     let n = CollectText(&doc, 1, out[..], 0)
-    assert(out[..n].as_str() == "<i>literal</i>!")
+    assert(out[..n].as_str() == "literal ok!")
+    let first = doc.nodes[1].first_child
+    assert(GetAttr(&doc, first, b"onclick").is_none() && GetAttr(&doc, first, b"style").is_none())
+    assert(runClassic(&mut st, &mut doc, b"console.log(document.querySelectorAll('img').length,document.querySelectorAll('script').length,document.querySelectorAll('a').length);"))
+    assert(str.contains(st.console_buf[..st.console_len].as_str(), "0 0 0\n"))
     let nodes = doc.node_count
     assert(!applyKdb(&mut st, &mut doc, packet.Packet()))
     packet.Begin()

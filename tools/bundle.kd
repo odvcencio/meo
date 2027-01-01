@@ -128,8 +128,8 @@ func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
 func bundleFiles(target: str, dir: str, names: []str) -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var out: [128]u8
     let output = format(out[..], "dist/meo-{}.tar", target) ?? ""
-    arena bundle(4194304) {
-        let bytes = bundle.alloc_zeroed(4194304)
+    arena bundle(5242880) {
+        let bytes = bundle.alloc_zeroed(5242880)
         var pos: usize
         for name in names {
             var pathBuf: [128]u8
@@ -144,7 +144,7 @@ func bundleFiles(target: str, dir: str, names: []str) -> i32 uses /fs:rw, /rand:
             let n = entry(bytes[pos..bytes.len], filename, src.val)
             fs.munmap(src.val)
             if n == 0 || pos + n + 1024 > bytes.len {
-                eprintln("bundle exceeds 4 MiB")
+                eprintln("bundle exceeds 5 MiB")
                 return 1
             }
             pos += n

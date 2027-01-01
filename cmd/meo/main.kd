@@ -9,6 +9,8 @@ import (
     std.cell
 )
 
+var postOrigin: str
+
 const (
     MAX_IPC: usize = 524288
     VIEW_W: i32 = 960i32
@@ -67,6 +69,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --mcp-stdio               Read one JSON-RPC request per line")
             println("  --allow-origin HOST       Limit navigation to named hosts (repeatable)")
             println("  --allow-local             Permit local navigation")
+            println("  --allow-post-origin URL   Permit agent form submissions to this HTTPS origin")
             println("  --allow-mutate            Permit agent input, scrolling and tab controls")
             println("  --allow-script            Permit agent script evaluation")
             return 0
@@ -149,6 +152,12 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         } else if a == "--plan9" && i + 1 < os.argc() {
             i += 1
             plan9Addr = os.argv(i)
+        } else if a == "--allow-post-origin" && i + 1 < os.argc() {
+            i += 1
+            postOrigin = os.argv(i)
+            if !protocol.ClientOrigin(postOrigin.bytes(), postOrigin.bytes()) {
+                return 2
+            }
         } else if a == "--allow-mutate" {
             policy.allow_mutate = true
         } else if a == "--allow-script" {

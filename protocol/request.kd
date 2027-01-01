@@ -46,6 +46,20 @@ func GetRequest(url: []u8, parts: &UrlParts, mut req: []mut u8) -> usize {
 }
 
 func ResourceRequest(url: []u8, parts: &UrlParts, kind: u8, mut req: []mut u8) -> usize {
+    return HttpRequest(url, parts, kind, b"", req)
+}
+
+// The first byte of a form selects one of two fixed content types.
+// No renderer-supplied bytes are interpolated into HTTP headers.
+func HttpRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, mut req: []mut u8) -> usize {
+    let post = kind == KDB_POST || kind == PAGE_POST
+    if post {
+        if form.len == 0 || form.len > FORM_BYTES + 1 || form[0] > 1 || req.len < 4096 + form.len {
+            return 0
+        }
+    } else if form.len != 0 {
+        return 0
+    }
     guard url.len <= 2048 && parts.host_len <= 253 && req.len >= 4096 else {
         return 0
     }
@@ -63,7 +77,11 @@ func ResourceRequest(url: []u8, parts: &UrlParts, kind: u8, mut req: []mut u8) -
             break
         }
     }
-    var rp = text.Put(req[..], 0, b"GET ")
+    var rp = text.Put(req[..], 0, if post {
+        b"POST "
+    } else {
+        b"GET "
+    })
     if rawPath.len == 0 {
         rp = text.Put(req[..], rp, b"/")
     } else if rawPath[0] == 63u8 {
@@ -79,12 +97,32 @@ func ResourceRequest(url: []u8, parts: &UrlParts, kind: u8, mut req: []mut u8) -
         rp = formatUint(req[..], rp, parts.port as usize)
     }
     rp = text.Put(req[..], rp, b"\r\nUser-Agent: meo/0.1\r\nAccept: ")
-    if kind == KDB_DATA {
+    if kind == KDB_DATA || kind == KDB_POST {
         rp = text.Put(req[..], rp, b"application/vnd.shimu.kdb1, application/vnd.kuda.kdb, application/octet-stream\r\nX-Requested-With: XMLHttpRequest")
     } else {
         rp = text.Put(req[..], rp, b"text/html,text/plain,*/*")
     }
-    rp = text.Put(req[..], rp, b"\r\nConnection: close\r\n")
+    if post {
+        rp = text.Put(req, rp, b"\r\nOrigin: ")
+        rp = text.Put(req, rp, url[..parts.host_off + parts.host_len])
+        if (encrypted && parts.port != 443u16) || (!encrypted && parts.port != 80u16) {
+            rp = text.Put(req, rp, b":")
+            rp = formatUint(req, rp, parts.port as usize)
+        }
+        rp = text.Put(req, rp, b"\r\nContent-Type: ")
+        if form[0] == 1 {
+            rp = text.Put(req, rp, b"multipart/form-data; boundary=")
+            rp = text.Put(req, rp, FORM_BOUNDARY.bytes())
+        } else {
+            rp = text.Put(req, rp, b"application/x-www-form-urlencoded")
+        }
+        rp = text.Put(req, rp, b"\r\nContent-Length: ")
+        rp = formatUint(req, rp, form.len - 1)
+    }
+    rp = text.Put(req[..], rp, b"\r\nAccept-Encoding: gzip\r\nConnection: close\r\n")
     rp = text.Put(req[..], rp, b"\r\n")
+    if post {
+        return text.Put(req, rp, form[1..])
+    }
     return rp
 }

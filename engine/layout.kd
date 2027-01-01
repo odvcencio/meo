@@ -57,14 +57,34 @@ func span(doc: &Document, cell: i32) -> usize {
     return 1
 }
 
-// Measure a row group once. Give short columns their content width,
-// then share the rest among the columns that still need to wrap.
+// Walk the direct rows of a table across header, body and footer groups.
+// Nested tables own separate column measurements.
+func tableRow(doc: &Document, table: i32, first: i32) -> i32 {
+    var c = first
+    while c > 0 {
+        let tag = NodeTag(doc, c)
+        let item = &doc.nodes[c as usize]
+        if item.display != DISP_NONE && text.Equal(tag, b"tr") {
+            return c
+        }
+        if item.display != DISP_NONE && item.parent == table && item.first_child > 0 && (text.Equal(tag, b"thead") || text.Equal(tag, b"tbody") || text.Equal(tag, b"tfoot")) {
+            c = item.first_child
+            continue
+        }
+        c = item.next_sibling
+        if c < 0 && item.parent != table {
+            c = doc.nodes[item.parent as usize].next_sibling
+        }
+    }
+    return -1
+}
+
 func columns(doc: &mut Document, group: i32, width: i32) {
     var sizes: [32]i32
     var count: usize
     var gap: i32
     for pass in 0..2 {
-        var row = doc.nodes[group as usize].first_child
+        var row = tableRow(doc, group, doc.nodes[group as usize].first_child)
         while row >= 0 {
             let r = &doc.nodes[row as usize]
             if text.Equal(NodeTag(doc, row), b"tr") && r.display == DISP_FLEX && r.flex_row {
@@ -101,7 +121,11 @@ func columns(doc: &mut Document, group: i32, width: i32) {
                     count = pos
                 }
             }
-            row = r.next_sibling
+            var next = r.next_sibling
+            if next < 0 && r.parent != group {
+                next = doc.nodes[r.parent as usize].next_sibling
+            }
+            row = tableRow(doc, group, next)
         }
         if pass == 1 || count < 2 {
             return
@@ -157,6 +181,18 @@ func inlineWidth(doc: &Document, idx: i32) -> i32 {
             content += inlineWidth(doc, c)
         }
         c = child.next_sibling
+    }
+    // Inputs have no text child. Account for their intrinsic width when
+    // dividing a flex row so a growing sibling cannot consume the field.
+    if content == 0 && text.Equal(NodeTag(doc, idx), b"input") {
+        let attr = GetAttr(doc, idx, b"size") ?? b""
+        let size = text.ScanU64(attr, 100u64)
+        let chars = if size.ok && size.val > 0 && size.consumed == attr.len {
+            size.val as i32
+        } else {
+            20i32
+        }
+        content = chars * protocol.Advance(48u32, node.font_scale, node.bold)
     }
     if content == 0 && text.Equal(NodeTag(doc, idx), b"img") {
         content = node.imageWidth
@@ -283,7 +319,7 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
     if innerW < 1 {
         innerW = 1
     }
-    if text.Equal(tag, b"table") || text.Equal(tag, b"thead") || text.Equal(tag, b"tbody") || text.Equal(tag, b"tfoot") {
+    if text.Equal(tag, b"table") {
         columns(doc, idx, innerW)
     }
     if text.Equal(tag, b"img") {
@@ -387,6 +423,10 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         }
     } else if nd.display == DISP_FLEX && nd.flex_row {
         var childCount: i32
+        var reserved: i32
+        var flexible: i32
+        var weight: i32
+        var baseWidth: i32
         var intrinsic = true
         var full: i32
         var fixedWidth: i32
@@ -395,13 +435,23 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
             if doc.nodes[c0 as usize].display != DISP_NONE {
                 childCount += 1i32
                 let item = &doc.nodes[c0 as usize]
-                if !item.intrinsicFlex {
+                let natural = inlineWidth(doc, c0)
+                weight += item.grow
+                if item.grow == 0 {
+                    baseWidth += natural
+                }
+                if item.req_w > 0 {
+                    reserved += item.req_w + item.margin + item.marginRight
+                } else if item.req_w != 0 || natural > 0 || text.Equal(NodeTag(doc, c0), b"input") {
+                    flexible += 1
+                }
+                if !item.intrinsicFlex && item.req_w != 0 {
                     intrinsic = false
                 }
                 if item.req_w == -10000 {
                     full += 1
                 } else if item.columnWidth == 0 {
-                    fixedWidth += inlineWidth(doc, c0)
+                    fixedWidth += natural
                 }
             }
             c0 = doc.nodes[c0 as usize].next_sibling
@@ -419,6 +469,22 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
                     var w = cellW
                     if assigned > 0 {
                         w = assigned
+                    } else if weight > 0 && baseWidth < space && full == 0 {
+                        let grow = doc.nodes[c as usize].grow
+                        w = if grow > 0 {
+                            ((space - baseWidth) as i64 * grow as i64 / weight as i64) as i32
+                        } else {
+                            inlineWidth(doc, c)
+                        }
+                    } else if reserved > 0 && flexible > 0 && space >= reserved + 24 * flexible && full == 0 {
+                        let item = &doc.nodes[c as usize]
+                        if item.req_w > 0 {
+                            w = item.req_w + item.margin + item.marginRight
+                        } else if item.req_w == 0 && inlineWidth(doc, c) == 0 && !text.Equal(NodeTag(doc, c), b"input") {
+                            w = 0
+                        } else {
+                            w = (space - reserved) / flexible
+                        }
                     } else if (intrinsic || childCount == 2) && fixedWidth > 0 && full == 0 && fixedWidth <= space {
                         w = inlineWidth(doc, c) + (space - fixedWidth) / childCount
                     } else if full > 0 && fixedWidth + 16 * full < space {
@@ -538,4 +604,49 @@ func Layout(doc: &mut Document, viewport_w: i32) -> i32 {
         doc.nodes[i].columnWidth = 0
     }
     return layoutNode(doc, 0i32, 0i32, 0i32, viewport_w)
+}
+
+// A fragment refers to the current document. Decode percent escapes
+// without treating a literal plus sign as a form-encoded space.
+func FragmentOffset(doc: &Document, fragment: []u8) -> ?i32 {
+    if fragment.len == 0 {
+        return some(0i32)
+    }
+    var buf: [2048]u8
+    if fragment.len > buf.len {
+        return none
+    }
+    var n: usize
+    var i: usize
+    while i < fragment.len {
+        let ch = fragment[i]
+        if ch == 37 && i + 2 < fragment.len {
+            let hi = hexNibble(fragment[i + 1])
+            let lo = hexNibble(fragment[i + 2])
+            if hi >= 0 && lo >= 0 {
+                buf[n] = (hi * 16 + lo) as u8
+                n += 1
+                i += 3
+                continue
+            }
+        }
+        buf[n] = ch
+        n += 1
+        i += 1
+    }
+    let id = buf[..n]
+    let idx = FindById(doc, id)
+    if idx > 0 {
+        return some(doc.nodes[idx as usize].ly)
+    }
+    for j in 1..doc.node_count {
+        let node = j as i32
+        if text.Equal(NodeTag(doc, node), b"a") && text.Equal(GetAttr(doc, node, b"name") ?? b"", id) && connected(doc, node) {
+            return some(doc.nodes[j].ly)
+        }
+    }
+    if protocol.eqAsciiCI(id, b"top") {
+        return some(0i32)
+    }
+    return none
 }

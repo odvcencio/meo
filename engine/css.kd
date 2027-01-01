@@ -160,8 +160,18 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
                 node.shift = -1
             }
         }
-    } else if protocol.eqAsciiCI(prop, b"flex") {
-        node.intrinsicFlex = text.Equal(val, b"none")
+    } else if protocol.eqAsciiCI(prop, b"flex-grow") || protocol.eqAsciiCI(prop, b"flex") {
+        if protocol.eqAsciiCI(prop, b"flex") {
+            node.intrinsicFlex = text.Equal(val, b"none")
+        }
+        let factor = text.ScanU64(val, 100u64)
+        node.grow = if text.Equal(val, b"auto") {
+            1i32
+        } else if factor.ok && (factor.consumed == val.len || val[factor.consumed] == 32) {
+            factor.val as i32
+        } else {
+            0i32
+        }
     } else if protocol.eqAsciiCI(prop, b"align-items") {
         node.centerItems = text.Equal(val, b"center")
     } else if protocol.eqAsciiCI(prop, b"display") {
@@ -395,6 +405,7 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         node.centerItems = false
         node.floatSide = 0
         node.intrinsicFlex = false
+        node.grow = 0
         node.rightEdge = false
         node.backgroundKey = 0
         node.skipFill = parent.skipFill
@@ -433,6 +444,9 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
             node.display = DISP_NONE
         }
         cascade(doc, idx)
+        if text.Equal(tag, b"noscript") || (text.Equal(tag, b"dialog") && GetAttr(doc, idx, b"open").is_none()) || GetAttr(doc, idx, b"popover").is_some() {
+            node.display = DISP_NONE
+        }
         if node.clipped || (node.fixed && ((node.rightEdge && node.shift == 1) || (!node.rightEdge && node.shift == -1))) {
             node.display = DISP_NONE
         }

@@ -11,6 +11,13 @@ const (
     JS_DATA: u8 = 5
     TIMER: u8 = 6
     KDB_DATA: u8 = 7
+    KDB_POST: u8 = 8
+    PAGE_POST: u8 = 9
+    FORM_BYTES: usize = 8192
+    FORM_REQUEST: usize = 10246
+    FORM_BOUNDARY = "----MeoFormBoundary7ca802f1df"
+    // Leave room for the base URL, response fields and framing in 512 KiB IPC.
+    DOCUMENT_BYTES: usize = 491520
     RESOURCE_LIMIT: usize = 16
     IMAGE_PIXELS: usize = 32768
     IMAGE_AREA: usize = 1572864

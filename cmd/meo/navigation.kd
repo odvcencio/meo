@@ -9,8 +9,8 @@ import (
 )
 
 func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
-    var payload: [264204]u8
-    if html.len > 262144 || base.len > 2048 {
+    var payload: [protocol.DOCUMENT_BYTES + 2060]u8
+    if html.len > protocol.DOCUMENT_BYTES || base.len > 2048 {
         return false
     }
     protocol.PutI32Le(payload[..], 0, VIEW_W)
@@ -47,7 +47,7 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
         } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.KDB_DATA) {
             var final: [2048]u8
             var len: usize
-            let result = fetchViaNetBroker(broker, policy, url[..n], kind, payload[..262144], final[..], &mut len)
+            let result = fetchViaNetBroker(broker, policy, url[..n], kind, b"", payload[..262144], final[..], &mut len)
             if result.is_some() && result.val.len <= budget && text.Equal(url[..n], final[..len]) {
                 size = result.val.len
                 budget -= size
@@ -118,7 +118,7 @@ func initBroker(h: &mut cell.CellHandle, ca: str) -> bool uses /fs:ro, /proc:exe
     return n != 0 && ipcCall(h, protocol.OP_NET_INIT, 0u8, buf[..n], result[..]).is_some()
 }
 
-func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, resource: u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: []u8, resource: u8, form: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     *final_url_len = 0
     if protocol.CheckNavigation(policy, url).err != 0 {
         return none
@@ -126,14 +126,14 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if os.windows() && desktopWeb && publicSize > 0 {
         let local = protocol.LocalClient(policy, identityOrigin.bytes(), url)
         if local.is_some() {
-            let result = localLogin(netCell, url, &local.val, resource, body_out)
+            let result = localLogin(netCell, url, &local.val, resource, form, body_out)
             if result.is_some() {
                 *final_url_len = text.Put(final_url_out, 0, url)
             }
             return result
         }
     }
-    var req: [16384]u8
+    var req: [24576]u8
     var rp = protocol.PutField(req[..], 0, url)
     let useIdentity = publicSize != 0 && protocol.ClientOrigin(identityOrigin.bytes(), url)
     let size = if useIdentity {
@@ -146,6 +146,10 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if rp == 0 {
         return none
     }
+    rp = protocol.PutField(req[..], rp, form)
+    if rp == 0 {
+        return none
+    }
     rp = protocol.EncodeHosts(policy, req[..], rp)
     if rp == 0 {
         return none
@@ -154,7 +158,7 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if policy.allow_local {
         flags |= 1u8
     }
-    var respBuf: [266240]u8
+    var respBuf: [protocol.DOCUMENT_BYTES + 4096]u8
     let respOpt = if useIdentity {
         authenticatedFetch(netCell, flags, req[..rp], respBuf[..])
     } else {
@@ -190,6 +194,11 @@ func navigate(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.
     return true
 }
 
+func jumpTo(origin: &mut cell.CellHandle, fragment: []u8) -> bool uses /proc:exec {
+    var reply: [8]u8
+    return ipcCall(origin, protocol.OP_FRAGMENT, 0, fragment, reply[..]).is_some()
+}
+
 func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
     var status: [256]u8
     if str.starts_with(target.as_str(), "about:") {
@@ -202,25 +211,41 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
     if portable() && !desktopWeb {
         return false
     }
-    var body: [262144]u8
+    let hash = text.FindByte(target, 35)
+    if hash.is_some() && target.len <= url.len && *urlLen > 0 {
+        let end = text.FindByte(url[..* urlLen], 35) ?? *urlLen
+        if text.Equal(target[..hash.val], url[..end]) && protocol.CheckNavigation(policy, target).err == 0 {
+            if !jumpTo(origin, target[hash.val + 1..]) {
+                return false
+            }
+            * urlLen = text.Put(url[..], 0, target)
+            return true
+        }
+    }
+    var body: [protocol.DOCUMENT_BYTES]u8
     var finalUrl: [2048]u8
     var finalLen: usize
-    let html = fetchViaNetBroker(broker, policy, target, 0, body[..], finalUrl[..], &mut finalLen)
+    let html = fetchViaNetBroker(broker, policy, target, 0, b"", body[..], finalUrl[..], &mut finalLen)
     if html.is_none() || !loadHtml(origin, html.val, finalUrl[..finalLen], broker, policy) {
         return false
     }
     * urlLen = text.Put(url[..], 0, finalUrl[0..finalLen])
-    return true
+    let fragment = text.FindByte(finalUrl[..finalLen], 35)
+    return fragment.is_none() || jumpTo(origin, finalUrl[fragment.val + 1..finalLen])
 }
 
 func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
-    var href: [2049]u8
+    var href: [protocol.FORM_REQUEST]u8
     let reply = ipcCall(origin, op, 0u8, payload, href[..])
     if reply.is_none() {
         return false
     }
     if reply.val.len == 0 {
         return true
+    }
+    if reply.val[0] == protocol.KDB_POST || reply.val[0] == protocol.PAGE_POST {
+        let allowed = op == protocol.OP_POINTER || (op == protocol.OP_KEY && payload.len == 1 && payload[0] == 13) || (op == protocol.OP_ACT_CLICK && policy.allow_mutate && protocol.ClientOrigin(postOrigin.bytes(), url[..* urlLen]))
+        return sendForm(reply.val, allowed, policy, origin, broker, url, urlLen)
     }
     if reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
         return driveRequests(origin, url[..* urlLen], broker, policy, reply.val)
@@ -247,4 +272,40 @@ func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &m
         return interact(protocol.OP_ACT_TYPE, pay[..n], policy, origin, broker, url, urlLen)
     }
     return false
+}
+
+// Only a direct activation can submit a form. Resolve the target again
+// against the supervisor's document URL and never replay a POST on redirect.
+func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /proc:exec {
+    let managed = packet[0] == protocol.KDB_POST
+    var next: usize
+    let action = protocol.ReadField(packet, 1, &mut next)
+    var target: [2048]u8
+    let base = url[..* urlLen]
+    var n: usize
+    if allowed && action.is_some() && next < packet.len && packet.len - next <= protocol.FORM_BYTES + 1 {
+        n = protocol.ResourceUrl(base, action.val, target[..])
+    }
+    var body: [protocol.DOCUMENT_BYTES]u8
+    var final: [2048]u8
+    var length: usize
+    var size: usize
+    if n != 0 {
+        let response = fetchViaNetBroker(broker, policy, target[..n], packet[0], packet[next..], body[..], final[..], &mut length)
+        if response.is_some() && text.Equal(final[..length], target[..n]) {
+            size = response.val.len
+        }
+    }
+    if managed {
+        var request: [2049]u8
+        let reply = ipcCall(origin, protocol.OP_RESOURCE, 0, body[..size], request[..])
+        return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && size > 0
+    }
+    if size == 0 || !loadHtml(origin, body[..size], target[..n], broker, policy) {
+        return false
+    }
+    * urlLen = text.Put(url[..], 0, target[..n])
+    compositor.Visit(&mut desk, url[..n])
+    resetPanel()
+    return true
 }

@@ -82,18 +82,35 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
         b"get"
     }
     )
-    if !protocol.eqAsciiCI(method, b"get") || GetAttr(doc, target, b"formmethod").is_some() || GetAttr(doc, target, b"formaction").is_some() {
+    let post = protocol.eqAsciiCI(method, b"post")
+    if (!post && !protocol.eqAsciiCI(method, b"get")) || GetAttr(doc, target, b"formenctype").is_some() || GetAttr(doc, target, b"formmethod").is_some() || GetAttr(doc, target, b"formaction").is_some() {
         if managed {
             finishManaged(doc, form, false)
         }
         return 0
     }
     let action = text.TrimAscii(GetAttr(doc, form, b"action") ?? b"")
+    var url: [2048]u8
     let size = protocol.ResourceUrl(base, if action.len == 0 {
         base
     } else {
         action
-    }, out)
+    }, url[..])
+    if post {
+        let sent = if size > 0 {
+            encodePost(st, doc, form, target, managed, url[..size], out)
+        } else {
+            0usize
+        }
+        if sent == 0 && managed {
+            finishManaged(doc, form, false)
+        }
+        return sent
+    }
+    if size > out.len {
+        return 0
+    }
+    let _copied = text.Put(out, 0, url[..size])
     if managed {
         if size == 0 || !queueManaged(st, doc, form, out[..size]) {
             finishManaged(doc, form, false)
@@ -105,6 +122,59 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
     }
     let fragment = text.FindByte(out[..size], 35) ?? size
     var pos = text.FindByte(out[..fragment], 63) ?? fragment
+    return encodeFields(doc, form, target, out, pos, false, false)
+}
+
+func beginManaged(doc: &mut Document, form: i32) -> bool {
+    return SetAttr(doc, form, b"data-shimu-form-state", b"pending") && SetAttr(doc, form, b"aria-busy", b"true")
+}
+
+func encodePost(st: &mut ScriptState, doc: &mut Document, form: i32, target: i32, managed: bool, url: []u8, mut out: []mut u8) -> usize {
+    let encoding = GetAttr(doc, form, b"enctype") ?? (if managed {
+        b"multipart/form-data"
+    } else {
+        b"application/x-www-form-urlencoded"
+    }
+    )
+    let multi = protocol.eqAsciiCI(encoding, b"multipart/form-data")
+    if !multi && !protocol.eqAsciiCI(encoding, b"application/x-www-form-urlencoded") {
+        return 0
+    }
+    let start = protocol.PutField(out, 1, url)
+    if start == 0 || start >= out.len {
+        return 0
+    }
+    out[0] = if managed {
+        protocol.KDB_POST
+    } else {
+        protocol.PAGE_POST
+    }
+    out[start] = if multi {
+        1u8
+    } else {
+        0u8
+    }
+    let limit = if start + 1 + protocol.FORM_BYTES < out.len {
+        start + 1 + protocol.FORM_BYTES
+    } else {
+        out.len
+    }
+    let end = encodeFields(doc, form, target, out[..limit], start + 1, true, multi)
+    if end == 0 {
+        return 0
+    }
+    if managed {
+        if !beginManaged(doc, form) {
+            return 0
+        }
+        enterTurn(&mut st.vm)
+        st.vm.waiting = JsJob.{ kind: ManagedJob, key: element(form) }
+    }
+    return end
+}
+
+func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, start: usize, post: bool, multi: bool) -> usize {
+    var pos = start
     var sep = 63u8
     for i in 1..doc.node_count {
         let idx = i as i32
@@ -128,12 +198,33 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
         } else {
             continue
         }
+        if multi {
+            let boundary = protocol.FORM_BOUNDARY.bytes()
+            for ch in key {
+                if ch < 32 || ch == 34 || ch == 92 {
+                    return 0
+                }
+            }
+            if text.Find(value, boundary).is_some() || pos + boundary.len + key.len + value.len + 64 > out.len {
+                return 0
+            }
+            pos = text.Put(out, pos, b"--")
+            pos = text.Put(out, pos, boundary)
+            pos = text.Put(out, pos, b"\r\nContent-Disposition: form-data; name=\"")
+            pos = text.Put(out, pos, key)
+            pos = text.Put(out, pos, b"\"\r\n\r\n")
+            pos = text.Put(out, pos, value)
+            pos = text.Put(out, pos, b"\r\n")
+            continue
+        }
         if pos >= out.len {
             return 0
         }
-        out[pos] = sep
+        if !post || pos != start {
+            out[pos] = sep
+            pos += 1
+        }
         sep = 38
-        pos += 1
         let name = text.EncodeUrl(key, out[pos..])
         if name.is_none() || name.val.len >= out.len - pos {
             return 0
@@ -147,6 +238,15 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
         }
         pos += encoded.val.len
     }
+    if multi {
+        let boundary = protocol.FORM_BOUNDARY.bytes()
+        if pos + boundary.len + 6 > out.len {
+            return 0
+        }
+        pos = text.Put(out, pos, b"--")
+        pos = text.Put(out, pos, boundary)
+        pos = text.Put(out, pos, b"--\r\n")
+    }
     return pos
 }
 
@@ -157,7 +257,7 @@ func queueManaged(st: &mut ScriptState, doc: &mut Document, form: i32, url: []u8
     if vm.jobCount >= vm.jobs.len || url.len > vm.arena.len - vm.used {
         return false
     }
-    if !SetAttr(doc, form, b"data-shimu-form-state", b"pending") || !SetAttr(doc, form, b"aria-busy", b"true") {
+    if !beginManaged(doc, form) {
         return false
     }
     enterTurn(vm)

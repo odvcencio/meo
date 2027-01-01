@@ -279,12 +279,15 @@ func checkBoard() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
-func main() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if os.argc() > 1 {
+        if os.argv(1) == "--browse" {
+            return browse()
+        }
         if os.argv(1) == "--web" {
             return web()
         }
-        eprintln("usage: e2e [--web [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--web|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     let text = ["--text", "about:keys"]

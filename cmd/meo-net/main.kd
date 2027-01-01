@@ -39,7 +39,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
     var transport = netbroker.Transport.{ roots: roots.val, resolvers: resolvers.val }
     sendResp(protocol.OP_RESP_OK, b"ready")
     var rx: [262156]u8
-    var body: [262144]u8
+    var body: [protocol.DOCUMENT_BYTES]u8
     while true {
         let nRes = cell.ReadFrameStdio(rx[..], rx.len)
         if nRes.err != 0 {
@@ -82,6 +82,12 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
                 continue
             }
             let certOpt = protocol.ReadField(pay, next, &mut next)
+            let form = protocol.ReadField(pay, next, &mut next)
+            if form.is_none() || form.val.len > protocol.FORM_BYTES + 1 {
+                sendResp(protocol.OP_RESP_ERR, b"invalid form")
+                continue
+            }
+            transport.form = form.val
             if certOpt.is_none() || !protocol.DecodeHosts(&mut policy, pay[next..pay.len]) {
                 sendResp(protocol.OP_RESP_ERR, b"missing navigation policy")
                 continue
@@ -94,7 +100,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
                 sendResp(protocol.OP_RESP_ERR, b"fetch denied or failed")
                 continue
             }
-            var tx: [266240]u8
+            var tx: [protocol.DOCUMENT_BYTES + 4096]u8
             var tp: usize
             protocol.PutU16Le(tx[..], 0, resp.status)
             tp = 2

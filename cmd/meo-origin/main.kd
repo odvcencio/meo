@@ -183,6 +183,14 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
         }
         let height = doc.nodes[0].lh
         ps.scroll = clampScroll(ps.scroll, height, vh)
+        if hdr.op == protocol.OP_FRAGMENT {
+            let y = engine.FragmentOffset(&doc, pay)
+            if y.is_some() {
+                ps.scroll = clampScroll(y.val, height, vh)
+            }
+            sendResp(protocol.OP_RESP_OK, b"")
+            continue
+        }
         if hdr.op == protocol.OP_SCROLL && pay.len == 4 {
             ps.scroll = clampScroll(protocol.GetI32Le(pay, 0), height, vh)
             sendResp(protocol.OP_RESP_OK, b"")
@@ -280,8 +288,11 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 ok = engine.Dispatch(&mut script, &mut doc, target, activate) && ok
             }
             if activate && !builtin && ok {
-                let n = engine.Submit(&mut script, &mut doc, target, hdr.op == protocol.OP_KEY, load.base[..load.baseLen], tx[..2048])
+                let n = engine.Submit(&mut script, &mut doc, target, hdr.op == protocol.OP_KEY, load.base[..load.baseLen], tx[..protocol.FORM_REQUEST])
                 if n > 0 {
+                    if tx[0] == protocol.KDB_POST {
+                        load.pending = protocol.KDB_POST
+                    }
                     sendResp(protocol.OP_RESP_OK, tx[..n])
                     continue
                 }

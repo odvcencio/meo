@@ -4,6 +4,7 @@ pkg meo.netbroker
 
 import (
     meo.protocol
+    std.flate
     std.text
     std.tls
 )
@@ -152,8 +153,8 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
     } else if encrypted && !handshake(&mut conn, fd, host, config.roots) {
         fail protocol.PolicyErr.BadUrl
     }
-    var req: [4096]u8
-    let rp = protocol.ResourceRequest(url, &parts, config.resource, req[..])
+    var req: [4096 + protocol.FORM_BYTES + 1]u8
+    let rp = protocol.HttpRequest(url, &parts, config.resource, config.form, req[..])
     if rp == 0 {
         fail protocol.PolicyErr.BadUrl
     }
@@ -168,7 +169,7 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
         }
         sent += w.val
     }
-    var raw: [262144]u8
+    var raw: [524288]u8
     var total: usize
     var sawEof = false
     var expected: usize
@@ -236,7 +237,7 @@ func accepts(kind: u8, raw: []u8) -> bool {
     let value = ExtractHeader(headers, b"content-type") ?? b""
     let mime = text.TrimAscii(value[..text.FindByte(value, 59) ?? value.len])
     let encoding = ExtractHeader(headers, b"content-encoding") ?? b"identity"
-    guard protocol.eqAsciiCI(encoding, b"identity") else {
+    guard protocol.eqAsciiCI(encoding, b"identity") || protocol.eqAsciiCI(encoding, b"gzip") else {
         return false
     }
     let patch = protocol.eqAsciiCI(mime, b"application/octet-stream") || protocol.eqAsciiCI(mime, b"application/vnd.kuda.kdb") || protocol.eqAsciiCI(mime, b"application/vnd.shimu.kdb1")
@@ -246,6 +247,8 @@ func accepts(kind: u8, raw: []u8) -> bool {
         protocol.SCRIPT => protocol.eqAsciiCI(mime, b"application/javascript") || protocol.eqAsciiCI(mime, b"text/javascript"),
         protocol.JS_DATA => protocol.eqAsciiCI(mime, b"application/json") || patch,
         protocol.KDB_DATA => patch,
+        protocol.KDB_POST => patch,
+        protocol.PAGE_POST => protocol.eqAsciiCI(mime, b"text/html"),
         protocol.JSON_DATA => protocol.eqAsciiCI(mime, b"application/json"),
         _ => false,
     }
@@ -260,6 +263,20 @@ func DecodeLocalResponse(raw: []u8, eof: bool, mut body: []mut u8) -> ?[]u8 {
         return none
     }
     return some(body[..length])
+}
+
+// The broker handles one reply at a time. Only chunked gzip needs a
+// separate buffer to remove the chunk framing before decompression.
+var compressed: [524288]u8
+
+func inflate(data: []u8, mut out: []mut u8) -> usize ! protocol.PolicyErr {
+    var z: flate.Reader
+    flate.StartGzip(&mut z)
+    let n = flate.Unpack(&mut z, data, out)
+    if n.err != 0 {
+        fail protocol.PolicyErr.BadUrl
+    }
+    return n.val
 }
 
 func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr {
@@ -290,13 +307,31 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
     } else {
         body_out.len
     }
+    let encoding = text.TrimAscii(ExtractHeader(hdrs, b"content-encoding") ?? b"identity")
+    let gzip = protocol.eqAsciiCI(encoding, b"gzip")
+    if !gzip && !protocol.eqAsciiCI(encoding, b"identity") {
+        fail protocol.PolicyErr.BadUrl
+    }
+    let wireLimit = if gzip {
+        compressed.len
+    } else {
+        limit
+    }
     let teOpt = ExtractHeader(hdrs, b"transfer-encoding")
     if teOpt.is_some() && headerContainsCI(teOpt.val, b"chunked") {
-        let decOpt = decodeChunked(bodyRaw, limit, body_out)
+        let decOpt = if gzip {
+            decodeChunked(bodyRaw, wireLimit, compressed[..])
+        } else {
+            decodeChunked(bodyRaw, limit, body_out)
+        }
         if decOpt.is_none() {
             fail protocol.PolicyErr.BadUrl
         }
-        * body_len = decOpt.val
+        * body_len = if gzip {
+            inflate(compressed[..decOpt.val], body_out[..limit])?
+        } else {
+            decOpt.val
+        }
         return status
     }
     let clOpt = ExtractHeader(hdrs, b"content-length")
@@ -306,15 +341,23 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
             fail protocol.PolicyErr.BadUrl
         }
         let need = needOpt.val
-        if need > limit || bodyRaw.len < need {
+        if need > wireLimit || bodyRaw.len < need {
             fail protocol.PolicyErr.BadUrl
+        }
+        if gzip {
+            *body_len = inflate(bodyRaw[..need], body_out[..limit])?
+            return status
         }
         let _end = text.Put(body_out, 0, bodyRaw[0..need])
         * body_len = need
         return status
     }
-    if !sawEof || bodyRaw.len > limit {
+    if !sawEof || bodyRaw.len > wireLimit {
         fail protocol.PolicyErr.BadUrl
+    }
+    if gzip {
+        *body_len = inflate(bodyRaw, body_out[..limit])?
+        return status
     }
     let _end = text.Put(body_out, 0, bodyRaw)
     * body_len = bodyRaw.len

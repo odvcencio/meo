@@ -153,3 +153,18 @@ test "tables keep implicit rows and mixed cells in their own row group" {
     assert(doc.nodes[FindById(&doc, b"first") as usize].parent == b && doc.nodes[FindById(&doc, b"second") as usize].parent == b)
     assert(a.lw >= 850 && c.lw >= 850 && c.ly >= a.ly + a.lh)
 }
+
+test "table sections share columns and an anchored sidebar leaves room for the article" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<table><thead><tr><th>A<th id='header'>Long header</tr></thead><tbody><tr><td>Much longer first body cell<td id='body'>B</tr></tbody></table><div style='display:flex'><div></div><aside style='width:200px'>Sidebar</aside><main style='flex-grow:1' id='M&#232;o+notes'>Article</main></div>")
+    ApplyStylesAt(&mut doc, 920)
+    let _height = Layout(&mut doc, 920)
+    let header = FindById(&doc, b"header")
+    let cell = FindById(&doc, b"body")
+    assert(header > 0 && cell > 0 && doc.nodes[header as usize].lx == doc.nodes[cell as usize].lx)
+    let article = FindById(&doc, "Mèo+notes".bytes())
+    assert(article > 0 && doc.nodes[article as usize].lw >= 700)
+    let offset = FragmentOffset(&doc, b"M%C3%A8o+notes")
+    assert(offset.is_some() && offset.val > 0 && offset.val == doc.nodes[article as usize].ly)
+    assert(FragmentOffset(&doc, b"missing").is_none())
+}

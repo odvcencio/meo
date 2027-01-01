@@ -12,7 +12,7 @@ const (
     NODE_ELEM: u8 = 1u8
     NODE_TEXT: u8 = 2u8
     MAX_ATTRS: usize = 4096
-    MAX_POOL: usize = 262144
+    MAX_POOL: usize = protocol.DOCUMENT_BYTES
 )
 
 struct Attr {
@@ -69,6 +69,7 @@ struct DomNode {
     centerItems: bool,
     floatSide: i32,
     intrinsicFlex: bool,
+    grow: i32,
     backgroundKey: usize,
     imageKey: usize,
     skipFill: bool,
@@ -119,7 +120,7 @@ struct Document {
     title_len: u32,
     nodes: [4096]DomNode,
     attrs: [4096]Attr,
-    pool: [262144]u8,
+    pool: [MAX_POOL]u8,
     sheets: [524288]u8,
     sheetBytes: usize,
     styleVersion: usize,

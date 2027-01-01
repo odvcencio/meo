@@ -149,9 +149,10 @@ func morphRows(doc: &mut Document, idx: i32, key: []u8, lines: []u8) -> bool {
 }
 
 func updateTarget(doc: &mut Document, idx: i32, op: &kdb.Op, key: []u8, value: []u8) -> bool {
-    // Match Shimu's no-sanitizer HTML fallback. A server frame cannot
-    // install executable markup, event attributes or network endpoints.
-    if op.op == kdb.KDB_TEXT || op.op == kdb.KDB_HTML {
+    if op.op == kdb.KDB_HTML {
+        return patchMarkup(doc, idx, value)
+    }
+    if op.op == kdb.KDB_TEXT {
         return SetNodeText(doc, idx, value)
     }
     if op.op == kdb.KDB_ATTR {

@@ -1,0 +1,91 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+// Parse off-document and construct new nodes. Never splice the input tree
+// into the page or turn its text back into markup. Resource discovery and
+// script evaluation only ever see the rebuilt tree.
+var fragmentSource: Document
+
+func patchMarkup(doc: &mut Document, target: i32, source: []u8) -> bool {
+    // Bound the tokenizer's text scratch and stay below its node budget.
+    if source.len > 8192 {
+        return false
+    }
+    ParseHtml(&mut fragmentSource, source)
+    if fragmentSource.node_count >= protocol.MAX_DOM_NODES {
+        return false
+    }
+    var depth: usize
+    var ancestor = target
+    while ancestor > 0 {
+        depth += 1
+        ancestor = doc.nodes[ancestor as usize].parent
+    }
+    while doc.nodes[target as usize].first_child > 0 {
+        if !detachChild(doc, target, doc.nodes[target as usize].first_child) {
+            return false
+        }
+    }
+    return copyMarkup(doc, target, &fragmentSource, 0, depth)
+}
+
+func copyMarkup(doc: &mut Document, parent: i32, src: &Document, root: i32, depth: usize) -> bool {
+    let tags = ["p", "div", "span", "strong", "b", "i", "em", "small", "br", "code", "pre", "ul", "ol", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "time", "mark", "table", "thead", "tbody", "tr", "th", "td"]
+    var c = src.nodes[root as usize].first_child
+    while c > 0 {
+        let idx = c
+        let node = &src.nodes[c as usize]
+        c = node.next_sibling
+        if depth + 1 >= protocol.MAX_DOM_DEPTH {
+            return false
+        }
+        if node.kind == NODE_TEXT {
+            let leaf = appendNode(doc, parent, NODE_TEXT)
+            if leaf <= 0 || !SetNodeText(doc, leaf, NodeText(src, idx)) {
+                return false
+            }
+            doc.nodes[leaf as usize].spaceBefore = node.spaceBefore
+            continue
+        }
+        let tag = NodeTag(src, idx)
+        var keep = false
+        for t in tags {
+            if text.Equal(tag, t.bytes()) {
+                keep = true
+                break
+            }
+        }
+        if !keep {
+            if text.Equal(tag, b"a") && !copyMarkup(doc, parent, src, idx, depth) {
+                return false
+            }
+            continue
+        }
+        let child = appendNode(doc, parent, NODE_ELEM)
+        if child <= 0 {
+            return false
+        }
+        var off: u32
+        var len: u32
+        if !poolAdd(doc, tag, &mut off, &mut len) {
+            return false
+        }
+        doc.nodes[child as usize].tag_off = off
+        doc.nodes[child as usize].tag_len = len
+        let attrs = ["title", "aria-label", "lang", "dir"]
+        for attr in attrs {
+            let value = GetAttr(src, idx, attr.bytes())
+            if value.is_some() && !SetAttr(doc, child, attr.bytes(), value.val) {
+                return false
+            }
+        }
+        if !copyMarkup(doc, child, src, idx, depth + 1) {
+            return false
+        }
+    }
+    return true
+}

@@ -1,0 +1,136 @@
+// Live interactions use current accessibility references, never snapshots,
+// fixed element numbers or downloaded copies of a site's HTML.
+pkg main
+
+import std.text
+
+struct Browser {
+    reader: i32,
+    writer: i32,
+}
+
+func ask(b: &Browser, request: str) -> str uses /proc:exec {
+    assert(request.len > 0 && proc.cell_pipe_write(b.writer, request.bytes()).err == 0)
+    var n: usize
+    while n < output.len {
+        let read = proc.cell_pipe_read(b.reader, output[n..])
+        assert(read.err == 0 && read.val > 0)
+        n += read.val
+        if output[n - 1] == 10 {
+            break
+        }
+    }
+    let reply = output[..n].as_str()
+    assert(reply.starts_with("{\"ok\":true,"))
+    return reply
+}
+
+func reference(tree: str, pattern: str, last: bool) -> usize {
+    let data = tree.bytes()
+    var id: usize
+    for i in 0..data.len {
+        if data[i] != 123 || !data[i..].as_str().starts_with("{\"ref\":\"e") {
+            continue
+        }
+        let start = i + 9
+        let num = text.ScanU64(data[start..], 4096u64)
+        if num.ok && data[start + num.consumed..].as_str().starts_with(pattern) {
+            id = num.val as usize
+            if !last {
+                break
+            }
+        }
+    }
+    assert(id > 0)
+    return id
+}
+
+func clickRef(b: &Browser, id: usize) uses /proc:exec {
+    var msg: [128]u8
+    let reply = ask(b, format(msg[..], "{{\"name\":\"click\",\"arguments\":{{\"ref\":\"e{}\"}}}}\n", id) ?? "")
+    assert(str.contains(reply, "\"clicked\":true"))
+}
+
+func searchDocs(b: &Browser) uses /proc:exec {
+    let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    let search = reference(tree, "\",\"role\":\"textbox\",\"name\":\"Find crate", true)
+    let submit = reference(tree, "\",\"role\":\"button\",\"name\":\"Search\"", false)
+    var buf: [160]u8
+    let typed = ask(b, format(buf[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"e{}\",\"text\":\"serde\"}}}}\n", search) ?? "")
+    assert(str.contains(typed, "\"typed\":true"))
+    clickRef(b, submit)
+    assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "/releases/search?query=serde"))
+    assert(str.contains(ask(b, "{\"name\":\"get_page_text\"}\n"), "Search results for 'serde'"))
+    let results = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    clickRef(b, reference(results, "\",\"role\":\"link\",\"name\":\"serde-1.", false))
+    assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "https://docs.rs/serde/"))
+    let page = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(page, "Crate serde") && str.contains(page, "serializing and deserializing"))
+}
+
+func repository(b: &Browser) uses /proc:exec {
+    let tree = ask(b, "{\"name\":\"get_a11y_tree\"}\n")
+    let skip = reference(tree, "\",\"role\":\"link\",\"name\":\"Skip to content\"", false)
+    assert(str.contains(tree, "README.md") && str.contains(tree, "\"name\":\"Mèo\""))
+    clickRef(b, skip)
+    assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "#start-of-content"))
+    let skipped = ask(b, "{\"name\":\"get_viewport\"}\n")
+    assert(!str.contains(skipped, "\"y\":0,"))
+    let target = ask(b, "{\"name\":\"navigate\",\"arguments\":{\"url\":\"https://github.com/odvcencio/meo#user-content-m%C3%A8o\"}}\n")
+    assert(str.contains(target, "\"navigated\":true"))
+    let view = ask(b, "{\"name\":\"get_viewport\"}\n")
+    assert(!str.contains(view, "\"y\":0,") && str.contains(view, "Mèo"))
+    let page = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(page, "Run Mèo") && str.contains(page, "meo-linux-amd64.tar"))
+}
+
+func browse() -> i32 uses /proc:exec, /io/stdout:wo, /clock:ro {
+    let hosts = ["docs.rs", "github.com"]
+    let urls = ["https://docs.rs/", "https://github.com/odvcencio/meo"]
+    let shots = ["serde.png", "github.png"]
+    let extra = os.argc() - 2
+    if extra > 4 || extra % 2 != 0 {
+        return 2
+    }
+    for i in 0..hosts.len {
+        var args = ["--mcp-stdio", "--desktop-web", "--allow-mutate", "--allow-origin", hosts[i], "--window-shot", shots[i], urls[i], "", "", "", ""]
+        for j in 0..extra {
+            let arg = os.argv(2 + j)
+            if j % 2 == 0 && arg != "--ca-file" && arg != "--dns" {
+                return 2
+            }
+            args[8 + j] = arg
+        }
+        var b: Browser
+        var env: [0]str
+        let bin = if os.windows() {
+            ".\\meo.exe"
+        } else {
+            "./meo"
+        }
+        let child = proc.start_pipes(bin, args[..8 + extra], env[..], "", &mut b.writer, &mut b.reader)
+        assert(child.err == 0)
+        if i == 0 {
+            searchDocs(&b)
+        } else {
+            repository(&b)
+        }
+        proc.cell_pipe_close(b.writer)
+        proc.cell_pipe_close(b.reader)
+        var exit: i32
+        var done = false
+        for j in 0..500 {
+            let w = proc.wait_nb(child.val, &mut exit)
+            assert(w.err == 0)
+            if w.val {
+                done = true
+                break
+            }
+            clock.sleep_ms(10)
+        }
+        assert(done && exit == 0)
+        println("PASS live {} navigation, page content and {}", hosts[i], shots[i])
+    }
+    println("MEO_BROWSE_OK")
+    return 0
+}

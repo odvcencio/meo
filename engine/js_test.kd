@@ -127,6 +127,12 @@ test "GET search preserves form order and excludes credentials and disabled inpu
     assert(Submit(&mut st, &mut doc, q, true, base, out[..]) == 0)
     assert(SetAttr(&mut doc, 1, b"action", b"/search"))
     assert(SetAttr(&mut doc, 1, b"method", b"post"))
+    let posted = Submit(&mut st, &mut doc, q, true, base, out[..])
+    var next: usize
+    let action = protocol.ReadField(out[..posted], 1, &mut next)
+    assert(posted > 0 && out[0] == protocol.PAGE_POST && action.is_some() && action.val.as_str() == "https://example.com/search")
+    assert(out[next] == 0 && out[next + 1..posted].as_str() == "s=d&q=A%2BB%20%26%20C")
+    assert(SetAttr(&mut doc, 1, b"action", b"https://other.example.com/"))
     assert(Submit(&mut st, &mut doc, q, true, base, out[..]) == 0)
 }
 

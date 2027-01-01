@@ -87,16 +87,28 @@ func authenticate() uses /net:rw, /clock:ro {
 func eventResponses() uses /net:rw, /clock:ro, /rand:ro {
     site(11)
     site(12)
+    site(17)
 }
 
 func eventSignatures() uses /net:rw, /clock:ro {
     signOnce()
     signOnce()
+    signOnce()
 }
 
-func browser(departures: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
+const (
+    Trip: u8 = 0
+    Departures: u8 = 1
+    PostDenied: u8 = 2
+    PostAllowed: u8 = 3
+)
+
+func browser(which: u8) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     var url: [128]u8
-    let pageUrl = if departures {
+    let departures = which == Departures
+    let pageUrl = if which == PostDenied || which == PostAllowed {
+        format(url[..], "{}/form", origin) ?? ""
+    } else if departures {
         format(url[..], "{}/departures", origin) ?? ""
     } else {
         origin
@@ -106,8 +118,12 @@ func browser(departures: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     } else {
         "app.png"
     }
-    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", "--allow-mutate", pageUrl, "--renderer", "gpu", "--window-shot", capture]
-    let limit = if beside {
+    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", "--allow-mutate", pageUrl, "--allow-post-origin", origin, "--renderer", "gpu", "--window-shot", capture]
+    let limit = if which == PostDenied {
+        args.len - 6
+    } else if which == PostAllowed {
+        args.len - 4
+    } else if beside {
         args.len
     } else {
         args.len - 4
@@ -133,7 +149,22 @@ func browser(departures: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     defer proc.cell_pipe_close(reader)
     assert(proc.cell_pipe_write(writer, input).err == 0)
     var n: usize
-    if departures {
+    if which == PostDenied || which == PostAllowed {
+        par {
+            site(18)
+            signOnce()
+        }
+        n = readTree(reader)
+        let submit = control(output[..n], "\",\"role\":\"button\",\"name\":\"Submit\"")
+        assert(submit.len > 1)
+        clickAndRead(writer, submit)
+        if which == PostAllowed {
+            par {
+                site(19)
+                signOnce()
+            }
+        }
+    } else if departures {
         par {
             site(13)
             signOnce()
@@ -149,7 +180,7 @@ func browser(departures: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
             authenticate()
         }
         n = interact(reader, writer)
-        // The two extra mTLS requests must originate from the Join click.
+        // The Join click fetches availability and a receipt. The form adds a POST.
         par {
             eventResponses()
             eventSignatures()
@@ -177,6 +208,11 @@ func browser(departures: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     }
     assert(done && code == 0)
     let response = output[..n].as_str()
+    if which == PostDenied || which == PostAllowed {
+        assert(str.contains(response, "action failed") == (which == PostDenied))
+        assert(str.contains(response, "Submission accepted") == (which == PostAllowed))
+        return
+    }
     if departures {
         checkDepartures(response)
         return
@@ -185,6 +221,7 @@ func browser(departures: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec {
     assert(str.contains(response, "Marina") && str.contains(response, "Pearl Farm") && str.contains(response, "Lan Ha Bay"))
     assert(str.contains(response, "Upper deck and Sun terrace") && !str.contains(response, "Private cabin"))
     assert(str.contains(response, "Booking confirmed by Shimu") && str.contains(response, "Receipt ready"))
+    assert(str.contains(response, "Ticket issued") && !str.contains(response, "discard-this"))
     assert(str.contains(response, "Berth 7") && str.contains(response, "Paid in full"))
     assert(str.contains(response, "Kayaks 1") && str.contains(response, "Meals 0"))
     assert(str.contains(response, "Kayaks 2") && str.contains(response, "Meals 1"))
@@ -267,8 +304,12 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     let port = net.local_port(webListener)
     assert(port.err == 0)
     origin = format(originText[..], "https://localhost:{}", port.val) ?? ""
-    browser(false)
-    browser(true)
+    browser(Trip)
+    browser(Departures)
+    browser(PostDenied)
+    browser(PostAllowed)
+    println("PASS ordinary URL-encoded POST requires agent permission for the exact HTTPS origin")
+    println("PASS managed multipart POST and sanitized receipt over mTLS")
     println("PASS Shimu reactive graph, three managed GETs, computed fares and retained input")
     println("PASS delegated click, async mTLS fetch, array filter/map and Shimu KDB1 batch with all ten operations")
     println("PASS nested modules, JSON, microtasks, input, React and Vue API state updates")

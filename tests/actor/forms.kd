@@ -1,0 +1,118 @@
+pkg main
+
+import (
+    meo.agent
+    std.cell
+    std.json
+    std.text
+)
+
+struct Controls {
+    inputs: [24]u32,
+    count: usize,
+    button: u32,
+    menu: u32,
+    selectedRadio: u32,
+}
+
+// Both sites use the same discovery step. Scope the editable fields to
+// the chosen button's form so unrelated search boxes are never filled.
+func calculatorInputs(trial: u32) -> Controls uses /io/stdin:ro, /io/stdout:wo {
+    var buf: [192]u8
+    let find = if trial == 0 {
+        "{\"if_tab\":0,\"role\":\"button\",\"name\":\"Calculate\"}"
+    } else {
+        format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"role\":\"button\",\"name\":\"Calculate\"}}", trial) ?? ""
+    }
+    let button = uniqueMatch(find)
+    let args = if trial == 0 {
+        format(buf[..], "{{\"if_tab\":0,\"ref\":\"e{}\"}}", button) ?? ""
+    } else {
+        format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"ref\":\"e{}\"}}", trial, button) ?? ""
+    }
+    let result = call("get_form", args)
+    let form = field(result.bytes(), b"form")
+    assert(field(form, b"method").as_str() == "\"POST\"" && field(form, b"cross_origin").as_str() == "false")
+    var entries = json.NewArrIter(field(form, b"controls"))
+    assert(entries.err == 0 && json.Field(form, b"next_offset").err != 0)
+    var found: Controls
+    while true {
+        let item = entries.val.Next()
+        assert(item.err == 0)
+        if item.val.len == 0 {
+            break
+        }
+        let n = agent.jsonFindStrField(item.val, b"ref", buf[..]) ?? 0usize
+        let ref = agent.parseRefId(buf[..n])
+        assert(ref != 0)
+        let role = field(item.val, b"role").as_str()
+        if ref == button {
+            assert(field(item.val, b"submitter").as_str() == "true")
+            found.button = ref
+        } else if role == "\"textbox\"" && json.Field(item.val, b"readonly").err != 0 {
+            assert(found.count < found.inputs.len)
+            found.inputs[found.count] = ref
+            found.count += 1
+        } else if role == "\"combobox\"" {
+            assert(found.menu == 0)
+            found.menu = ref
+        } else if role == "\"radio\"" && field(item.val, b"checked").as_str() == "true" {
+            found.selectedRadio = ref
+        }
+    }
+    assert(found.button == button)
+    return found
+}
+
+// Read the result cell for the submitted pair. Other percentages in
+// examples elsewhere on the page must not count as an answer.
+func percentResult(reply: str, pair: []u8) -> u64 {
+    var buf: [1300]u8
+    let size = agent.jsonFindStrField(reply.bytes(), b"text", buf[..]) ?? 0usize
+    let page = buf[..size]
+    let row = text.Find(page, pair)
+    assert(row.is_some())
+    let result = text.TrimAscii(page[row.val + pair.len..])
+    let end = text.FindByte(result, 37)
+    assert(end.is_some() && end.val > 0 && end.val <= 3)
+    let number = text.ScanU64(result[..end.val], 100)
+    assert(number.ok)
+    return number.val
+}
+
+func percentageTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
+    let form = calculatorInputs(0)
+    assert(form.count == 2 && form.selectedRadio > 0)
+    var buf: [512]u8
+    let bad = format(buf[..], "{{\"if_tab\":0,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"-1\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"100\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", form.inputs[0], form.inputs[1], form.button) ?? ""
+    let rejected = call("try_actions", bad)
+    assert(str.contains(rejected, "\"reason\":\"rangeUnderflow\"") && str.contains(rejected, "\"posts_sent\":0"))
+    let edit = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"80\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", latest(rejected), form.inputs[0], form.button) ?? ""
+    let preview = call("try_actions", edit)
+    assert(str.contains(preview, "\"fields\":3,\"method\":\"POST\",\"sent\":false"))
+    requestPage(latest(preview), false)
+    let result = waitForReview()
+    assert(str.contains(result, "\"posts_sent\":1") && str.contains(result, "\"pages\":2"))
+    let id = latest(result)
+    let answer = call("get_page_text", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"limit\":1300}}", id) ?? "")
+    let number = percentResult(answer, b"Percent change from 80 to 100 |")
+    assert(number == 25)
+    let next = calculatorInputs(id)
+    assert(next.count == 2 && next.selectedRadio > 0)
+    let repeat = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"30\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", id, next.inputs[0], number, next.inputs[1], next.button) ?? ""
+    let again = call("try_actions", repeat)
+    assert(str.contains(again, "\"posts_sent\":1") && str.contains(again, "\"fields\":3,\"method\":\"POST\",\"sent\":false"))
+    requestPage(latest(again), false)
+    let arrival = waitForReview()
+    assert(str.contains(arrival, "\"posts_sent\":2") && str.contains(arrival, "\"pages\":3"))
+    let last = latest(arrival)
+    let page = call("get_page_text", format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"limit\":1300}}", last) ?? "")
+    let lastRow = b"Percent change from 25 to 30 |"
+    assert(percentResult(page, lastRow) == 20)
+    requestPage(last, true)
+    let applied = waitForReview()
+    assert(str.contains(applied, "\"status\":\"applied\"") && str.contains(applied, "\"approved_posts\":2"))
+    assert(percentResult(call("get_page_text", "{\"if_tab\":0,\"limit\":1300}"), lastRow) == 20)
+    assert(cell.WriteFrameStdio(b"done", 4).err == 0)
+    return 0
+}

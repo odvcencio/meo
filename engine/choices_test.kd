@@ -36,6 +36,28 @@ test "dropdowns expose labels, skip unavailable options and dispatch both events
     assert(st.console_buf[..st.console_len].as_str().ends_with("initial\n2\n"))
 }
 
+test "a multi-select preserves other choices and submits repeated keys in option order" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<form><select multiple required name=topic id=s><option value=a selected>Art</option><optgroup disabled><option value=x>Locked</option></optgroup><option value=b>Books</option></select><button id=go>Send</button></form>")
+    ApplyStyles(&mut doc)
+    let idx = FindById(&doc, b"s")
+    var changed: bool
+    assert(updateOption(&mut doc, idx, b"\x00Books", &mut changed) && changed)
+    assert(updateOption(&mut doc, idx, b"\x00Books", &mut changed) && !changed)
+    assert(!chooseOption(&mut doc, idx, b"\x01x"))
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const menu=document.getElementById('s');console.log(menu.multiple,menu.selectedOptions.length,menu.options[2].selected)"))
+    assert(st.console_buf[..st.console_len].as_str() == "true 2 true\n")
+    var out: [2048]u8
+    let size = SubmitInput(&mut st, &mut doc, FindById(&doc, b"go"), false, true, b"https://a.test/", out[..])
+    assert(out[..size].as_str() == "https://a.test/?topic=a&topic=b")
+    assert(chooseOption(&mut doc, idx, b"\x02Art") && (selectValue(&doc, idx) ?? b"").as_str() == "b")
+    assert(chooseOption(&mut doc, idx, b"\x03b") && fieldFailure(&doc, idx) == protocol.MissingValue)
+    assert(runClassic(&mut st, &mut doc, b"menu.options[2].selected=true;menu.options[0].selected=true;console.log(menu.selectedIndex,menu.selectedOptions.length)"))
+    assert(st.console_buf[..st.console_len].as_str().ends_with("0 2\n"))
+}
+
 test "cancelled checkboxes restore their state and radios stay within their form" {
     var doc: Document
     ParseHtml(&mut doc, b"<form action='/filter'><label><input type=checkbox id=c name=flag>Only active</label><input type=checkbox id=cancel><input id=a type=radio checked name=sort value=date><input id=b type=radio name=sort value=price><button id=send>Apply</button></form><form><input type=radio id=d name=sort checked></form>")

@@ -62,7 +62,38 @@ func optionValue(doc: &Document, item: i32) -> []u8 {
     return GetAttr(doc, item, b"value") ?? optionText(doc, item)
 }
 
+func multipleSelect(doc: &Document, idx: i32) -> bool {
+    return text.Equal(NodeTag(doc, idx), b"select") && GetAttr(doc, idx, b"multiple").is_some()
+}
+
+// An option's live selection is independent of its default attribute.
+func markedOption(doc: &Document, idx: i32) -> bool {
+    let state = doc.nodes[idx as usize].chosen
+    return state > 0 || (state == 0 && GetAttr(doc, idx, b"selected").is_some())
+}
+
+func setMarked(doc: &mut Document, idx: i32, state: bool) {
+    doc.nodes[idx as usize].chosen = if state {
+        1i32
+    } else {
+        -1i32
+    }
+}
+
+func selectOnly(doc: &mut Document, idx: i32, choice: i32) {
+    if multipleSelect(doc, idx) {
+        var item = nextOption(doc, idx, 0)
+        while item > 0 {
+            setMarked(doc, item, item == choice)
+            item = nextOption(doc, idx, item)
+        }
+    } else {
+        doc.nodes[idx as usize].chosen = choice
+    }
+}
+
 func currentOption(doc: &Document, select: i32) -> i32 {
+    let many = multipleSelect(doc, select)
     let chosen = doc.nodes[select as usize].chosen
     if chosen < 0 {
         return -1
@@ -70,10 +101,13 @@ func currentOption(doc: &Document, select: i32) -> i32 {
     var item = nextOption(doc, select, 0)
     var current = -1i32
     while item > 0 {
-        if chosen == item {
+        if many {
+            if markedOption(doc, item) {
+                return item
+            }
+        } else if chosen == item {
             return item
-        }
-        if GetAttr(doc, item, b"selected").is_some() || (current < 0 && !optionDisabled(doc, item)) {
+        } else if GetAttr(doc, item, b"selected").is_some() || (current < 0 && !optionDisabled(doc, item)) {
             current = item
         }
         item = nextOption(doc, select, item)
@@ -90,7 +124,7 @@ func selectValue(doc: &Document, select: i32) -> ?[]u8 {
 }
 
 func selectControl(doc: &Document, idx: i32) -> bool {
-    return idx > 0 && idx as usize < doc.node_count && text.Equal(NodeTag(doc, idx), b"select") && !doc.nodes[idx as usize].privateInput && GetAttr(doc, idx, b"multiple").is_none()
+    return idx > 0 && idx as usize < doc.node_count && text.Equal(NodeTag(doc, idx), b"select") && !doc.nodes[idx as usize].privateInput
 }
 
 func matchOption(doc: &Document, select: i32, query: []u8, byValue: bool) -> i32 {
@@ -105,14 +139,29 @@ func matchOption(doc: &Document, select: i32, query: []u8, byValue: bool) -> i32
 }
 
 func chooseOption(doc: &mut Document, idx: i32, data: []u8) -> bool {
-    guard selectControl(doc, idx) && connected(doc, idx) && !doc.nodes[idx as usize].disabled && data.len >= 1 && data.len <= 2048 && data[0] <= 1 else {
+    var changed = false
+    return updateOption(doc, idx, data, &mut changed)
+}
+
+func updateOption(doc: &mut Document, idx: i32, data: []u8, changed: &mut bool) -> bool {
+    guard selectControl(doc, idx) && connected(doc, idx) && !doc.nodes[idx as usize].disabled && !disabledByGroup(doc, idx) && data.len >= 1 && data.len <= 2048 && data[0] <= 3 else {
         return false
     }
-    let item = matchOption(doc, idx, data[1..], data[0] == 1)
+    let item = matchOption(doc, idx, data[1..], (data[0] & 1) != 0)
     guard item > 0 && !optionDisabled(doc, item) && GetAttr(doc, item, b"hidden").is_none() else {
         return false
     }
-    doc.nodes[idx as usize].chosen = item
+    let select = (data[0] & 2) == 0
+    if multipleSelect(doc, idx) {
+        *changed = markedOption(doc, item) != select
+        setMarked(doc, item, select)
+    } else {
+        if !select {
+            return false
+        }
+        * changed = currentOption(doc, idx) != item
+        doc.nodes[idx as usize].chosen = item
+    }
     return true
 }
 
@@ -142,6 +191,7 @@ func listOptions(doc: &Document, graph: &AXGraph, query: []u8, mut out: []mut u8
         return 0
     }
     let current = currentOption(doc, idx)
+    let many = multipleSelect(doc, idx)
     var skip = protocol.GetU32Le(query, 4)
     var count: usize
     var pos = text.Put(out, 0, b"[")
@@ -161,7 +211,7 @@ func listOptions(doc: &Document, graph: &AXGraph, query: []u8, mut out: []mut u8
                 pos = text.Put(out, pos, b"{\"label\":\"")
                 pos = protocol.AppendJsonEscaped(out, pos, label)
                 pos = text.Put(out, pos, b"\"")
-                if item == current {
+                if item == current || (many && markedOption(doc, item)) {
                     pos = text.Put(out, pos, b",\"selected\":true")
                 }
                 if optionDisabled(doc, item) {
@@ -260,7 +310,7 @@ func selectProperty(vm: &mut Runtime, doc: &Document, idx: i32, key: str) -> Val
         })
     }
     var options: Value
-    if key == "options" {
+    if key == "options" || key == "selectedOptions" {
         options = allocObject(vm, JArray, 0)
     }
     var item = nextOption(doc, idx, 0)
@@ -269,7 +319,7 @@ func selectProperty(vm: &mut Runtime, doc: &Document, idx: i32, key: str) -> Val
         if key == "selectedIndex" && item == chosen {
             return num(count)
         }
-        if key == "options" {
+        if key == "options" || (key == "selectedOptions" && (chosen == item || (multipleSelect(doc, idx) && markedOption(doc, item)))) {
             jsPush(vm, options, element(item))
         }
         item = nextOption(doc, idx, item)

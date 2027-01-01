@@ -34,12 +34,14 @@ func startPage(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mu
     let startHtml = protocol.PutField(payload[..], local, session)
     let endHtml = text.Put(payload[..], startHtml, html)
     var request: [protocol.PAIR_BYTES]u8
-    let flags = if policy.web_resources {
+    var flags = if policy.web_resources {
         12u8
     } else {
         4u8
     }
-    if !trial {
+    if trial {
+        flags |= protocol.TRIAL_DOCUMENT
+    } else {
         beginRecording(base, payload[..endHtml], flags, get && shared.len == 0 && session.len == 0)
     }
     let reply = ipcCall(origin, protocol.OP_LOAD_DOC, flags, payload[..endHtml], request[..])

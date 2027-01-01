@@ -166,9 +166,9 @@ func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
 }
 
 func checkInvalid(extra: []str) uses /proc:exec, /clock:ro, /io/stdout:wo {
-    var args = ["--mcp-stdio", "--desktop-web", "--review", "--allow-origin", "www.calculatorsoup.com", "https://www.calculatorsoup.com/calculators/math/fractions.php", "", "", "", ""]
+    var args = ["--mcp-stdio", "--desktop-web", "--review", "https://www.calculatorsoup.com/calculators/math/fractions.php", "", "", "", ""]
     for i in 0..extra.len {
-        args[6 + i] = extra[i]
+        args[4 + i] = extra[i]
     }
     var b: Browser
     var env: [0]str
@@ -177,7 +177,7 @@ func checkInvalid(extra: []str) uses /proc:exec, /clock:ro, /io/stdout:wo {
     } else {
         "./meo"
     }
-    let child = proc.start_pipes(bin, args[..6 + extra.len], env[..], "", &mut b.writer, &mut b.reader)
+    let child = proc.start_pipes(bin, args[..4 + extra.len], env[..], "", &mut b.writer, &mut b.reader)
     assert(child.err == 0)
     let input = taskRef(&b, "textbox", "numerator 1")
     let button = taskRef(&b, "button", "Calculate")
@@ -195,9 +195,9 @@ func checkInvalid(extra: []str) uses /proc:exec, /clock:ro, /io/stdout:wo {
 // Use the shipping executable, with no scripted input cell. A request for
 // approval must stay pending even when other agent flags grant live writes.
 func previewForecast(extra: []str) uses /proc:exec, /clock:ro, /io/stdout:wo {
-    var args = ["--mcp-stdio", "--desktop-web", "--review", "--allow-mutate", "--allow-post-origin", "https://forecast.weather.gov", "--allow-origin", "www.spc.noaa.gov", "--allow-origin", "forecast.weather.gov", "https://www.spc.noaa.gov/", "", "", "", ""]
+    var args = ["--mcp-stdio", "--desktop-web", "--review", "--allow-mutate", "https://www.spc.noaa.gov/", "", "", "", ""]
     for i in 0..extra.len {
-        args[11 + i] = extra[i]
+        args[5 + i] = extra[i]
     }
     var b: Browser
     var env: [0]str
@@ -206,7 +206,7 @@ func previewForecast(extra: []str) uses /proc:exec, /clock:ro, /io/stdout:wo {
     } else {
         "./meo"
     }
-    let child = proc.start_pipes(bin, args[..11 + extra.len], env[..], "", &mut b.writer, &mut b.reader)
+    let child = proc.start_pipes(bin, args[..5 + extra.len], env[..], "", &mut b.writer, &mut b.reader)
     assert(child.err == 0)
     let id = taskRef(&b, "textbox", "Enter ZIP")
     var buf: [320]u8

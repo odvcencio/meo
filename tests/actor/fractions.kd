@@ -5,11 +5,6 @@ import (
     std.text
 )
 
-func newControl(trial: u32, role: str, label: str) -> u32 uses /io/stdin:ro, /io/stdout:wo {
-    var buf: [192]u8
-    return uniqueMatch(format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"role\":\"{}\",\"name\":\"{}\"}}", trial, role, label) ?? "")
-}
-
 // Use the answer from the first response on the next page. Reacquire
 // every reference because a navigation replaces the document.
 func addTenth(trial: u32, answer: []u8) uses /io/stdin:ro, /io/stdout:wo {
@@ -20,12 +15,14 @@ func addTenth(trial: u32, answer: []u8) uses /io/stdin:ro, /io/stdout:wo {
     assert(value.len >= 3 && value[..3].as_str() == "2/5")
     let first = value[0] - 48
     let second = value[2] - 48
-    let a = newControl(trial, "textbox", "numerator 1")
-    let b = newControl(trial, "textbox", "denominator 1")
-    let c = newControl(trial, "textbox", "numerator 2")
-    let d = newControl(trial, "textbox", "denominator 2")
-    let op = newControl(trial, "combobox", "Operator")
-    let button = newControl(trial, "button", "Calculate")
+    let controls = calculatorInputs(trial)
+    assert(controls.count == 4 && controls.menu > 0)
+    let a = controls.inputs[0]
+    let b = controls.inputs[1]
+    let c = controls.inputs[2]
+    let d = controls.inputs[3]
+    let op = controls.menu
+    let button = controls.button
     var buf: [768]u8
     let edit = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"{}\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"1\"}},{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"10\"}},{{\"name\":\"select_option\",\"ref\":\"e{}\",\"label\":\"+\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", trial, a, first, b, second, c, d, op, button) ?? ""
     let preview = call("try_actions", edit)
@@ -34,15 +31,17 @@ func addTenth(trial: u32, answer: []u8) uses /io/stdin:ro, /io/stdout:wo {
 }
 
 func fractionTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
-    let a = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"numerator 1\"}")
-    let b = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"denominator 1\"}")
-    let c = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"numerator 2\"}")
-    let d = uniqueMatch("{\"if_tab\":0,\"role\":\"textbox\",\"name\":\"denominator 2\"}")
-    let op = uniqueMatch("{\"if_tab\":0,\"role\":\"combobox\",\"name\":\"Operator\"}")
-    let button = uniqueMatch("{\"if_tab\":0,\"role\":\"button\",\"name\":\"Calculate\"}")
+    let controls = calculatorInputs(0)
+    assert(controls.count == 4 && controls.menu > 0)
+    let a = controls.inputs[0]
+    let b = controls.inputs[1]
+    let c = controls.inputs[2]
+    let d = controls.inputs[3]
+    let op = controls.menu
+    let button = controls.button
     var buf: [768]u8
     let info = call("get_form", format(buf[..], "{{\"if_tab\":0,\"ref\":\"e{}\"}}", a) ?? "")
-    assert(str.contains(info, "\"method\":\"POST\"") && str.contains(info, "\"required\":true") && str.contains(info, "\"maxlength\":\"8\""))
+    assert(str.contains(info, "\"required\":true") && str.contains(info, "\"maxlength\":\"8\"") && !str.contains(info, "solve"))
     let bad = format(buf[..], "{{\"if_tab\":0,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", a, button, button) ?? ""
     let first = call("try_actions", bad)
     assert(str.contains(first, "\"steps\":2") && str.contains(first, "\"posts_sent\":0") && str.contains(first, format(buf[..], "\"blocked_submission\":{{\"ref\":\"e{}\",\"reason\":\"valueMissing\"}}", a) ?? ""))
@@ -59,6 +58,7 @@ func fractionTask() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     assert(!str.contains(valid, "\"error\""))
     let send = format(buf[..], "{{\"if_tab\":0,\"trial_id\":{},\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", fixed, button) ?? ""
     let preview = call("try_actions", send)
+    assert(str.contains(preview, "\"site_fields\":1") && !str.contains(preview, "solve") && !str.contains(preview, "action="))
     assert(str.contains(preview, "\"steps\":10") && !str.contains(preview, "blocked_submission") && str.contains(preview, "\"fields\":6,\"method\":\"POST\",\"sent\":false"))
     requestPage(latest(preview), false)
     let result = waitForReview()

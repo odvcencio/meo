@@ -140,7 +140,6 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     var vw: i32 = 960i32
     var vh: i32 = 640i32
     var tx: [524288]u8
-    var preset: protocol.FormDefault
     while true {
         let nRes = cell.ReadFrameStdio(rx[..], rx.len)
         if nRes.err != 0 {
@@ -154,6 +153,10 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
         }
         let pay = payOpt.val
         hdr.flags &= 127u8
+        let trial = hdr.op == protocol.OP_LOAD_DOC && (hdr.flags & protocol.TRIAL_DOCUMENT) != 0
+        if trial {
+            hdr.flags -= protocol.TRIAL_DOCUMENT
+        }
         let web = hdr.op == protocol.OP_LOAD_DOC && hdr.flags == 12
         if web {
             hdr.flags = 4
@@ -165,16 +168,6 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
         if hdr.op == protocol.OP_METRICS && pay.len == protocol.advances.len {
             let _copied = text.Put(protocol.advances[..], 0, pay)
             sendResp(protocol.OP_RESP_OK, b"ok")
-            continue
-        }
-        if hdr.op == protocol.OP_FORM_DEFAULT {
-            let item = protocol.ParseDefault(pay)
-            if item.is_none() {
-                sendResp(protocol.OP_RESP_ERR, b"bad form default")
-                continue
-            }
-            preset = item.val
-            sendResp(protocol.OP_RESP_OK, b"")
             continue
         }
         if hdr.op == protocol.OP_STORAGE {
@@ -276,8 +269,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                     sendResp(protocol.OP_RESP_ERR, b"document too large")
                     continue
                 }
-                engine.ParseWithDefault(&mut doc, pay[start..], preset)
-                preset = protocol.FormDefault.{  }
+                engine.ParsePage(&mut doc, pay[start..], trial)
                 if hdr.flags == 1 || hdr.flags == 2 || hdr.flags == 3 || hdr.flags == 4 {
                     let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
                     if size == 0 {
@@ -436,22 +428,20 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             } else if (hdr.op == protocol.OP_ACT_CLICK || hdr.op == protocol.OP_ACT_TYPE || hdr.op == protocol.OP_ACT_SELECT) && pay.len >= 4 {
                 target = engine.FindDomByRef(&ax, protocol.GetU32Le(pay, 0))
             }
-            if target < 0i32 || target as usize >= visible.node_count || visible.nodes[target as usize].disabled || (hdr.flags == 1 && (editor.active || visible.nodes[target as usize].privateInput)) {
+            if target < 0i32 || target as usize >= visible.node_count || visible.nodes[target as usize].disabled || engine.disabledByGroup(visible, target) || (hdr.flags == 1 && (editor.active || visible.nodes[target as usize].privateInput)) {
                 sendResp(protocol.OP_RESP_ERR, b"unavailable control")
                 continue
             }
             var selectionChanged = false
             if hdr.op == protocol.OP_ACT_SELECT {
                 if !engine.selectControl(&doc, target) {
-                    sendResp(protocol.OP_RESP_ERR, b"not a native single select")
+                    sendResp(protocol.OP_RESP_ERR, b"not a native select")
                     continue
                 }
-                let old = engine.currentOption(&doc, target)
-                if !engine.chooseOption(&mut doc, target, pay[4..]) {
+                if !engine.updateOption(&mut doc, target, pay[4..], &mut selectionChanged) {
                     sendResp(protocol.OP_RESP_ERR, b"option unavailable")
                     continue
                 }
-                selectionChanged = old != engine.currentOption(&doc, target)
                 activate = false
             }
             let previous = focused(&doc)

@@ -89,7 +89,9 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
         var roleOpt = GetAttr(doc, idx, b"role")
         if roleOpt.is_none() {
             let toggle = toggleKind(doc, idx)
-            roleOpt = if selectControl(doc, idx) {
+            roleOpt = if multipleSelect(doc, idx) {
+                some(b"listbox")
+            } else if selectControl(doc, idx) {
                 some(b"combobox")
             } else if toggle == Checkbox {
                 some(b"checkbox")
@@ -150,7 +152,7 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
             }
             let slot = g.count
             g.count += 1
-            g.nodes[slot] = protocol.AXNode.{ ref_id: idx as u32, dom_node: idx as u32, depth: depth, focusable: focusable, focused: nd.focused, multiline: multiline, checked: nd.checked, disabled: nd.disabled, taint: protocol.TAINT_UNTRUSTED_WEB, x: nd.lx, y: nd.ly, w: nd.lw, h: nd.lh, role_off: ro, role_len: rl, name_off: no, name_len: nl, val_off: vo, val_len: vl, href_off: ho, href_len: hl }
+            g.nodes[slot] = protocol.AXNode.{ ref_id: idx as u32, dom_node: idx as u32, depth: depth, focusable: focusable, focused: nd.focused, multiline: multiline, checked: nd.checked, disabled: nd.disabled || disabledByGroup(doc, idx), taint: protocol.TAINT_UNTRUSTED_WEB, x: nd.lx, y: nd.ly, w: nd.lw, h: nd.lh, role_off: ro, role_len: rl, name_off: no, name_len: nl, val_off: vo, val_len: vl, href_off: ho, href_len: hl }
             nextDepth = depth + 1u16
         }
     }

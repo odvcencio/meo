@@ -2,39 +2,6 @@ pkg meo.engine
 
 import meo.protocol
 
-test "only an exact launcher constant on a self POST can accompany public fields" {
-    var doc: Document
-    let allowed = protocol.ParseDefault(b"mode=estimate")
-    assert(allowed.is_some() && protocol.ParseDefault(b"").is_none() && protocol.ParseDefault(b"mode=one&other=two").is_none())
-    assert(protocol.ParseDefault(b"name=").is_none() && protocol.ParseDefault(b"a=b=c").is_none())
-    let html = b"<form method=post><input name=qty value=2><input type=hidden name=mode value=estimate id=m><input name=token type=hidden value=omit><button id=b>Go</button></form>"
-    ParseWithDefault(&mut doc, html, allowed.val)
-    ApplyStyles(&mut doc)
-    let base = b"https://shop.example/quote"
-    let button = FindById(&doc, b"b")
-    let hidden = FindById(&doc, b"m")
-    assert(!str.contains(doc.pool[..doc.pool_len].as_str(), "estimate") && !str.contains(doc.pool[..doc.pool_len].as_str(), "omit"))
-    assert(GetAttr(&doc, hidden, b"value").is_none() && !replaceField(&mut doc, hidden, b"changed"))
-    var out: [1024]u8
-    var st: ScriptState
-    InitScript(&mut st)
-    let n = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
-    var offset: usize
-    assert(n > 0 && protocol.ReadField(out[..n], 1, &mut offset).is_some())
-    assert(out[offset + 1..n].as_str() == "qty=2&mode=estimate")
-    let direct = Submit(&mut st, &mut doc, button, false, base, out[..])
-    assert(!str.contains(out[..direct].as_str(), "estimate"))
-    assert(SetAttr(&mut doc, button, b"formaction", b"/elsewhere"))
-    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
-    ParseWithDefault(&mut doc, html, protocol.ParseDefault(b"mode=other").val)
-    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0)
-    ParseWithDefault(&mut doc, b"<form method=post><input type=hidden name=mode value=estimate><input type=hidden name=mode value=estimate><button id=b>Go</button></form>", allowed.val)
-    assert(doc.presetField < 0)
-    ParseHtml(&mut doc, html)
-    let normal = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
-    assert(normal > 0 && !str.contains(out[..normal].as_str(), "estimate"))
-}
-
 test "a submit listener may disable its button but cancellation survives nested validation" {
     var doc: Document
     ParseHtml(&mut doc, b"<form method=post><input name=q value=public><input name=go type=submit id=send value=Send></form>")

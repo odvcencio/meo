@@ -17,38 +17,6 @@ struct Snapshot {
 
 var trialCells: [3]cell.CellHandle
 
-func configureDefault(h: &mut cell.CellHandle, page: []u8) -> bool uses /proc:exec {
-    if defaultPage.len == 0 || page.as_str() != defaultPage {
-        return true
-    }
-    var out: [32]u8
-    return ipcCall(h, protocol.OP_FORM_DEFAULT, 0, publicDefault.pair[..publicDefault.size], out[..]).is_some()
-}
-
-// Do not let a renderer, an action override or a body-preserving redirect
-// move a launcher's public constant to a different endpoint.
-func matchesDefault(t: &mut agent.Trial) -> bool {
-    t.presetRow = 0
-    if defaultPage.len == 0 || t.page[..t.pageLen].as_str() != defaultPage || t.post.size == 0 {
-        return true
-    }
-    if t.url[..t.urlLen].as_str() != defaultPage {
-        return false
-    }
-    var found = false
-    for i in 0..t.post.count {
-        let field = &t.post.fields[i]
-        if text.Equal(field.name[..field.nameLen], publicDefault.key()) {
-            if found || !text.Equal(field.value[..field.valueLen], publicDefault.value()) {
-                return false
-            }
-            found = true
-            t.presetRow = i + 1
-        }
-    }
-    return found
-}
-
 var outcomes: [3]Snapshot
 
 var initial: Snapshot
@@ -192,7 +160,7 @@ func runTrial(h: &mut cell.CellHandle, t: &mut agent.Trial, start: usize, policy
             }
             t.invalidField = 0
             t.invalidReason = 0
-            return agent.ReviewDestination(t, policy, t.page[..t.pageLen], reply.val) && matchesDefault(t)
+            return agent.ReviewDestination(t, policy, t.page[..t.pageLen], reply.val)
         }
     }
     return true
@@ -334,6 +302,16 @@ func trialStatus(mut out: []mut u8) -> usize {
                 b",\"cross_origin\":false"
             })
             if t.post.size > 0 {
+                if t.post.siteMask != 0 {
+                    var supplied: u32
+                    for index in 0..t.post.count {
+                        if t.post.fromSite(index) {
+                            supplied += 1
+                        }
+                    }
+                    p = text.Put(out, p, b",\"site_fields\":")
+                    p = protocol.appendU32Ascii(out, p, supplied)
+                }
                 p = text.Put(out, p, b",\"fields\":")
                 p = protocol.appendU32Ascii(out, p, t.post.count as u32)
                 p = text.Put(out, p, b",\"method\":\"POST\",\"sent\":false,\"url\":\"")
@@ -482,7 +460,7 @@ func advancePage(index: usize, policy: &protocol.PolicyEnvelope, broker: &mut ce
         session = second.val
     }
     release(h)
-    if !freshRenderer(false, h) || !configureDefault(h, target) || !startPage(h, body, target, broker, policy, false, true, shared, session) {
+    if !freshRenderer(false, h) || !startPage(h, body, target, broker, policy, false, true, shared, session) {
         return false
     }
     let hash = text.FindByte(target, 35)
@@ -557,7 +535,7 @@ func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell
         if status != 0 && t.post.size > 0 {
             t.posts += 1
         }
-        if protocol.RedirectStatus(status) && agent.ReviewRedirect(t, &public, status, next[..length]) && matchesDefault(t) {
+        if protocol.RedirectStatus(status) && agent.ReviewRedirect(t, &public, status, next[..length]) {
             r.pending = true
             r.recommended = r.selected
             r.status = "redirect"

@@ -51,6 +51,9 @@ test "trial plans allow bounded visible input without granting a live capability
     assert(!ParseSteps(b"[{\"name\":\"click\",\"ref\":\"e0\"}]", &mut t))
     assert(!ParseSteps(b"[{\"name\":\"click\",\"ref\":\"e3\",\"if_tab\":1}]", &mut t))
     assert(!ParseSteps(b"[{\"name\":\"select_option\",\"ref\":\"e4\",\"label\":\"A\",\"value\":\"B\"}]", &mut t))
+    assert(!ParseSteps(b"[{\"name\":\"select_option\",\"ref\":\"e4\",\"label\":\"A\",\"selected\":\"false\"}]", &mut t))
+    assert(ParseSteps(b"[{\"name\":\"select_option\",\"ref\":\"e4\",\"label\":\"A\",\"selected\":false}]", &mut t))
+    assert(StepName(&t.steps[0]) == "Deselect label" && StepPayload(&t.steps[0], wire[..]) == 6 && wire[4] == 2)
     assert(!ParseSteps(b"[{\"name\":\"press_key\",\"key\":\"Enter\"}]", &mut t))
     assert(!ParseSteps(b"[{\"name\":\"type_text\",\"ref\":\"e1\",\"text\":\"first\\nsecond\"}]", &mut t))
     assert(!ParseSteps(b"[{\"name\":\"type_text\",\"ref\":\"e1\",\"text\":\"bad\\u202evalue\"}]", &mut t))
@@ -299,6 +302,8 @@ test "agents can page the document and inspect choices before mutation is grante
     assert(ParseToolCall(&p, b"{\"name\":\"get_a11y_tree\",\"arguments\":{\"offset\":-1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
     p.allow_mutate = true
     assert(ParseToolCall(&p, select, &mut act, &mut msg) == MCP_OK && act.kind == ACT_SELECT && act.arg_buf[0] == 0 && act.arg_buf[1..act.arg_len].as_str() == "Tiếng Việt")
+    assert(ParseToolCall(&p, b"{\"name\":\"select_option\",\"arguments\":{\"ref\":\"e1\",\"value\":\"vi\",\"selected\":false}}", &mut act, &mut msg) == MCP_OK && act.arg_buf[0] == 3)
+    assert(ParseToolCall(&p, b"{\"name\":\"select_option\",\"arguments\":{\"ref\":\"e1\",\"value\":\"vi\",\"selected\":0}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
     assert(ParseToolCall(&p, scroll, &mut act, &mut msg) == MCP_OK && act.ref_id == 9555)
     assert(ParseToolCall(&p, b"{\"name\":\"scroll_to\",\"arguments\":{\"ref\":\"e5\",\"y\":1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
     assert(ParseToolCall(&p, b"{\"name\":\"select_option\",\"arguments\":{\"ref\":\"e1\",\"value\":\"vi\",\"label\":\"en\"}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)

@@ -51,7 +51,7 @@ test "POST review pins serialized bytes and checks both origins against public h
     var t: Trial
     assert(ReviewDestination(&mut t, &policy, base, buf[..n]))
     assert(t.post.count == 3 && t.post.size == body.len)
-    assert(t.post.fields[0].value[..t.post.fields[0].valueLen].as_str() == "Mèo & Tokyo")
+    assert(t.post.values[..t.post.fields[0].valueLen].as_str() == "Mèo & Tokyo")
     assert(t.post.fields[1].name[..1].as_str() == "x" && t.post.fields[2].valueLen == 0)
     buf[n - 1] = 0
     assert(text.Equal(t.post.wire[..t.post.size], body))
@@ -109,9 +109,59 @@ test "redirects switch POST to GET or preserve the exact body behind a second ap
     }
 }
 
+test "site field annotations stay off the wire and cannot cross an origin on redirect" {
+    let policy = protocol.DefaultPolicy()
+    let base = b"https://a.test/start"
+    var buf: [512]u8
+    buf[0] = protocol.SITE_POST
+    let body = b"\x00q=lookup&stage=second"
+    let start = protocol.PutField(buf[..], 1, b"/submit")
+    let end = text.Put(buf[..], start, body)
+    var t: Trial
+    assert(!ReviewDestination(&mut t, &policy, base, buf[..end + 4]))
+    protocol.PutU32Le(buf[..], end, 4)
+    assert(!ReviewDestination(&mut t, &policy, base, buf[..end + 4]))
+    protocol.PutU32Le(buf[..], end, 2)
+    assert(ReviewDestination(&mut t, &policy, base, buf[..end + 4]))
+    assert(!t.post.fromSite(0) && t.post.fromSite(1) && !t.post.fromSite(2))
+    assert(ReviewRedirect(&mut t, &policy, 307, b"https://a.test/more"))
+    let other = ["https://a.test:9000/", "https://b.test/"]
+    for url in other {
+        assert(!ReviewRedirect(&mut t, &policy, 308, url.bytes()))
+        assert(!ReviewRedirect(&mut t, &policy, 307, url.bytes()))
+        var rejected: Trial
+        let pos = protocol.PutField(buf[..], 1, url.bytes())
+        let tail = text.Put(buf[..], pos, body)
+        protocol.PutU32Le(buf[..], tail, 2)
+        assert(!ReviewDestination(&mut rejected, &policy, base, buf[..tail + 4]))
+    }
+    assert(t.post.siteMask == 2 && text.Equal(t.post.wire[..t.post.size], body))
+    assert(ReviewRedirect(&mut t, &policy, 303, b"https://b.test/"))
+    assert(t.crossOrigin && t.post.size == 0 && t.post.siteMask == 0)
+}
+
+test "the last reviewable field can be site supplied and one more fails closed" {
+    let policy = protocol.DefaultPolicy()
+    var buf: [512]u8
+    buf[0] = protocol.SITE_POST
+    let start = protocol.PutField(buf[..], 1, b"/next")
+    var n = text.Put(buf[..], start, b"\x00k=1")
+    for i in 1..protocol.FORM_FIELDS {
+        n = text.Put(buf[..], n, b"&k=2")
+    }
+    protocol.PutU32Le(buf[..], n, 0x80000000u32)
+    var t: Trial
+    assert(ReviewDestination(&mut t, &policy, b"https://a.test/", buf[..n + 4]))
+    assert(t.post.count == 32 && t.post.lines == 32 && t.post.fromSite(31))
+    n = text.Put(buf[..], n, b"&k=3")
+    protocol.PutU32Le(buf[..], n, 1)
+    assert(!ReviewDestination(&mut t, &policy, b"https://a.test/", buf[..n + 4]))
+    assert(t.post.size == 0)
+}
+
 test "POST field display rejects ambiguous encodings and incomplete fields" {
     var post: Submission
-    let invalid = ["", "\x02k=v", "\x00k=v&", "\x00=v", "\x00k", "\x00k=%zz", "\x00k=%00", "\x00k=a%0Ab", "\x00k=%E2%80%AE", "\x00k=a&k=%FF", "\x00k=1&k=2&k=3&k=4&k=5&k=6&k=7&k=8&k=9&k=a&k=b&k=c&k=d&k=e&k=f&k=g&k=h"]
+    let invalid = ["", "\x02k=v", "\x00k=v&", "\x00=v", "\x00k", "\x00k=%zz", "\x00k=%00", "\x00k=a%0Ab", "\x00k=%E2%80%AE", "\x00k=a&k=%FF"]
     for body in invalid {
         assert(!ReviewBody(&mut post, body.bytes()) && post.size == 0)
     }
@@ -119,7 +169,7 @@ test "POST field display rejects ambiguous encodings and incomplete fields" {
     data[0] = 1
     let wire = format(data[1..], "--{}\r\nContent-Disposition: form-data; name=\"topic\"\r\n\r\nMèo\r\n--{}--\r\n", protocol.FORM_BOUNDARY, protocol.FORM_BOUNDARY) ?? ""
     assert(ReviewBody(&mut post, data[..1 + wire.len]))
-    assert(post.count == 1 && post.fields[0].name[..5].as_str() == "topic" && post.fields[0].value[..4].as_str() == "Mèo")
+    assert(post.count == 1 && post.fields[0].name[..5].as_str() == "topic" && post.values[..4].as_str() == "Mèo")
     assert(!ReviewBody(&mut post, data[..wire.len]))
     assert(!ReviewBody(&mut post, data[..wire.len + 2]))
     let file = format(data[1..], "--{}\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"x\"\r\n\r\nx\r\n--{}--\r\n", protocol.FORM_BOUNDARY, protocol.FORM_BOUNDARY) ?? ""

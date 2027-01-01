@@ -1,0 +1,97 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+test "only the original reviewed form can post server fields in document order" {
+    let html = b"<input form=f name=stage type=hidden value='part&amp;one'><form id=f method=post action='/send'><input name=q value=hello><input value=canary type=hidden id=h name=stage><input type=hidden name=empty><input type=hidden disabled name=x value=skip><input name=otp autocomplete=one-time-code type=hidden value=private><input name=p type=password value=private><fieldset disabled><legend><input name=ok value=yes></legend><input id=blocked name=x required><legend><input name=no value=no></legend><input type=hidden name=secret value=no></fieldset><button id=go>Send</button><button id=get formmethod=get>Search</button><button id=cross formaction='https://b.test/send'>Other</button></form><form id=g method=post><input name=other value=1><button id=other>Send</button></form>"
+    let base = b"https://a.test/start"
+    var doc: Document
+    ParsePage(&mut doc, html, true)
+    ApplyStyles(&mut doc)
+    let hidden = FindById(&doc, b"h")
+    let button = FindById(&doc, b"go")
+    assert(GetAttr(&doc, hidden, b"value").is_none() && !SetAttr(&mut doc, hidden, b"value", b"replacement"))
+    assert(text.Find(doc.pool[..doc.pool_len], b"canary").is_none())
+    assert(text.Find(doc.siteValues[..doc.siteUsed], b"private").is_none())
+    assert(!replaceField(&mut doc, FindById(&doc, b"blocked"), b"x"))
+    var graph: AXGraph
+    BuildAXGraph(&doc, &mut graph)
+    var query: [8]u8
+    protocol.PutU32Le(query[..], 0, button as u32)
+    var out: [4096]u8
+    let info = inspectForm(&doc, &graph, base, query[..], out[..])
+    assert(info > 0 && !str.contains(out[..info].as_str(), "stage") && !str.contains(out[..info].as_str(), "canary"))
+    var st: ScriptState
+    InitScript(&mut st)
+    let n = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    assert(n > 5 && out[0] == protocol.SITE_POST)
+    var start: usize
+    assert((protocol.ReadField(out[..n], 1, &mut start) ?? b"").as_str() == "https://a.test/send")
+    assert(out[start..n - 4].as_str() == "\x00stage=part%26one&q=hello&stage=canary&empty=&ok=yes")
+    assert(protocol.GetU32Le(out[..n], n - 4) == 13)
+    let search = SubmitInput(&mut st, &mut doc, FindById(&doc, b"get"), false, true, base, out[..])
+    assert(out[..search].as_str() == "https://a.test/send?q=hello&ok=yes")
+    let foreign = SubmitInput(&mut st, &mut doc, FindById(&doc, b"cross"), false, true, base, out[..])
+    assert(out[0] == protocol.PAGE_POST && out[..foreign].as_str().ends_with("\x00q=hello&ok=yes"))
+    let direct = Submit(&mut st, &mut doc, button, false, base, out[..])
+    assert(direct > 0 && out[0] == protocol.PAGE_POST && !str.contains(out[..direct].as_str(), "canary"))
+    assert(SetAttr(&mut doc, hidden, b"form", b"g"))
+    let moved = SubmitInput(&mut st, &mut doc, FindById(&doc, b"other"), false, true, base, out[..])
+    assert(out[0] == protocol.PAGE_POST && out[..moved].as_str().ends_with("\x00other=1"))
+    let oldSize = doc.siteUsed
+    ParseHtml(&mut doc, html)
+    assert(oldSize > 0 && doc.siteUsed == 0)
+    for i in 0..oldSize {
+        assert(doc.siteValues[i] == 0)
+    }
+}
+
+test "validation and repeated names follow the live tree when a page moves controls" {
+    var doc: Document
+    ParsePage(&mut doc, b"<form id=f method=post><input required name=item id=a><input required name=item id=b><input type=hidden name=stage value=next><button id=go>Send</button></form>", true)
+    var st: ScriptState
+    InitScript(&mut st)
+    let a = FindById(&doc, b"a")
+    let b = FindById(&doc, b"b")
+    let button = FindById(&doc, b"go")
+    let base = b"https://a.test/"
+    var out: [512]u8
+    assert(runClassic(&mut st, &mut doc, b"document.querySelector('form').appendChild(document.querySelector('#a'))"))
+    ApplyStyles(&mut doc)
+    assert(SubmitInput(&mut st, &mut doc, button, false, true, base, out[..]) == 0 && doc.invalidField == b)
+    assert(replaceField(&mut doc, b, b"first") && replaceField(&mut doc, a, b"last"))
+    let n = SubmitInput(&mut st, &mut doc, button, false, true, base, out[..])
+    assert(n > 4 && out[0] == protocol.SITE_POST && protocol.GetU32Le(out[..], n - 4) == 2)
+    assert(out[..n - 4].as_str().ends_with("\x00item=first&stage=next&item=last"))
+}
+
+test "multipart site fields round trip without truncating oversized values" {
+    var doc: Document
+    let base = b"https://a.test/"
+    let head = b"<form method=post enctype='multipart/form-data'><input name=step type=hidden value='"
+    let tail = b"'><button id=go>Next</button></form>"
+    var html: [5000]u8
+    let begin = text.Put(html[..], 0, head)
+    for i in 0..4097 {
+        html[begin + i] = 65
+    }
+    var st: ScriptState
+    InitScript(&mut st)
+    var out: [protocol.FORM_REQUEST]u8
+    let lengths = [4097usize, 4096usize]
+    for length in lengths {
+        let end = text.Put(html[..], begin + length, tail)
+        ParsePage(&mut doc, html[..end], true)
+        ApplyStyles(&mut doc)
+        let size = SubmitInput(&mut st, &mut doc, FindById(&doc, b"go"), false, true, base, out[..])
+        if length > 4096 {
+            assert(size == 1 && out[0] == 0)
+        } else {
+            assert(size > length && out[0] == protocol.SITE_POST && protocol.GetU32Le(out[..size], size - 4) == 1)
+            assert(text.Find(out[..size], html[begin..begin + length]).is_some())
+        }
+    }
+}

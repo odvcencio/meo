@@ -10,15 +10,30 @@ import (
 struct Submission {
     wire: [protocol.FORM_BYTES + 1]u8,
     size: usize,
-    fields: [16]FormField,
+    fields: [protocol.FORM_FIELDS]FormField,
     count: usize,
+    siteMask: u32,
+    values: [protocol.FORM_BYTES]u8,
+    used: usize,
+    rows: [256]FieldLine,
+    lines: usize,
 }
 
 struct FormField {
     name: [64]u8,
     nameLen: usize,
-    value: [192]u8,
+    offset: usize,
     valueLen: usize,
+}
+
+struct FieldLine {
+    field: usize,
+    start: usize,
+    end: usize,
+}
+
+func (post: &Submission) fromSite(index: usize) -> bool {
+    return index < post.count && (post.siteMask & (1u32 << (index as u32))) != 0
 }
 
 func fieldPart(raw: []u8, encoded: bool, mut buf: []mut u8) -> ?usize {
@@ -33,7 +48,7 @@ func fieldPart(raw: []u8, encoded: bool, mut buf: []mut u8) -> ?usize {
         return none
     }
     // Accept exactly the serialization produced by the form encoder.
-    var canonical: [576]u8
+    var canonical: [protocol.FORM_BYTES]u8
     let check = text.EncodeUrl(decoded.val, canonical[..])
     if check.is_none() || !text.Equal(check.val, raw) {
         return none
@@ -47,12 +62,31 @@ func addField(post: &mut Submission, key: []u8, value: []u8, encoded: bool) -> b
     }
     let item = &mut post.fields[post.count]
     let n = fieldPart(key, encoded, item.name[..])
-    let v = fieldPart(value, encoded, item.value[..])
-    guard n.is_some() && v.is_some() && ReviewText(item.name[..n.val], 230) && ReviewText(item.value[..v.val], 458) else {
+    let v = fieldPart(value, encoded, post.values[post.used..])
+    guard n.is_some() && v.is_some() && ReviewText(item.name[..n.val], 230) && ReviewText(post.values[post.used..post.used + v.val], 2147483647) else {
         return false
     }
     item.nameLen = n.val
+    item.offset = post.used
     item.valueLen = v.val
+    // Freeze page breaks alongside the exact body. An empty field
+    // still gets a row and a long value must fit in its entirety.
+    let end = post.used + v.val
+    while true {
+        if post.lines == post.rows.len {
+            return false
+        }
+        let width = protocol.Fit(post.values[post.used..end], 458, 5, false)
+        if width == 0 && post.used != end {
+            return false
+        }
+        post.rows[post.lines] = FieldLine.{ field: post.count, start: post.used, end: post.used + width }
+        post.lines += 1
+        post.used += width
+        if post.used == end {
+            break
+        }
+    }
     post.count += 1
     return true
 }
@@ -105,8 +139,7 @@ func readMultipart(post: &mut Submission, data: []u8) -> bool {
 }
 
 func ReviewBody(post: &mut Submission, data: []u8) -> bool {
-    post.size = 0
-    post.count = 0
+    *post = Submission.{  }
     guard data.len > 0 && data.len <= post.wire.len else {
         return false
     }
@@ -153,7 +186,8 @@ func ReviewDestination(t: &mut Trial, policy: &protocol.PolicyEnvelope, base: []
     guard base.as_str().starts_with("https://") && packet.len > 0 else {
         return false
     }
-    let post = packet[0] == protocol.PAGE_POST
+    let site = packet[0] == protocol.SITE_POST
+    let post = site || packet[0] == protocol.PAGE_POST
     var offset: usize
     var ref = packet
     if post {
@@ -183,8 +217,23 @@ func ReviewDestination(t: &mut Trial, policy: &protocol.PolicyEnvelope, base: []
     let source = base[..from.val.path_off]
     t.crossOrigin = !protocol.ClientOrigin(source, target)
     if post {
-        if !protocol.corsOrigin(source) || !ReviewText(base, SourceWidth * 2) || AddressLine(base, SourceWidth) == 0 || text.FindByte(target, 35).is_some() || !ReviewBody(&mut t.post, packet[offset..]) {
+        var end = packet.len
+        if site {
+            if t.crossOrigin || offset + 5 > end {
+                return false
+            }
+            end -= 4
+        }
+        if !protocol.corsOrigin(source) || !ReviewText(base, SourceWidth * 2) || AddressLine(base, SourceWidth) == 0 || text.FindByte(target, 35).is_some() || !ReviewBody(&mut t.post, packet[offset..end]) {
             return false
+        }
+        if site {
+            let bits = protocol.GetU32Le(packet, end)
+            if bits == 0 || (t.post.count < 32 && (bits >> (t.post.count as u32)) != 0) {
+                t.post = Submission.{  }
+                return false
+            }
+            t.post.siteMask = bits
         }
     }
     t.urlLen = n
@@ -202,11 +251,14 @@ func ReviewRedirect(t: &mut Trial, policy: &protocol.PolicyEnvelope, code: u16, 
     if !ReviewDestination(&mut target, policy, previous, next) || !text.Equal(next, target.url[..target.urlLen]) {
         return false
     }
-    t.redirectedPost = t.redirectedPost || t.post.size != 0
     if code == 301 || code == 302 || code == 303 {
+        t.redirectedPost = t.redirectedPost || t.post.size != 0
         t.post = Submission.{  }
-    } else if t.post.size > 0 && text.FindByte(next, 35).is_some() {
-        return false
+    } else if t.post.size > 0 {
+        if text.FindByte(next, 35).is_some() || (t.post.siteMask != 0 && target.crossOrigin) {
+            return false
+        }
+        t.redirectedPost = true
     }
     t.viaLen = text.Put(t.via[..], 0, previous)
     t.urlLen = text.Put(t.url[..], 0, next)

@@ -43,7 +43,7 @@ func replaceField(doc: &mut Document, idx: i32, value: []u8) -> bool {
         return false
     }
     let node = &doc.nodes[idx as usize]
-    if node.privateInput || node.disabled || GetAttr(doc, idx, b"disabled").is_some() || GetAttr(doc, idx, b"readonly").is_some() || protocol.eqAsciiCI(GetAttr(doc, idx, b"aria-readonly") ?? b"", b"true") {
+    if node.privateInput || node.disabled || disabledByGroup(doc, idx) || GetAttr(doc, idx, b"disabled").is_some() || GetAttr(doc, idx, b"readonly").is_some() || protocol.eqAsciiCI(GetAttr(doc, idx, b"aria-readonly") ?? b"", b"true") {
         return false
     }
     let tag = NodeTag(doc, idx)

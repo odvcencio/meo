@@ -113,6 +113,9 @@ struct DomNode {
     chosen: i32,
     disabled: bool,
     privateInput: bool,
+    siteOwner: i32,
+    siteOffset: u32,
+    siteLength: u32,
     fragment: bool,
     templateContents: i32,
     morphItem: bool,
@@ -150,8 +153,10 @@ struct Document {
     edit: FieldEdit,
     invalidField: i32,
     invalidReason: u8,
-    preset: protocol.FormDefault,
-    presetField: i32,
+    // Only original server controls in a trial can contribute site fields.
+    // Keep their bytes out of the DOM pool used by scripts and inspection.
+    siteValues: [32768]u8,
+    siteUsed: usize,
     backgrounds: [32]Backdrop,
     backgroundCount: usize,
     grids: [64]Grid,
@@ -379,8 +384,10 @@ func NewDocument(doc: &mut Document) {
     doc.edit.target = 0
     doc.invalidField = 0
     doc.invalidReason = 0
-    doc.preset = protocol.FormDefault.{  }
-    doc.presetField = 0
+    for i in 0..doc.siteUsed {
+        doc.siteValues[i] = 0
+    }
+    doc.siteUsed = 0
     doc.attr_count = 0
     doc.freeAttr = -1
     doc.pool_len = 0
@@ -683,12 +690,11 @@ func FindById(doc: &Document, id: []u8) -> i32 {
 }
 
 func ParseHtml(doc: &mut Document, html: []u8) {
-    ParseWithDefault(doc, html, protocol.FormDefault.{  })
+    ParsePage(doc, html, false)
 }
 
-func ParseWithDefault(doc: &mut Document, html: []u8, preset: protocol.FormDefault) {
+func ParsePage(doc: &mut Document, html: []u8, trial: bool) {
     NewDocument(doc)
-    doc.preset = preset
     var cur: i32
     var depth: usize
     var i: usize
@@ -798,6 +804,8 @@ func ParseWithDefault(doc: &mut Document, html: []u8, preset: protocol.FormDefau
             var delayed: [4096]u8
             var valueLen: usize
             var hasValue: bool
+            var oversized = false
+            var credential = false
             var selfClose = false
             while i < html.len {
                 while i < html.len && isWs(html[i]) {
@@ -854,11 +862,15 @@ func ParseWithDefault(doc: &mut Document, html: []u8, preset: protocol.FormDefau
                     }
                 }
                 if input && sensitiveAttr(aname, aval) {
+                    if !protocol.eqAsciiCI(aname, b"type") || !protocol.eqAsciiCI(aval, b"hidden") {
+                        credential = true
+                    }
                     doc.nodes[el as usize].privateInput = true
                     doc.nodes[el as usize].disabled = true
                 }
                 if input && protocol.eqAsciiCI(aname, b"value") {
                     hasValue = aval.len <= delayed.len
+                    oversized = !hasValue
                     if hasValue {
                         valueLen = text.Put(delayed[..], 0, aval)
                     }
@@ -866,16 +878,18 @@ func ParseWithDefault(doc: &mut Document, html: []u8, preset: protocol.FormDefau
                     let _sa = SetAttr(doc, el, aname, aval)
                 }
             }
-            if input && hasValue {
-                // Compare before the private value is erased. Retain only
-                // the index of a match, never the page's hidden value.
-                if preset.size != 0 && doc.nodes[el as usize].privateInput && protocol.eqAsciiCI(GetAttr(doc, el, b"type") ?? b"", b"hidden") && text.Equal(GetAttr(doc, el, b"name") ?? b"", preset.key()) {
-                    if doc.presetField == 0 && GetAttr(doc, el, b"disabled").is_none() && GetAttr(doc, el, b"autocomplete").is_none() && text.Equal(delayed[..valueLen], preset.value()) {
-                        doc.presetField = el
-                    } else {
-                        doc.presetField = -1
-                    }
+            if trial && input && !credential && doc.nodes[el as usize].privateInput && protocol.eqAsciiCI(GetAttr(doc, el, b"type") ?? b"", b"hidden") && GetAttr(doc, el, b"disabled").is_none() && (GetAttr(doc, el, b"name") ?? b"").len > 0 {
+                // A nonzero offset distinguishes an empty value from
+                // an excluded control. Never submit a truncated value.
+                doc.nodes[el as usize].siteOffset = (doc.siteUsed + 1) as u32
+                if oversized || doc.siteUsed + valueLen > doc.siteValues.len {
+                    doc.nodes[el as usize].siteLength = (doc.siteValues.len + 1) as u32
+                } else {
+                    doc.nodes[el as usize].siteLength = valueLen as u32
+                    doc.siteUsed = text.Put(doc.siteValues[..], doc.siteUsed, delayed[..valueLen])
                 }
+            }
+            if input && hasValue {
                 let _initial = SetAttr(doc, el, b"value", delayed[..valueLen])
                 let kind = GetAttr(doc, el, b"type") ?? b""
                 if !doc.nodes[el as usize].privateInput && rangeInput(kind) {
@@ -984,6 +998,15 @@ func ParseWithDefault(doc: &mut Document, html: []u8, preset: protocol.FormDefau
                         doc.title_len = xl
                     }
                 }
+            }
+        }
+    }
+    // An explicit form ID can refer forward. Bind the initial owner
+    // before scripts can reparent a control or change the matching ID.
+    if trial {
+        for index in 1..doc.node_count {
+            if doc.nodes[index].siteOffset != 0 {
+                doc.nodes[index].siteOwner = formOwner(doc, index as i32)
             }
         }
     }

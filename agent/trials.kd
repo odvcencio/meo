@@ -14,6 +14,7 @@ struct Step {
     value: [96]u8,
     size: usize,
     byValue: bool,
+    deselect: bool,
     target: [128]u8,
     length: usize,
     blocked: u8,
@@ -26,7 +27,6 @@ struct Trial {
     steps: [32]Step,
     invalidField: u32,
     invalidReason: u8,
-    presetRow: usize,
     ticks: usize,
     page: [2048]u8,
     pageLen: usize,
@@ -108,6 +108,11 @@ func parseStep(raw: []u8, previous: u8, s: &mut Step) -> bool {
     var field: []u8 = b"text"
     if s.op == protocol.OP_ACT_SELECT {
         s.byValue = json.FindFieldValue(raw, b"value").is_some()
+        let mode = selectionMode(raw, s.byValue)
+        if mode.is_none() {
+            return false
+        }
+        s.deselect = (mode.val & 2) != 0
         if s.byValue == json.FindFieldValue(raw, b"label").is_some() {
             return false
         }
@@ -159,6 +164,13 @@ func AppendSteps(raw: []u8, t: &mut Trial) -> bool {
 
 func StepName(s: &Step) -> str {
     if s.op == protocol.OP_ACT_SELECT {
+        if s.deselect {
+            return if s.byValue {
+                "Deselect value"
+            } else {
+                "Deselect label"
+            }
+        }
         return if s.byValue {
             "Select value"
         } else {
@@ -184,6 +196,9 @@ func StepPayload(s: &Step, mut buf: []mut u8) -> usize {
             1u8
         } else {
             0u8
+        }
+        if s.deselect {
+            buf[4] |= 2u8
         }
         pos += 1
     }

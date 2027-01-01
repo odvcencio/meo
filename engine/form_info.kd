@@ -106,6 +106,16 @@ func inspectForm(doc: &Document, graph: &AXGraph, base: []u8, query: []u8, mut o
         if GetAttr(doc, idx, b"required").is_some() {
             p = text.Put(out, p, b",\"required\":true")
         }
+        if GetAttr(doc, idx, b"multiple").is_some() {
+            p = text.Put(out, p, b",\"multiple\":true")
+        }
+        if toggleKind(doc, idx) != 0 {
+            p = text.Put(out, p, if doc.nodes[idx as usize].checked {
+                b",\"checked\":true"
+            } else {
+                b",\"checked\":false"
+            })
+        }
         if formInput(doc, idx, true) {
             p = text.Put(out, p, b",\"type\":\"")
             p = protocol.AppendJsonEscaped(out, p, GetAttr(doc, idx, b"type") ?? b"text")

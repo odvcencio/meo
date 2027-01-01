@@ -21,13 +21,19 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     if base == 65 {
         return fractionTask()
     }
-    guard base == 0 || base == 128 || base == 192 || base == 224 || base == 240 || base == 248 else {
+    if base == 66 {
+        return percentageTask()
+    }
+    guard base == 0 || base == 128 || base == 192 || base == 224 || base == 240 || base == 248 || base == 249 else {
         return 1
     }
     // The desktop actor receives only sequence bytes, never page data.
     let forecast = ["source", "request", "continue", "fields", "escape", "retry", "continue", "confirm", "location", "continue", "confirm", "follow", "continue", "confirm", "again", "continue", "confirm", "text-link", "continue", "continue", "confirm", "adopt", "continue", "continue", "confirm", "result"]
     let fractions = ["calculate", "continue", "continue", "continue", "fields", "confirm", "add", "continue", "continue", "continue", "continue", "fields", "confirm", "adopt", "continue", "continue", "continue", "continue", "confirm", "result"]
-    let steps = if base == 248 {
+    let percentages = ["calculate", "continue", "continue", "fields", "confirm", "add", "continue", "continue", "fields", "confirm", "adopt", "continue", "continue", "confirm", "result"]
+    let steps = if base == 249 {
+        percentages[..]
+    } else if base == 248 {
         fractions[..]
     } else if base == 240 {
         forecast[..]

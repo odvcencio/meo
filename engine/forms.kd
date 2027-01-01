@@ -51,11 +51,40 @@ func (r: &FormRoute) owns(doc: &Document, idx: i32) -> bool {
     if r.reviewed && !publicControl(doc, idx) {
         return false
     }
+    return r.associatedControl(doc, idx)
+}
+
+func (r: &FormRoute) associatedControl(doc: &Document, idx: i32) -> bool {
     let explicit = GetAttr(doc, idx, b"form")
     if explicit.is_some() {
         return r.associated.len > 0 && text.Equal(explicit.val, r.associated) && connected(doc, idx)
     }
     return formOwner(doc, idx) == r.form
+}
+
+// A disabled fieldset exempts its first legend, including controls
+// nested inside that legend. Outer fieldsets still apply.
+func disabledByGroup(doc: &Document, idx: i32) -> bool {
+    let tag = NodeTag(doc, idx)
+    if !text.Equal(tag, b"input") && !text.Equal(tag, b"button") && !text.Equal(tag, b"select") && !text.Equal(tag, b"textarea") {
+        return false
+    }
+    var child = idx
+    var parent = doc.nodes[idx as usize].parent
+    while parent > 0 {
+        if text.Equal(NodeTag(doc, parent), b"fieldset") && GetAttr(doc, parent, b"disabled").is_some() {
+            var first = doc.nodes[parent as usize].first_child
+            while first > 0 && !text.Equal(NodeTag(doc, first), b"legend") {
+                first = doc.nodes[first as usize].next_sibling
+            }
+            if child != first {
+                return true
+            }
+        }
+        child = parent
+        parent = doc.nodes[parent as usize].parent
+    }
+    return false
 }
 
 func associatedId(doc: &Document, form: i32) -> []u8 {
@@ -64,6 +93,32 @@ func associatedId(doc: &Document, form: i32) -> []u8 {
         return id
     }
     return b""
+}
+
+// Scripts can move existing controls. Walk the connected tree, including
+// controls outside the form, in the same order as form inspection.
+func nextControl(doc: &Document, last: i32) -> i32 {
+    var at = last
+    while true {
+        let child = doc.nodes[at as usize].first_child
+        if child > 0 {
+            at = child
+        } else {
+            while at > 0 && doc.nodes[at as usize].next_sibling < 0 {
+                at = doc.nodes[at as usize].parent
+            }
+            if at <= 0 {
+                return -1
+            }
+            at = doc.nodes[at as usize].next_sibling
+        }
+        if doc.nodes[at as usize].kind == NODE_ELEM {
+            let tag = NodeTag(doc, at)
+            if text.Equal(tag, b"input") || text.Equal(tag, b"select") || text.Equal(tag, b"textarea") || text.Equal(tag, b"button") {
+                return at
+            }
+        }
+    }
 }
 
 func formRoute(doc: &Document, form: i32, target: i32, review: bool) -> ?FormRoute {
@@ -138,6 +193,9 @@ func publicControl(doc: &Document, idx: i32) -> bool {
     if !formInput(doc, idx, true) && !selectControl(doc, idx) && toggleKind(doc, idx) == 0 && !text.Equal(NodeTag(doc, idx), b"textarea") && !submitButton(doc, idx) {
         return false
     }
+    if disabledByGroup(doc, idx) {
+        return false
+    }
     var parent = idx
     while parent > 0 {
         let ancestor = &doc.nodes[parent as usize]
@@ -158,7 +216,7 @@ func Submit(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, 
 func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: bool, review: bool, base: []u8, mut out: []mut u8) -> usize {
     doc.invalidField = 0
     doc.invalidReason = 0
-    if st.vm.prevented || target <= 0 || base.len == 0 || doc.nodes[target as usize].disabled {
+    if st.vm.prevented || target <= 0 || base.len == 0 || doc.nodes[target as usize].disabled || disabledByGroup(doc, target) {
         return 0
     }
     if !submitButton(doc, target) && !(enter && formInput(doc, target, review)) {
@@ -207,16 +265,18 @@ func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: b
         return 1
     }
     if route.val.post {
-        if route.val.reviewed && doc.preset.size != 0 && (!text.Equal(base, url[..size]) || doc.presetField <= 0 || !connected(doc, doc.presetField) || formOwner(doc, doc.presetField) != form) {
-            return 0
-        }
+        var source: protocol.UrlParts
+        let includeSite = route.val.reviewed && protocol.ParseUrl(base, &mut source) && protocol.ClientOrigin(base[..source.path_off], url[..size])
         let sent = if size > 0 {
-            encodePost(st, doc, &route.val, target, url[..size], out)
+            encodePost(st, doc, &route.val, target, url[..size], includeSite, out)
         } else {
             0usize
         }
         if sent == 0 && managed {
             finishManaged(doc, form, false)
+        } else if sent == 0 && review && out.len > 0 {
+            out[0] = 0
+            return 1
         }
         return sent
     }
@@ -234,15 +294,15 @@ func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: b
         return 0
     }
     let fragment = text.FindByte(out[..size], 35) ?? size
-    var pos = text.FindByte(out[..fragment], 63) ?? fragment
-    return encodeFields(doc, &route.val, target, out, pos)
+    var fields = FieldWriter.{ pos: text.FindByte(out[..fragment], 63) ?? fragment }
+    return encodeFields(doc, &route.val, target, out, &mut fields)
 }
 
 func beginManaged(doc: &mut Document, form: i32) -> bool {
     return SetAttr(doc, form, b"data-shimu-form-state", b"pending") && SetAttr(doc, form, b"aria-busy", b"true")
 }
 
-func encodePost(st: &mut ScriptState, doc: &mut Document, route: &FormRoute, target: i32, url: []u8, mut out: []mut u8) -> usize {
+func encodePost(st: &mut ScriptState, doc: &mut Document, route: &FormRoute, target: i32, url: []u8, includeSite: bool, mut out: []mut u8) -> usize {
     let form = route.form
     let managed = route.managed
     let start = protocol.PutField(out, 1, url)
@@ -264,9 +324,19 @@ func encodePost(st: &mut ScriptState, doc: &mut Document, route: &FormRoute, tar
     } else {
         out.len
     }
-    let end = encodeFields(doc, route, target, out[..limit], start + 1)
+    var fields = FieldWriter.{ pos: start + 1, includeSite: includeSite }
+    let end = encodeFields(doc, route, target, out[..limit], &mut fields)
     if end == 0 {
         return 0
+    }
+    // The mask is local IPC metadata. Only the original body is sent.
+    if fields.siteMask != 0 {
+        if end + 4 > out.len {
+            return 0
+        }
+        out[0] = protocol.SITE_POST
+        protocol.PutU32Le(out, end, fields.siteMask)
+        return end + 4
     }
     if managed {
         if !beginManaged(doc, form) {
@@ -278,28 +348,91 @@ func encodePost(st: &mut ScriptState, doc: &mut Document, route: &FormRoute, tar
     return end
 }
 
-func encodeFields(doc: &Document, route: &FormRoute, target: i32, mut out: []mut u8, start: usize) -> usize {
-    var pos = start
-    var sep = 63u8
-    for i in 1..doc.node_count {
-        let idx = i as i32
-        let node = &doc.nodes[i]
-        let preset = route.reviewed && route.post && idx == doc.presetField
-        if node.kind != NODE_ELEM || (!preset && (node.disabled || node.privateInput)) {
+struct FieldWriter {
+    pos: usize,
+    count: usize,
+    includeSite: bool,
+    siteMask: u32,
+}
+
+func (w: &mut FieldWriter) append(route: &FormRoute, mut out: []mut u8, key: []u8, value: []u8, site: bool) -> bool {
+    if route.reviewed && route.post && w.count >= protocol.FORM_FIELDS {
+        return false
+    }
+    if site {
+        w.siteMask |= 1u32 << (w.count as u32)
+    }
+    var pos = w.pos
+    if route.multi {
+        let boundary = protocol.FORM_BOUNDARY.bytes()
+        for ch in key {
+            if ch < 32 || ch == 34 || ch == 92 {
+                return false
+            }
+        }
+        if text.Find(value, boundary).is_some() || pos + boundary.len + key.len + value.len + 64 > out.len {
+            return false
+        }
+        pos = text.Put(out, pos, b"--")
+        pos = text.Put(out, pos, boundary)
+        pos = text.Put(out, pos, b"\r\nContent-Disposition: form-data; name=\"")
+        pos = text.Put(out, pos, key)
+        pos = text.Put(out, pos, b"\"\r\n\r\n")
+        pos = text.Put(out, pos, value)
+        pos = text.Put(out, pos, b"\r\n")
+    } else {
+        if pos >= out.len {
+            return false
+        }
+        if !route.post || w.count > 0 {
+            out[pos] = if w.count == 0 {
+                63u8
+            } else {
+                38u8
+            }
+            pos += 1
+        }
+        let name = text.EncodeUrl(key, out[pos..])
+        if name.is_none() || name.val.len >= out.len - pos {
+            return false
+        }
+        pos += name.val.len
+        out[pos] = 61
+        pos += 1
+        let encoded = text.EncodeUrl(value, out[pos..])
+        if encoded.is_none() {
+            return false
+        }
+        pos += encoded.val.len
+    }
+    w.count += 1
+    w.pos = pos
+    return true
+}
+
+func encodeFields(doc: &Document, route: &FormRoute, target: i32, mut out: []mut u8, fields: &mut FieldWriter) -> usize {
+    var cursor = nextControl(doc, 0)
+    while cursor > 0 {
+        let idx = cursor
+        cursor = nextControl(doc, idx)
+        let node = &doc.nodes[idx as usize]
+        let site = fields.includeSite && node.siteOffset > 0 && node.siteOwner == route.form
+        if !site && (node.disabled || node.privateInput) {
             continue
         }
-        let key = if preset {
-            doc.preset.key()
-        } else {
-            GetAttr(doc, idx, b"name") ?? b""
-        }
-        if key.len == 0 || (!preset && !route.owns(doc, idx)) {
+        let key = GetAttr(doc, idx, b"name") ?? b""
+        if key.len == 0 || !route.associatedControl(doc, idx) || disabledByGroup(doc, idx) || (route.reviewed && !site && !publicControl(doc, idx)) {
             continue
         }
         var value: []u8 = b""
         var area: [2049]u8
-        if preset {
-            value = doc.preset.value()
+        if site {
+            let start = node.siteOffset as usize - 1
+            let end = start + node.siteLength as usize
+            if !node.privateInput || end > doc.siteUsed || !connected(doc, idx) {
+                return 0
+            }
+            value = doc.siteValues[start..end]
         } else if text.Equal(NodeTag(doc, idx), b"textarea") {
             let size = CollectText(doc, idx, area[..], 0)
             if size == area.len {
@@ -313,7 +446,17 @@ func encodeFields(doc: &Document, route: &FormRoute, target: i32, mut out: []mut
             value = GetAttr(doc, idx, b"value") ?? b"on"
         } else if formInput(doc, idx, route.reviewed) || (target == idx && submitButton(doc, idx)) {
             value = GetAttr(doc, idx, b"value") ?? b""
-        } else if text.Equal(NodeTag(doc, idx), b"select") && GetAttr(doc, idx, b"disabled").is_none() {
+        } else if selectControl(doc, idx) && GetAttr(doc, idx, b"disabled").is_none() {
+            if multipleSelect(doc, idx) {
+                var item = nextOption(doc, idx, 0)
+                while item > 0 {
+                    if markedOption(doc, item) && !optionDisabled(doc, item) && !fields.append(route, out, key, optionValue(doc, item), false) {
+                        return 0
+                    }
+                    item = nextOption(doc, idx, item)
+                }
+                continue
+            }
             let choice = selectValue(doc, idx)
             if choice.is_none() {
                 continue
@@ -322,46 +465,11 @@ func encodeFields(doc: &Document, route: &FormRoute, target: i32, mut out: []mut
         } else {
             continue
         }
-        if route.multi {
-            let boundary = protocol.FORM_BOUNDARY.bytes()
-            for ch in key {
-                if ch < 32 || ch == 34 || ch == 92 {
-                    return 0
-                }
-            }
-            if text.Find(value, boundary).is_some() || pos + boundary.len + key.len + value.len + 64 > out.len {
-                return 0
-            }
-            pos = text.Put(out, pos, b"--")
-            pos = text.Put(out, pos, boundary)
-            pos = text.Put(out, pos, b"\r\nContent-Disposition: form-data; name=\"")
-            pos = text.Put(out, pos, key)
-            pos = text.Put(out, pos, b"\"\r\n\r\n")
-            pos = text.Put(out, pos, value)
-            pos = text.Put(out, pos, b"\r\n")
-            continue
-        }
-        if pos >= out.len {
+        if !fields.append(route, out, key, value, site) {
             return 0
         }
-        if !route.post || pos != start {
-            out[pos] = sep
-            pos += 1
-        }
-        sep = 38
-        let name = text.EncodeUrl(key, out[pos..])
-        if name.is_none() || name.val.len >= out.len - pos {
-            return 0
-        }
-        pos += name.val.len
-        out[pos] = 61
-        pos += 1
-        let encoded = text.EncodeUrl(value, out[pos..])
-        if encoded.is_none() {
-            return 0
-        }
-        pos += encoded.val.len
     }
+    var pos = fields.pos
     if route.multi {
         let boundary = protocol.FORM_BOUNDARY.bytes()
         if pos + boundary.len + 6 > out.len {

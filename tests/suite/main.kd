@@ -191,27 +191,15 @@ func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
 }
 
 func reviewJourney(mode: str) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
-    var args = ["--window", "--headless", "--review", "--desktop-web", "--allow-origin", "www.wikipedia.org", "--allow-origin", "en.wikipedia.org", "--allow-origin", "html.duckduckgo.com", "--allow-origin", "www.sqlite.org", "https://www.wikipedia.org/", "", "", "", ""]
-    var base = 13usize
-    if mode == "--fractions" {
-        args[5] = "www.calculatorsoup.com"
-        args[6] = "--review-default"
-        args[7] = "https://www.calculatorsoup.com/calculators/math/fractions.php"
-        args[8] = "action=solve"
-        args[9] = args[7]
-        base = 10
-    } else if mode == "--forecast" {
-        args[5] = "www.spc.noaa.gov"
-        args[7] = "forecast.weather.gov"
-        args[8] = "https://www.spc.noaa.gov/"
-        base = 9
-    } else if mode == "--redirects" {
-        args[5] = "forms.test"
-        args[7] = "httpbingo.org"
-        args[9] = "www.sqlite.org"
-        args[10] = "about:meo"
-        base = 11
+    let page = match mode {
+        "--fractions" => "https://www.calculatorsoup.com/calculators/math/fractions.php",
+        "--percentages" => "https://www.gigacalculator.com/calculators/percentage-calculator.php",
+        "--forecast" => "https://www.spc.noaa.gov/",
+        "--redirects" => "about:meo",
+        _ => "https://www.wikipedia.org/",
     }
+    var args = ["--window", "--headless", "--review", "--desktop-web", page, "", "", "", ""]
+    let base = 5usize
     let extra = os.argc() - 2
     if extra > 4 || extra % 2 != 0 {
         return 2
@@ -233,6 +221,8 @@ func reviewJourney(mode: str) -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo, 
     }
     if mode == "--fractions" {
         println("MEO_FRACTIONS_OK")
+    } else if mode == "--percentages" {
+        println("MEO_PERCENTAGES_OK")
     } else if mode == "--forecast" {
         println("MEO_FORECAST_OK")
     } else if mode == "--redirects" {
@@ -451,10 +441,10 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--web" {
             return web()
         }
-        if os.argv(1) == "--review" || os.argv(1) == "--redirects" || os.argv(1) == "--forecast" || os.argv(1) == "--fractions" {
+        if os.argv(1) == "--review" || os.argv(1) == "--redirects" || os.argv(1) == "--forecast" || os.argv(1) == "--fractions" || os.argv(1) == "--percentages" {
             return reviewJourney(os.argv(1))
         }
-        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--redirects|--forecast|--fractions|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--redirects|--forecast|--fractions|--percentages|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

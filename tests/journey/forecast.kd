@@ -25,19 +25,14 @@ var taskClient: cell.CellHandle
 // connected broker for these page transitions.
 func runClient(origin: &mut cell.CellHandle, first: bool, last: bool) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
     var policy = protocol.DefaultPolicy()
-    policy.allow_origins[0] = "www.spc.noaa.gov"
-    policy.allow_origins[1] = "forecast.weather.gov"
-    policy.allow_origin_count = 2
-    if fractionWeb {
-        policy.allow_origins[0] = "www.calculatorsoup.com"
-        policy.allow_origin_count = 1
-    }
     var broker: cell.CellHandle
     var url: [2048]u8
     var length = text.Put(url[..], 0, compositor.Current(&desk))
     var dirty = false
     var msg: [1024]u8
-    msg[0] = if first && fractionWeb {
+    msg[0] = if first && calculator == percentages {
+        66u8
+    } else if first && calculator == fractions {
         65u8
     } else if first {
         64u8
@@ -66,12 +61,22 @@ func checkDestination() {
     assert(compositor.ReadyToApply(r) && r.count == 1 && r.selected == 0)
     let t = &r.trials[0]
     let url = t.url[..t.urlLen].as_str()
-    if fractionWeb {
-        assert(t.page[..t.pageLen].as_str() == fractions && t.redirect == 0 && t.posts == r.approvedPosts)
+    if calculator.len > 0 {
+        assert(t.page[..t.pageLen].as_str() == calculator && t.redirect == 0 && t.posts == r.approvedPosts)
         if r.advancing {
-            assert(fixedSearch(t) && t.presetRow == 6)
+            assert(fixedSearch(t))
+            if calculator == fractions {
+                assert(t.post.siteMask == 32 && t.post.fromSite(5))
+            } else {
+                assert(t.post.siteMask == 0)
+            }
         } else {
-            assert(t.urlLen == 0 && t.pages == 2 && t.posts == 2 && t.count == 16)
+            assert(t.urlLen == 0 && t.pages == 2 && t.posts == 2 && t.count == (if calculator == fractions {
+                16usize
+            } else {
+                8usize
+            }
+            ))
         }
         return
     }
@@ -88,11 +93,11 @@ func checkDestination() {
     }
 }
 
-func fractionStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo, /fs:ro, /proc:exec {
+func calculationStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo, /fs:ro, /proc:exec {
     let r = &desk.review
     let t = &r.trials[0]
-    println("Fractions {} review={} approved_posts={}", name, r.status, r.approvedPosts)
-    assert(desk.count == 1 && desk.active == 0 && compositor.Current(&desk).as_str() == fractions)
+    println("Calculation {} review={} approved_posts={}", name, r.status, r.approvedPosts)
+    assert(desk.count == 1 && desk.active == 0 && compositor.Current(&desk).as_str() == calculator)
     if name == "fields" {
         checkDestination()
     } else {
@@ -104,7 +109,11 @@ func fractionStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /
         runClient(origin, name == "calculate", name == "result")
         if name == "result" {
             complete = true
-            println("PASS MCP client repaired two validation errors, used 2/5 in a second form and adopted 1/2 after two separate POST approvals")
+            if calculator == fractions {
+                println("PASS MCP client repaired two validation errors, used 2/5 in a second form and adopted 1/2 after two separate POST approvals")
+            } else {
+                println("PASS MCP client corrected an out-of-range number, used 25 in the next form and adopted 20% after two separate POST approvals")
+            }
         } else {
             assert(r.pending && !r.confirming && r.advancing == (name != "adopt"))
         }

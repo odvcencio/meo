@@ -101,10 +101,11 @@ func restoreReplay(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:e
         if previewEnabled && (previewBytes == 0 || ipcCall(origin, protocol.OP_PREVIEW_RUNTIME, 0u8, previewBundle[..previewBytes], request[..]).is_none()) {
             return false
         }
-        if !configureDefault(origin, url) {
-            return false
+        var flags = r.flags
+        if desk.review.enabled {
+            flags |= protocol.TRIAL_DOCUMENT
         }
-        var next = ipcCall(origin, protocol.OP_LOAD_DOC, r.flags, r.bytes[..r.document], request[..])
+        var next = ipcCall(origin, protocol.OP_LOAD_DOC, flags, r.bytes[..r.document], request[..])
         var pos = r.document
         while next.is_some() && next.val.len > 0 {
             var flags: u8

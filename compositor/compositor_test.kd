@@ -108,6 +108,7 @@ test "native POST approval requires seeing the last step and last field" {
     b.review.trials[0].count = 9
     b.review.trials[0].post.size = 250
     b.review.trials[0].post.count = 14
+    b.review.trials[0].post.lines = 14
     b.mx = 1100
     b.my = 673
     assert(reviewClick(&mut b) == REDRAW && b.review.firstStep == 4 && !b.review.confirming)
@@ -126,6 +127,37 @@ test "native POST approval requires seeing the last step and last field" {
     assert(reviewClick(&mut b) == APPROVE)
     b.mx = 1100
     assert(reviewClick(&mut b) == REDRAW && !ReadyToApply(&b.review) && b.review.firstField == 0)
+}
+
+test "a single long field cannot be approved until its whole value has been shown" {
+    var b: Browser
+    b.review.pending = true
+    b.review.count = 1
+    b.review.trials[0].count = 1
+    var wire: [512]u8
+    let start = text.Put(wire[..], 0, b"\x00stage=")
+    for i in start..wire.len {
+        wire[i] = 87
+    }
+    let post = &mut b.review.trials[0].post
+    assert(agent.ReviewBody(post, wire[..]) && post.lines > 6 && post.count == 1)
+    var seen: usize
+    for i in 0..post.lines {
+        let row = &post.rows[i]
+        assert(row.field == 0 && row.start == seen && row.end > row.start)
+        assert(protocol.Measure(post.values[row.start..row.end], 5, false) <= 458)
+        seen = row.end
+    }
+    assert(seen == wire.len - start && text.Equal(wire[start..], post.values[..seen]))
+    b.mx = 1100
+    b.my = 673
+    assert(reviewClick(&mut b) == REDRAW && b.review.confirming)
+    while b.review.firstField + 6 < b.review.trials[0].post.lines {
+        assert(!ReadyToApply(&b.review))
+        let current = b.review.firstField
+        assert(reviewClick(&mut b) == REDRAW && b.review.firstField > current)
+    }
+    assert(ReadyToApply(&b.review))
 }
 
 test "bidirectional order preserves embedded digits and combining marks" {

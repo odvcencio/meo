@@ -318,7 +318,7 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     if key == "type" && text.Equal(NodeTag(doc, idx), b"button") {
         return jsString(vm, GetAttr(doc, idx, b"type") ?? b"submit")
     }
-    if (key == "value" || key == "selectedIndex" || key == "options" || key == "length") && selectControl(doc, idx) {
+    if (key == "value" || key == "selectedIndex" || key == "options" || key == "selectedOptions" || key == "length") && selectControl(doc, idx) {
         return selectProperty(vm, doc, idx, key)
     }
     if (key == "value" || key == "selected" || key == "text" || key == "label") && text.Equal(NodeTag(doc, idx), b"option") {
@@ -327,6 +327,9 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
         }
         if key == "selected" {
             let owner = optionOwner(doc, idx)
+            if owner > 0 && multipleSelect(doc, owner) {
+                return boolean(markedOption(doc, idx))
+            }
             return boolean(owner > 0 && currentOption(doc, owner) == idx)
         }
         return jsString(vm, if key == "label" {
@@ -732,7 +735,7 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         // page text use the text node, as they do for a user edit.
         ok = SetAttr(doc, obj.n, b"value", val) && SetNodeText(doc, obj.n, val)
     } else if name == "value" && selectControl(doc, obj.n) {
-        doc.nodes[obj.n as usize].chosen = matchOption(doc, obj.n, val, true)
+        selectOnly(doc, obj.n, matchOption(doc, obj.n, val, true))
         return
     } else if name == "selectedIndex" && value.kind == JNumber && selectControl(doc, obj.n) {
         var item = nextOption(doc, obj.n, 0)
@@ -741,16 +744,18 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
             i += 1
             item = nextOption(doc, obj.n, item)
         }
-        doc.nodes[obj.n as usize].chosen = if value.n < 0 {
+        selectOnly(doc, obj.n, if value.n < 0 {
             -1i32
         } else {
             item
-        }
+        })
         return
     } else if name == "selected" && text.Equal(NodeTag(doc, obj.n), b"option") {
         let owner = optionOwner(doc, obj.n)
         if owner > 0 {
-            if truth(value) {
+            if multipleSelect(doc, owner) {
+                setMarked(doc, obj.n, truth(value))
+            } else if truth(value) {
                 doc.nodes[owner as usize].chosen = obj.n
             } else if currentOption(doc, owner) == obj.n {
                 doc.nodes[owner as usize].chosen = -1

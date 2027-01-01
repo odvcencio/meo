@@ -23,9 +23,11 @@ var redirectWeb: bool
 
 var forecastWeb: bool
 
-var fractionWeb: bool
+var calculator: str
 
 const fractions = "https://www.calculatorsoup.com/calculators/math/fractions.php"
+
+const percentages = "https://www.gigacalculator.com/calculators/percentage-calculator.php"
 
 const postTarget = "https://httpbingo.org/redirect-to?url=/redirect-to%3Furl%3D/html&status_code=307"
 
@@ -110,7 +112,7 @@ func trialRef(role: str, label: str) -> u32 uses /proc:exec {
 // sites. This fixture is only linked into the test executable.
 func formPage(origin: &mut cell.CellHandle) uses /proc:exec {
     let page = b"https://forms.test/"
-    let html = b"<title>Public search tests</title><form method=post action='https://www.sqlite.org/search'><input name=s value=d><input name=q value=json><button>SQLite</button></form><form method=post action='https://httpbingo.org/redirect-to?url=/redirect-to%3Furl%3D/html&amp;status_code=307'><input name=q value=json><button>Redirect</button></form>"
+    let html = b"<title>Public search tests</title><form method=post action='https://www.sqlite.org/search'><select aria-label='Search in' multiple required name=s><option value=x selected>Other</option><option value=d>Documentation</option></select><input name=q value=json><input name=stage type=hidden value=local><button>SQLite</button></form><form method=post action='https://httpbingo.org/redirect-to?url=/redirect-to%3Furl%3D/html&amp;status_code=307'><input name=q value=json><button>Redirect</button></form>"
     var payload: [1024]u8
     protocol.PutI32Le(payload[..], 0, compositor.PageWidth(&desk))
     protocol.PutI32Le(payload[..], 4, VIEW_H)
@@ -136,9 +138,12 @@ func fixedSearch(t: &agent.Trial) -> bool {
         return false
     }
     let body = t.post.wire[1..t.post.size].as_str()
-    if fractionWeb {
-        if t.page[..t.pageLen].as_str() != fractions || t.crossOrigin || t.redirect != 0 || url != fractions || t.pages != t.posts {
+    if calculator.len > 0 {
+        if t.page[..t.pageLen].as_str() != calculator || t.crossOrigin || t.redirect != 0 || url != calculator || t.pages != t.posts {
             return false
+        }
+        if calculator == percentages {
+            return (t.posts == 0 && t.count == 5 && body == "op=chng&valx=80&valy=100") || (t.posts == 1 && t.count == 8 && body == "op=chng&valx=25&valy=30")
         }
         return (t.posts == 0 && t.count == 10 && body == "n_1=2&d_1=3&operator=multiply&n_2=3&d_2=5&action=solve") || (t.posts == 1 && t.count == 16 && body == "n_1=2&d_1=5&operator=add&n_2=1&d_2=10&action=solve")
     }
@@ -203,7 +208,13 @@ func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec, /
         } else {
             "Redirect"
         })].id
-        let clickCall = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", button) ?? ""
+        var clickCall: str
+        if name == "try-remote" {
+            let menu = desk.lens.items[target("listbox", "Search in")].id
+            clickCall = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"select_option\",\"ref\":\"e{}\",\"label\":\"Documentation\"}},{{\"name\":\"select_option\",\"ref\":\"e{}\",\"label\":\"Other\",\"selected\":false}},{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", menu, menu, button) ?? ""
+        } else {
+            clickCall = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", button) ?? ""
+        }
         let preview = requestTrial(origin, clickCall)
         assert(str.contains(preview, "\"cross_origin\":true") && str.contains(preview, "\"method\":\"POST\",\"sent\":false"))
     } else if name == "try-docs" {
@@ -468,7 +479,9 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
         releaseInput = false
         return compositor.WindowAction(&mut desk, ev)
     }
-    let base = if fractionWeb {
+    let base = if calculator == percentages {
+        249usize
+    } else if calculator == fractions {
         248usize
     } else if forecastWeb {
         240usize
@@ -488,9 +501,9 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     assert(read.err == 0 && read.val > 0)
     step += 1
     let name = buf[..read.val].as_str()
-    if (forecastWeb || fractionWeb) && name != "continue" && name != "confirm" && name != "escape" {
-        if fractionWeb {
-            fractionStep(origin, name)
+    if (forecastWeb || calculator.len > 0) && name != "continue" && name != "confirm" && name != "escape" {
+        if calculator.len > 0 {
+            calculationStep(origin, name)
         } else {
             forecastStep(origin, name)
         }
@@ -542,7 +555,7 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     } else if name == "continue" {
         click(ev, 1100, 675)
     } else if name == "confirm" {
-        if forecastWeb || fractionWeb {
+        if forecastWeb || calculator.len > 0 {
             checkDestination()
         }
         if desk.review.pending && desk.review.trials[desk.review.selected].post.size != 0 {
@@ -588,10 +601,12 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
 
 func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     online = os.argc() > 3 && os.argv(3) == "--desktop-web"
-    reviewWeb = os.argc() > 4 && os.argv(3) == "--review" && os.argv(4) == "--desktop-web"
-    redirectWeb = reviewWeb && os.argv(6) == "forms.test"
-    forecastWeb = reviewWeb && os.argv(6) == "www.spc.noaa.gov"
-    fractionWeb = reviewWeb && os.argv(6) == "www.calculatorsoup.com"
+    reviewWeb = os.argc() > 5 && os.argv(3) == "--review" && os.argv(4) == "--desktop-web"
+    redirectWeb = reviewWeb && os.argv(5) == "about:meo"
+    forecastWeb = reviewWeb && os.argv(5) == forecastSource
+    if reviewWeb && (os.argv(5) == fractions || os.argv(5) == percentages) {
+        calculator = os.argv(5)
+    }
     guard (os.argc() == 4 && os.argv(3) == "--review" || online || reviewWeb) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
         eprintln("usage: journey --window --headless --review")
         return 2
@@ -608,7 +623,7 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     assert(child.err == 0)
     actor = child.val
     defer cell.Close(&mut actor)
-    if forecastWeb || fractionWeb {
+    if forecastWeb || calculator.len > 0 {
         let client = if portable() {
             cell.SpawnPinned(cfg, @embed_bytes("actor"))
         } else {
@@ -626,7 +641,10 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     let sites = ["iana.png", "root.png", "news.png", "thread.png", "collapsed.png", "search.png", "results.png"]
     let forecast = ["forecast-source.png", "forecast-fields.png", "forecast-redirect.png", "forecast-second.png", "forecast-boston.png", "forecast-link.png", "forecast-review.png", "forecast-result.png"]
     let calculation = ["fractions-repair.png", "fractions-fields.png", "fractions-add.png", "fractions-second.png", "fractions-review.png", "fractions-result.png"]
-    let names = if fractionWeb {
+    let change = ["percent-repair.png", "percent-fields.png", "percent-add.png", "percent-second.png", "percent-review.png", "percent-result.png"]
+    let names = if calculator == percentages {
+        change[..]
+    } else if calculator == fractions {
         calculation[..]
     } else if forecastWeb {
         forecast[..]

@@ -22,7 +22,7 @@ func ReadyToApply(r: &Review) -> bool {
     if t.urlLen != 0 && agent.AddressLine(t.url[..t.urlLen], agent.DestinationWidth) == 0 {
         return false
     }
-    return r.firstStep + StepPage >= t.count && r.firstField + FieldPage >= t.post.count
+    return r.firstStep + StepPage >= t.count && t.post.lines >= t.post.count && r.firstField + FieldPage >= t.post.lines
 }
 
 // Match by the source byte range, never by line number in an edited page.
@@ -134,7 +134,7 @@ func reviewClick(b: &mut Browser) -> u8 {
         return APPROVE
     }
     if r.confirming && over(b, 1020, 653, 196, 46) {
-        if r.firstField + FieldPage < t.post.count {
+        if r.firstField + FieldPage < t.post.lines {
             r.firstField += FieldPage
         } else {
             r.confirming = false
@@ -272,33 +272,45 @@ func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
     Label(f, 440, 249, 750, 5, true, AMBER, info.bytes())
     reviewAddress(f, 440, 274, agent.DestinationWidth, t.url[..t.urlLen])
     fillRect(f, 440, 316, 748, 1, LINE)
-    let end = if start + FieldPage < post.count {
+    let end = if start + FieldPage < post.lines {
         start + FieldPage
     } else {
-        post.count
+        post.lines
     }
     let count = if post.count == 0 {
         "No form fields"
+    } else if post.lines > post.count {
+        format(buf[..], "Rows {}–{} of {}", start + 1, end, post.lines) ?? ""
     } else {
         format(buf[..], "Fields {}–{} of {}", start + 1, end, post.count) ?? ""
     }
     Label(f, 440, 331, 245, 5, true, MUTED, count.bytes())
     Label(f, 703, 331, 480, 5, true, MINT, b"Values to send")
-    if t.presetRow > start && t.presetRow <= end {
-        let marker = format(buf[..], "Public default in field {}", t.presetRow) ?? ""
-        Label(f, 955, 331, 239, 6, true, LILAC, marker.bytes())
+    if post.siteMask != 0 {
+        Label(f, 967, 331, 230, 6, true, LILAC, b"Site = hidden form field")
     }
     for i in start..end {
-        let item = &post.fields[i]
+        let row = &post.rows[i]
+        let item = &post.fields[row.field]
         let y = 370 + (i - start) as i32 * 40
         rounded(f, 432, y - 8, 766, 33, 5, 0x202133u32)
-        Label(f, 440, y, 242, 5, false, INK, item.name[..item.nameLen])
-        Label(f, 703, y, 475, 5, false, if item.valueLen > 0 {
+        Label(f, 440, y, 234, 5, false, if post.fromSite(row.field) {
+            LILAC
+        } else {
+            INK
+        }, item.name[..item.nameLen])
+        if post.fromSite(row.field) {
+            Label(f, 675, y, 36, 6, true, LILAC, b"Site")
+        }
+        if row.start > item.offset {
+            fillRect(f, 432, y - 13, 3, 38, MINT)
+        }
+        Label(f, 720, y, 468, 5, false, if item.valueLen > 0 {
             INK
         } else {
             MUTED
         }, if item.valueLen > 0 {
-            item.value[..item.valueLen]
+            post.values[row.start..row.end]
         } else {
             b"(empty)"
         })

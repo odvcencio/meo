@@ -231,7 +231,13 @@ The pending POST reports the URL, field count and `sent: false`. Earlier trial t
 
 ![Windows preview of the DuckDuckGo form with its destination and two fields before submission](assets/submission.png)
 
-Reviewed forms can send URL-encoded or text-only multipart data to public HTTPS destinations, including another origin. Mèo checks the allowed hosts, shows the source and recipient, and skips private, hidden and file inputs. It accepts up to 16 fields, with names up to 64 bytes and values up to 192 bytes. Each field must fit on one line. The URL can wrap onto a second line if the entire host and port fit on the first. Mèo blocks destinations it cannot display in full. The agent cannot grant itself approval with `--allow-post-origin`.
+Reviewed forms can send URL-encoded or text-only multipart data to public HTTPS destinations, including another origin. Mèo checks the allowed hosts and shows the source and recipient. It omits passwords, fields marked for sensitive autofill, disabled controls and file uploads. The agent cannot grant itself approval with `--allow-post-origin`.
+
+**Check the fields marked Site.** The server can include hidden inputs to carry state between pages. Mèo includes them only in a reviewed POST from the original form back to the same HTTPS origin. The native window shows their names and values. The trial reports their count in `site_fields`. Mèo omits them from GETs, direct submissions and cross-origin forms. A 307 or 308 cannot forward a body containing these fields to another origin.
+
+**Upgrading an existing launcher?** Remove `--review-default URL K=V` from the command and keep the page URL as the final argument. Mèo now reads these fields from the page. Check the values in the review window before each submission because the server can change them between pages.
+
+Each reviewed POST can contain up to 32 fields in 8 KiB of encoded data. Field names must fit on one line and use at most 64 bytes. A hidden value can use up to 4 KiB. Longer values wrap across rows. Read through the last row before sending. Mèo blocks submissions that exceed 256 rows or contain text it cannot display in full. The URL can wrap onto a second line if the entire host and port fit on the first.
 
 **Sending in a trial is a real submission.** Use `advance_trial` and **Send in trial** to receive the response inside the trial. Discarding it later cannot undo an approved POST. Each top-level redirect pauses for a separate native decision, up to five redirects per navigation. The agent can read `redirect_status` and `redirect_from` while the status is `redirect`.
 
@@ -244,22 +250,23 @@ Mèo expects a final 200 HTML response and never automatically retries a reviewe
 
 ### Correct a form and use its answer on the next page
 
-Try multiplying 2/3 by 3/5 on [CalculatorSoup](https://www.calculatorsoup.com/calculators/math/fractions.php), then add 1/10 to the answer. The calculator expects a public constant, `action=solve`, alongside the four numbers and operator.
+Try multiplying 2/3 by 3/5 on [CalculatorSoup](https://www.calculatorsoup.com/calculators/math/fractions.php), then add 1/10 to the answer. Mèo reads the form from the page. Use the same launch options for any public HTTPS site.
 
 ```sh
-url=https://www.calculatorsoup.com/calculators/math/fractions.php
 ./dist/meo --window --review --desktop-web --mcp 127.0.0.1:9222 \
-  --allow-origin www.calculatorsoup.com --review-default "$url" action=solve "$url"
+  https://www.calculatorsoup.com/calculators/math/fractions.php
 ```
 
-1. Find the four textboxes, the **Operator** list and the **Calculate** button with `find_elements`. Inspect the first numerator with `get_form`. It is required and accepts up to eight characters.
+1. Find the **Calculate** button with `find_elements`. Pass its reference to `get_form` to find the four textboxes and the **Operator** list in that form. The first numerator is required and accepts up to eight characters.
 2. Try clearing the numerator and clicking **Calculate** in one `try_actions` call. Mèo stops the batch at the invalid submission. The trial reports `blocked_submission` with the field's `ref` and `reason` of `valueMissing`. A nine-digit numerator gives `tooLong`. Neither request leaves the trial.
 3. Use `latest_id` as `trial_id` to correct the same form. Enter the four numbers, select **×** and click **Calculate**. Inspect the unsent destination before asking for `advance_trial`. Mèo keeps the failed attempts in the review history. Only a successfully staged navigation clears the block on approval.
 4. Review the six fields in the window and choose **Send in trial**. Read the result with `get_page_text`. Find fresh references on that page and use the returned 2/5 in the next calculation. Approve the second POST separately. Check that the final answer is 1/2 before proposing that page.
 
 ![Mèo shows both invalid attempts and the corrected form awaiting review on Linux](assets/form-validation.png)
 
-**Use only public constants with `--review-default`.** Command-line arguments can be visible to other processes. Never put passwords or tokens there. The optional setting accepts one `name=value` pair of 1–32 ASCII letters, digits, underscores or hyphens per part. It applies to reviewed POSTs from the exact HTTPS page back to itself. Mèo checks the page for a matching hidden input, discards its value and uses the literal you supplied. The window identifies the field in the outgoing request. A missing or ambiguous match blocks the POST. A 307 or 308 cannot forward this body to a different URL. Agents cannot set this option through MCP.
+![Mèo on Windows shows the second calculation with the hidden action field marked Site](assets/site-fields.png)
+
+Try the same sequence on [GIGAcalculator](https://www.gigacalculator.com/calculators/percentage-calculator.php). Check which radio button is selected. With **percent change from X to Y** selected, enter 80 and 100. Use the resulting 25 as the first number on the next page and enter 30 as the second. The answer should be 20%.
 
 ### Take a real form through a redirect
 
@@ -267,7 +274,6 @@ Find the text forecast for ZIP 10001 from the [Storm Prediction Center](https://
 
 ```sh
 ./dist/meo --window --review --desktop-web --mcp 127.0.0.1:9222 \
-  --allow-origin www.spc.noaa.gov --allow-origin forecast.weather.gov \
   https://www.spc.noaa.gov/
 ```
 
@@ -349,7 +355,7 @@ Reviewed HTML forms support controls associated by `form` ID, including email, t
 
 Each control can report an `error` code and declared `min`, `max`, `step`, `minlength`, `maxlength` and `pattern` attributes up to 128 bytes each. Mèo checks public controls before the submit handler, respecting `novalidate` and `formnovalidate`. Validation covers required choices, UTF-16 text lengths, numeric and civil date ranges, steps, email and web addresses, and a bounded subset of regular expressions. Scripts in the renderer can use `checkValidity()`, `reportValidity()` and `setCustomValidity()`. The agent gets the first failure code for each field. A site-supplied validation message stays out of that response unless the page also publishes it as visible text or a label.
 
-`list_options` returns up to 24 labels with selected and disabled state. Use `offset` for more. `select_option` takes the dropdown reference and either an exact `label` or a known `value`. It supports native single-select controls. Use `click` to toggle a checkbox or pick a radio button.
+`list_options` returns up to 24 labels with selected and disabled state. Use `offset` for more. `select_option` takes the control reference and either an exact `label` or a known `value`. A native multi-select appears as a `listbox` with `multiple: true`. Selecting another option keeps the earlier choices. Pass `"selected": false` to remove one. Each selected, enabled option contributes a separate field under the same name. Use `click` to toggle a checkbox or pick a radio button and check `checked` in the next `get_form` reply.
 
 Both `get_page_text` and `get_a11y_tree` accept `limit` and `offset`. If a reply contains `next_offset`, send it back as `offset` to continue. Text ranges use UTF-8 bytes and keep characters intact. Tree ranges count accessible nodes. Start again after navigation or a change to the page.
 
@@ -461,7 +467,7 @@ Delegated event handlers can use `closest` and `matches` with grouped selectors 
 
 The renderer samples UTC time at navigation and advances its clock by each timer's scheduled delay. Intervals share the timer budget and can cancel themselves. `Intl.DateTimeFormat` supports common English date and time fields in UTC. Other time zones are unavailable. `Intl.RelativeTimeFormat` produces English labels. Case-insensitive regular expressions fold ASCII letters only.
 
-Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search, textarea and single-select controls, checked checkboxes and radio buttons, and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
+Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search, textarea and select controls, checked checkboxes and radio buttons, and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
 
 The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Use `new Promise` for callbacks. Promise chains support `then`, `catch`, `finally`, `Promise.all`, `Promise.allSettled` and `Promise.race`. Microtasks run before the next request. Mèo can send two independent script GETs through separate network cells. Each counts against the request budget. Mèo delivers their replies to JavaScript in request order, so a slow first response can delay the second. Factotum sessions use one broker. Mèo clamps each timer delay to 0–100 ms. After one second of total timer sleep per action, it runs remaining callbacks without sleeping. The browser waits for this work before completing the action.
 
@@ -483,7 +489,7 @@ Mèo compiles a subset of Alpine directives from the initial page. Use object li
 
 ### Submit a form
 
-Click Submit or press Enter in a text field. A same-origin POST can send up to 8 KiB of public form data. Mèo supports named text and search inputs, single selects and the clicked submitter. It omits password, hidden and disabled inputs, and does not upload files. Ordinary POST forms use URL encoding by default and can specify `enctype="multipart/form-data"`. Mèo displays a successful HTML reply. It refuses POST redirects and never resends a body on reload.
+Click Submit or press Enter in a text field. A direct same-origin POST can send up to 8 KiB of public form data. Mèo supports named text and search inputs, textareas, selected options, checked boxes and radio buttons, and the clicked submitter. Direct submissions omit password, hidden and disabled inputs. File uploads are unavailable. Ordinary POST forms use URL encoding by default and can specify `enctype="multipart/form-data"`. Mèo displays a successful HTML reply. It refuses direct POST redirects and never resends a body on reload.
 
 For agents, `--allow-mutate` alone does not authorize POST. To test an app you control, add `--allow-post-origin https://app.example.org` with the exact HTTPS origin, including a nonstandard port if needed. This grants permission to submit forms on that origin. Use a test account.
 
@@ -601,7 +607,7 @@ The Windows supervisor connects directly to 127.0.0.1 only for an approved clien
 
 The supervisor asks Factotum to sign the TLS handshake for the configured host and port. The private key stays in Factotum. Agent tools cannot choose a key or submit a digest. Authentication fails if the server skips the certificate request or the signing service is unavailable. Mèo stops at redirects on authenticated requests.
 
-An agent can still navigate as this identity and read the returned page. Limit access with `--allow-origin` and use a test account. Mèo rejects credentials in URL authorities and discards values from password and hidden inputs. It also blocks inputs marked for passwords, one-time codes, card numbers or card security codes with `autocomplete`. This does not protect secrets displayed in page text, ordinary fields or URLs. Keep passwords out of agent prompts and browser arguments.
+An agent can still navigate as this identity and read the returned page. Limit access with `--allow-origin` and use a test account. Mèo rejects credentials in URL authorities and discards password values. It also blocks inputs marked for passwords, one-time codes, card numbers or card security codes with `autocomplete`. A trial can keep hidden inputs from the original HTML for a reviewed same-origin POST. Their values stay out of form inspection and the script-visible DOM. This does not protect secrets displayed in page text, ordinary fields or URLs. Keep passwords out of agent prompts and browser arguments.
 
 ## How it works
 
@@ -723,14 +729,15 @@ Run these optional checks in the extracted test directory. Use a trusted DNS res
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
 
-**Four opt-in checks send live POSTs.** Run these separately from `--all`. A test-only input cell simulates confirmation. The test checks each POST destination and encoded body before sending. The shipping browser only accepts native window input for approval.
+**Five opt-in checks send live POSTs.** Run these separately from `--all`. A test-only input cell simulates confirmation. The test checks each POST destination and encoded body before sending. The shipping browser only accepts native window input for approval.
 
 - `./e2e --fractions` checks that the shipping browser blocks invalid proposals. The test browser runs the [two calculations](#correct-a-form-and-use-its-answer-on-the-next-page) in a single 16-step trial. It checks two validation failures, two separate POST reviews, the intermediate result and the final answer after adoption. Look for `MEO_FRACTIONS_OK`.
+- `./e2e --percentages` uses the same control discovery on GIGAcalculator. The client identifies the selected radio button, corrects an out-of-range value, uses the first answer in a second calculation and checks for 20% after adopting the page. Look for `MEO_PERCENTAGES_OK`.
 - `./e2e --forecast` checks that the shipping browser refuses headless approval. A separate MCP client cell finds the Storm Prediction Center's ZIP form. The test cancels once, sends only `inputstring=10001` to the forecast service and follows a 302 to New York. It finds the next form, submits a GET for ZIP 02108, follows a second 302 and adopts Boston's text forecast on page four. A change to any expected destination stops the test. Look for `MEO_FORECAST_OK`.
 - `./e2e --review` follows a 301, inspects three Wikipedia pages in one trial, adopts the last page and completes a six-step SQLite search. It cancels one DuckDuckGo proposal, sends the fixed query `Kuda programming language` once and requires result links. Look for `MEO_REVIEW_OK`.
-- `./e2e --redirects` uses a local form at the reserved origin `forms.test`. It cancels once, then posts a fixed `json` search to SQLite and adopts the results. A separate POST to HTTPBingo with `q=json` receives a 307. The test approves resending those bytes, then confirms a bodyless GET after a 302. Look for `MEO_REDIRECTS_OK`.
+- `./e2e --redirects` uses a local form at the reserved origin `forms.test`. It adds and removes choices in a multi-select, cancels once, then posts a fixed `json` search to SQLite without the hidden field and adopts the results. A separate POST to HTTPBingo with `q=json` receives a 307. The test approves resending those bytes, then confirms a bodyless GET after a 302. Look for `MEO_REDIRECTS_OK`.
 
-On Windows run `.\e2e.exe --forecast --dns 1.1.1.1 --ca-file .\roots.pem`. Replace `--forecast` with `--fractions`, `--review` or `--redirects` for the other checks.
+On Windows run `.\e2e.exe --forecast --dns 1.1.1.1 --ca-file .\roots.pem`. Replace `--forecast` with `--fractions`, `--percentages`, `--review` or `--redirects` for the other checks.
 
 The `--tasks` check finds controls by role and accessible name with direct agent evaluation off. Each site runs its own JavaScript in the renderer cell.
 

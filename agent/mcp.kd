@@ -62,6 +62,24 @@ const (
     ACT_FORM: u8 = 32
 )
 
+func selectionMode(args: []u8, byValue: bool) -> ?u8 {
+    var mode = if byValue {
+        1u8
+    } else {
+        0u8
+    }
+    let field = json.Field(args, b"selected")
+    if field.err == 0 {
+        let state = args[field.val.start..field.val.end].as_str()
+        if state == "false" {
+            mode |= 2u8
+        } else if state != "true" {
+            return none
+        }
+    }
+    return some(mode)
+}
+
 func readNumber(args: []u8, field: []u8) -> ?u32 {
     let found = json.FindFieldValue(args, field)
     if found.is_none() {
@@ -265,12 +283,13 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
             *err_out = b"expected a string"
             return MCP_ERR_BAD_REQ
         }
-        act.kind = ACT_SELECT
-        act.arg_buf[0] = if value {
-            1u8
-        } else {
-            0u8
+        let mode = selectionMode(args, value)
+        if mode.is_none() {
+            *err_out = b"selected must be boolean"
+            return MCP_ERR_BAD_REQ
         }
+        act.kind = ACT_SELECT
+        act.arg_buf[0] = mode.val
         act.arg_len = len.val + 1
         return MCP_OK
     }
@@ -478,7 +497,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
 func ToolsListJson() -> []u8 {
     return """
 {"tools":[
-  {"name":"try_actions","description":"Start a fresh offline trial or append steps to trial_id in --review mode. Use the returned new ID for inspection and subsequent actions. Use up to 12 steps per call and 32 per trial. For blocked_submission, inspect get_form, correct the field and submit again in that trial. Enter may follow typing. A final GET or POST stays unsent until native approval.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"steps":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"name":{"enum":["type_text","select_option","click","press_key"]},"ref":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"label":{"type":"string"},"key":{"enum":["Enter"]}},"required":["name"]}}},"required":["steps"]}},
+  {"name":"try_actions","description":"Start a fresh offline trial or append steps to trial_id in --review mode. Use the returned new ID for inspection and subsequent actions. Use up to 12 steps per call and 32 per trial. For blocked_submission, inspect get_form, correct the field and submit again in that trial. Enter may follow typing. A final GET or POST stays unsent until native approval.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"steps":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"name":{"enum":["type_text","select_option","click","press_key"]},"ref":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"label":{"type":"string"},"selected":{"type":"boolean"},"key":{"enum":["Enter"]}},"required":["name"]}}},"required":["steps"]}},
   {"name":"review_status","description":"Compare the retained trial outcomes and read the native review decision.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
   {"name":"advance_trial","description":"Request native approval to load the staged GET or POST in the trial. The live tab stays unchanged. Wait for any redirect decisions, then use latest_id for the new page.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"propose_trial","description":"Recommend a trial by ID for human approval in the native window. This cannot approve or apply it.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
@@ -499,7 +518,7 @@ func ToolsListJson() -> []u8 {
   {"name":"find_elements","description":"Find controls by role and name. Pass trial_id to inspect a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
   {"name":"get_form","description":"Inspect a form or public control by ref. Returns the declared method, HTTPS origin and up to 24 public controls with constraints and current validation errors without field values. Use a submit button ref for its overrides. Check the staged destination before requesting review.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
   {"name":"list_options","description":"List up to 24 native options by ref. Pass trial_id to inspect a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
-  {"name":"select_option","description":"Select a native dropdown option by ref and one exact label or value. Fires input and change when the selection changes.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"label":{"type":"string"},"value":{"type":"string"}},"required":["ref"],"oneOf":[{"required":["label"]},{"required":["value"]}]}},
+  {"name":"select_option","description":"Select by exact label or value. On a multiple select, add a choice or pass selected=false to remove it. Changes fire input and change.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"label":{"type":"string"},"selected":{"type":"boolean"},"value":{"type":"string"}},"required":["ref"],"oneOf":[{"required":["label"]},{"required":["value"]}]}},
   {"name":"press_key","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},
   {"name":"get_a11y_tree","description":"Read accessible nodes and boxes. Use next_offset for more or trial_id for a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8192}}}},
   {"name":"get_page_text","description":"Read Markdown in UTF-8 byte ranges. Use next_offset for more or trial_id for a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":122880}}}},

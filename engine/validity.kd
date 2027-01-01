@@ -22,15 +22,15 @@ func willValidate(doc: &Document, idx: i32) -> bool {
 
 func formFailure(doc: &Document, form: i32) -> FormFailure {
     let owner = FormRoute.{ form: form, reviewed: true, associated: associatedId(doc, form) }
-    for i in 1..doc.node_count {
-        let idx = i as i32
-        if doc.nodes[i].kind != NODE_ELEM || !owner.owns(doc, idx) {
-            continue
+    var idx = nextControl(doc, 0)
+    while idx > 0 {
+        if owner.owns(doc, idx) {
+            let code = fieldFailure(doc, idx)
+            if code != 0 {
+                return FormFailure.{ field: idx, code: code }
+            }
         }
-        let code = fieldFailure(doc, idx)
-        if code != 0 {
-            return FormFailure.{ field: idx, code: code }
-        }
+        idx = nextControl(doc, idx)
     }
     return FormFailure.{  }
 }
@@ -52,6 +52,16 @@ func fieldFailure(doc: &Document, idx: i32) -> u8 {
         return 0
     }
     if selectControl(doc, idx) {
+        if required && multipleSelect(doc, idx) {
+            var option = nextOption(doc, idx, 0)
+            while option > 0 {
+                if !optionDisabled(doc, option) && markedOption(doc, option) {
+                    return 0
+                }
+                option = nextOption(doc, idx, option)
+            }
+            return protocol.MissingValue
+        }
         if required && (selectValue(doc, idx) ?? b"").len == 0 {
             return protocol.MissingValue
         }

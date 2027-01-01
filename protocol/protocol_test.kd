@@ -222,6 +222,12 @@ test "the broker builds the complete CORS header set from fixed fields" {
     assert(str.contains(bytes, "\r\nOrigin: https://app.example\r\n"))
     assert(!str.contains(bytes, "Cookie:") && !str.contains(bytes, "Authorization:") && !str.contains(bytes, "Content-Length:"))
     assert(HttpRequest(url, &parts, CORS_DATA, form[..n + 2], req[..]) == 0)
+    form[n] = 4
+    let jsonGet = HttpRequest(url, &parts, CORS_DATA, form[..n + 1], req[..])
+    assert(req[..jsonGet].as_str().starts_with("GET /search HTTP/1.1\r\n"))
+    assert(str.contains(req[..jsonGet].as_str(), "\r\nAccept: application/json\r\n"))
+    form[n] = 8
+    assert(HttpRequest(url, &parts, CORS_DATA, form[..n + 1], req[..]) == 0)
     form[n] = 1
     let end = text.Put(form[..], n + 1, b"q=Vue")
     let post = HttpRequest(url, &parts, CORS_DATA, form[..end], req[..])
@@ -233,4 +239,33 @@ test "the broker builds the complete CORS header set from fixed fields" {
     form[n] = 2
     assert(HttpRequest(url, &parts, CORS_DATA, form[..n + 2050], req[..]) == 0)
     assert(HttpRequest(url, &parts, CORS_DATA, form[..n], req[..]) == 0)
+}
+
+test "public resources retain the host allowlist and never inherit local access" {
+    var p = DefaultPolicy()
+    let page = b"https://app.example/path?q=test"
+    let script = b"https://cdn.example/lib.js"
+    assert(webOrigin(&p, page, script).is_none())
+    p.web_resources = true
+    p.allow_local = true
+    assert((webOrigin(&p, page, script) ?? b"").as_str() == "https://app.example")
+    assert(webOrigin(&p, page, b"https://CDN.example/lib.js").is_some())
+    assert(webOrigin(&p, page, b"http://cdn.example/").is_none())
+    assert(webOrigin(&p, page, b"https://127.0.0.1/").is_none())
+    assert(webOrigin(&p, b"https://localhost/", script).is_none())
+    assert(webOrigin(&p, page, b"https://app.example:443/").is_none())
+    p.allow_origin_count = 1
+    p.allow_origins[0] = "app.example"
+    assert(webOrigin(&p, page, script).is_none())
+    p.allow_origin_count = 2
+    p.allow_origins[1] = "cdn.example"
+    assert(webOrigin(&p, page, script).is_some())
+    var parts: UrlParts
+    assert(ParseUrl(script, &mut parts))
+    var req: [8192]u8
+    var form: [96]u8
+    let n = PutField(form[..], 0, b"https://app.example")
+    assert(HttpRequest(script, &parts, CORS_SCRIPT, form[..n + 1], req[..]) > 0)
+    form[n] = 2
+    assert(HttpRequest(script, &parts, CORS_SCRIPT, form[..n + 1], req[..]) == 0)
 }

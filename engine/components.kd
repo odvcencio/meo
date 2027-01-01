@@ -8,10 +8,12 @@ import (
 )
 
 const (
-    ReactPackage: usize = 9
-    ClientPackage: usize = 10
-    VuePackage: usize = 11
-    ViewBase: usize = 16
+    ModuleLimit: usize = 24
+    AgentModule: usize = ModuleLimit + 1
+    ReactPackage: usize = AgentModule + 1
+    ClientPackage: usize = AgentModule + 2
+    VuePackage: usize = AgentModule + 3
+    ViewBase: usize = AgentModule + 4
     Factory: u8 = 6
     Root: u8 = 7
     Hook: u8 = 8

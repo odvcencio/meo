@@ -4,6 +4,46 @@ import std.text
 
 // A bounded matcher for literal strings and simple regular expressions.
 // Each successful atom consumes one byte. No backtracking is needed.
+func regexChar(pattern: []u8, at: &mut usize) -> i32 {
+    let c = pattern[*at]
+    * at += 1
+    if c != 92 || *at >= pattern.len {
+        return c as i32
+    }
+    let mark = pattern[*at]
+    * at += 1
+    if mark == 117 || mark == 120 {
+        let digits = if mark == 117 {
+            4usize
+        } else {
+            2usize
+        }
+        if *at + digits <= pattern.len {
+            var code: i32
+            for i in 0..digits {
+                let nibble = hexNibble(pattern[*at + i])
+                if nibble < 0 {
+                    return mark as i32
+                }
+                code = code * 16 + nibble
+            }
+            * at += digits
+            return code
+        }
+    }
+    return if mark == 48 {
+        0i32
+    } else if mark == 110 {
+        10i32
+    } else if mark == 116 {
+        9i32
+    } else if mark == 114 {
+        13i32
+    } else {
+        mark as i32
+    }
+}
+
 func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
     let i = *at
     let ch = pattern[i]
@@ -20,7 +60,8 @@ func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
         if escaped == 115 {
             return isWs(c)
         }
-        return c == escaped
+        * at = i
+        return c as i32 == regexChar(pattern, at)
     }
     if ch == 46 {
         return c != 10 && c != 13
@@ -35,16 +76,31 @@ func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
     }
     while *at < pattern.len && pattern[*at] != 93 {
         if pattern[*at] == 92 && *at + 1 < pattern.len {
-            *at += 1
+            let esc = pattern[*at + 1]
+            if esc == 115 || esc == 119 || esc == 100 || esc == 83 || esc == 87 || esc == 68 {
+                *at += 2
+                let digit = c >= 48 && c <= 57
+                let matchChar = if esc == 115 || esc == 83 {
+                    isWs(c)
+                } else if esc == 100 || esc == 68 {
+                    digit
+                } else {
+                    nameByte(c) || digit
+                }
+                if matchChar == (esc >= 97) {
+                    hit = true
+                }
+                continue
+            }
         }
-        let lo = pattern[*at]
-        * at += 1
+        let lo = regexChar(pattern, at)
         if *at + 1 < pattern.len && pattern[*at] == 45 && pattern[*at + 1] != 93 {
-            if c >= lo && c <= pattern[*at + 1] {
+            *at += 1
+            let hi = regexChar(pattern, at)
+            if c as i32 >= lo && c as i32 <= hi {
                 hit = true
             }
-            * at += 2
-        } else if c == lo {
+        } else if c as i32 == lo {
             hit = true
         }
     }

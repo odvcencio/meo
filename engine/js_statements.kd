@@ -80,6 +80,16 @@ func jsStatement(vm: &mut Runtime, p: &mut JsParser) -> usize {
         } else {
             1u8
         }
+        if kind == 2 && p.token.as_str() != "function" && p.token.as_str() != "class" {
+            let expr = parseJsExpr(vm, p, 1)
+            let key = jsString(vm, b"*default*")
+            let decl = syntax(vm, p, Declare, key, expr, 0, 0)
+            if decl != 0 {
+                vm.code[decl].exportKind = kind
+            }
+            let _semi = acceptToken(p, ";")
+            return decl
+        }
         let decl = jsStatement(vm, p)
         if vm.code[decl].op != FunctionDecl && vm.code[decl].op != Declare {
             p.bad = true

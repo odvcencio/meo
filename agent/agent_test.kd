@@ -150,3 +150,20 @@ test "image responses preserve the RPC id, carry one image and silence notificat
     req.notification = true
     assert(RpcImage(&req, b"PNG", out[..]) == 0)
 }
+
+test "agent discovery is read only and module and keyboard permissions are independent" {
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    var err: []u8 = b""
+    assert(ParseToolCall(&p, b"{\"name\":\"find_elements\"}", &mut act, &mut err) == MCP_OK && act.kind == ACT_FIND && act.arg_len == 8)
+    assert(ParseToolCall(&p, b"{\"name\":\"find_elements\",\"arguments\":{\"role\":\"link\",\"offset\":-1}}", &mut act, &mut err) == MCP_ERR_BAD_REQ)
+    let key = b"{\"name\":\"press_key\",\"arguments\":{\"key\":\"Enter\"}}"
+    let module = b"{\"name\":\"eval_module\",\"arguments\":{\"code\":\"export default 42\"}}"
+    assert(ParseToolCall(&p, key, &mut act, &mut err) == MCP_ERR_DENIED)
+    p.allow_mutate = true
+    assert(ParseToolCall(&p, key, &mut act, &mut err) == MCP_OK && act.kind == ACT_KEY && act.arg_buf[0] == 13)
+    assert(ParseToolCall(&p, module, &mut act, &mut err) == MCP_ERR_DENIED)
+    p.allow_script = true
+    assert(ParseToolCall(&p, module, &mut act, &mut err) == MCP_OK && act.kind == ACT_MODULE)
+    assert(ParseToolCall(&p, b"{\"name\":\"eval_module\",\"arguments\":{\"code\":\"42\",\"imports\":false}}", &mut act, &mut err) == MCP_ERR_BAD_REQ)
+}

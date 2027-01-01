@@ -5,6 +5,7 @@ import (
     meo.compositor
     meo.protocol
     std.cell
+    std.json
     std.text
 )
 
@@ -43,6 +44,9 @@ func toolLabel(kind: u8) -> str {
         agent.ACT_RELOAD => "Reload page",
         agent.ACT_TYPE => "Enter text",
         agent.ACT_CLICK => "Click element",
+        agent.ACT_FIND => "Find elements",
+        agent.ACT_KEY => "Press key",
+        agent.ACT_MODULE => "Evaluate module",
         agent.ACT_EVAL_SCRIPT => "Evaluate script",
         agent.ACT_EXTRACT_TABLES => "Read tables",
         _ => "Unknown request",
@@ -103,6 +107,15 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
+    if act.kind == agent.ACT_FIND {
+        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 2u8, act.arg_buf[..act.arg_len], scratch[..])
+        if r.is_some() && r.val.len + 32 <= resp_out.len && validResult(r.val) {
+            let p = text.Put(resp_out, 0, b"{\"ok\":true,\"matches\":")
+            let end = text.Put(resp_out, p, r.val)
+            return text.Put(resp_out, end, b"}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"element lookup failed\"}")
+    }
     if act.kind == agent.ACT_GET_A11Y {
         let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 0u8, b"", scratch[..])
         if r.is_some() {
@@ -149,16 +162,33 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
         }
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"navigate failed\"}")
     }
+    if act.kind == agent.ACT_KEY && policy.allow_mutate && interact(protocol.OP_ACT_KEY, act.arg_buf[..1], policy, origin, netCell, cur_url, cur_url_len) {
+        return text.Put(resp_out, 0, b"{\"ok\":true,\"pressed\":true}")
+    }
     if (act.kind == agent.ACT_CLICK || act.kind == agent.ACT_TYPE) && mutate(act, policy, origin, netCell, cur_url, cur_url_len) {
         if act.kind == agent.ACT_CLICK {
             return text.Put(resp_out, 0, b"{\"ok\":true,\"clicked\":true}")
         }
         return text.Put(resp_out, 0, b"{\"ok\":true,\"typed\":true}")
     }
-    if act.kind == agent.ACT_EVAL_SCRIPT {
-        let r = ipcCall(origin, protocol.OP_EVAL_SCRIPT, 0u8, act.arg_buf[0..act.arg_len], scratch[..])
+    if act.kind == agent.ACT_EVAL_SCRIPT || act.kind == agent.ACT_MODULE {
+        let module = act.kind == agent.ACT_MODULE
+        let r = ipcCall(origin, protocol.OP_EVAL_SCRIPT, if module {
+            1u8
+        } else {
+            0u8
+        }, act.arg_buf[0..act.arg_len], scratch[..])
         let base = cur_url[..* cur_url_len]
         if r.is_some() && driveRequests(origin, base, netCell, policy, r.val) && pullStorage(origin, base) {
+            if module {
+                let data = ipcCall(origin, protocol.OP_MODULE_RESULT, 0u8, b"", scratch[..])
+                if data.is_none() || data.val.len + 32 > resp_out.len || !validResult(data.val) {
+                    return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"module failed or returned an unsupported value\"}")
+                }
+                let p = text.Put(resp_out, 0, b"{\"ok\":true,\"value\":")
+                let end = text.Put(resp_out, p, data.val)
+                return text.Put(resp_out, end, b"}")
+            }
             return text.Put(resp_out, 0, b"{\"ok\":true,\"eval\":true}")
         }
     }
@@ -167,3 +197,7 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
 
 // Single supervisor, single surface. Keep the 4 MiB pixel buffer out of
 // the stack shared with IPC frames, PNG encoding and the live listeners.
+func validResult(data: []u8) -> bool {
+    let v = json.ReadValue(data, 0)
+    return v.err == 0 && json.SkipWs(data, v.val.end) == data.len
+}

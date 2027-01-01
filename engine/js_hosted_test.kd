@@ -267,3 +267,75 @@ test "editor revisions navigate UTF-8 text and retain a complete line after back
     assert(e.past[e.selected].bytes[..e.past[e.selected].size].as_str() == "Mo\n\nnext")
     assert(!editKey(e, 4) && e.past[e.selected].cursor == 4)
 }
+
+test "cross-origin fetch preserves HTTP status and rejects ungranted reads" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    st.vm.origin = jsString(&mut st.vm, b"https://app.example/docs/")
+    var req: [protocol.PAIR_BYTES]u8
+    assert(runClassic(&mut st, &mut doc, b"fetch('/public',{credentials:'omit'})"))
+    assert(jsRequest(&mut st, &mut doc, req[..]) == 8 && req[0] == protocol.ANONYMOUS_GET)
+    jsReply(&mut st, &mut doc, b"{}")
+    assert(runClassic(&mut st, &mut doc, b"fetch('//api.example/one/../search',{method:'POST',mode:'cors',credentials:'omit',headers:{Accept:'application/json','Content-Type':'application/x-www-form-urlencoded'},body:'q=Vue'}).then(r=>{console.log(r.ok,r.status);return r.json()}).then(x=>console.log(x.result))"))
+    let n = jsRequest(&mut st, &mut doc, req[..])
+    var at: usize
+    let url = protocol.ReadField(req[..n], 1, &mut at)
+    assert(req[0] == protocol.CORS_DATA && url.is_some() && url.val.as_str() == "https://api.example/search")
+    assert(req[at] == 5 && req[at + 1..n].as_str() == "q=Vue")
+    jsReply(&mut st, &mut doc, b"\x94\x01{\"result\":\"retry\"}")
+    assert(st.console_buf[..st.console_len].as_str() == "false 404\nretry\n")
+    assert(runClassic(&mut st, &mut doc, b"fetch('https://api.example/').then(r=>r.text()).then(t=>console.log(t)).catch(()=>console.log('denied'))"))
+    assert(jsRequest(&mut st, &mut doc, req[..]) > 1 && req[0] == protocol.CORS_DATA)
+    jsReply(&mut st, &mut doc, b"")
+    assert(st.console_buf[..st.console_len].as_str().ends_with("denied\n"))
+    assert(runClassic(&mut st, &mut doc, b"for(const opts of [{credentials:'include'},{headers:{Authorization:'abc'}},{mode:'no-cors'},{mode:'same-origin'},{method:'PUT'},{body:'q'}]) fetch('https://api.example/',opts).catch(()=>console.log('blocked'))"))
+    assert(jsRequest(&mut st, &mut doc, req[..]) == 0)
+    assert(st.console_buf[..st.console_len].as_str().ends_with("blocked\nblocked\nblocked\nblocked\nblocked\nblocked\n"))
+}
+
+test "typed arrays snapshot overlapping writes and rebinding keeps this" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const a=new Uint16Array([1,2,3]);a.set(a.subarray(0,2),1);function f(a,b){return this.x+a+b}const g=f.bind({x:1},2).bind({x:100},3);console.log(a[0],a[1],a[2],g(),Math.pow(2,10),typeof Object.getPrototypeOf(Object.getPrototypeOf(async function*(){}).prototype))"))
+    assert(st.console_buf[..st.console_len].as_str() == "1 1 2 6 1024 object\n")
+}
+
+test "named expressions, binary strings, large integers and Unicode editor ranges" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let source = """
+    const f=10;const count=function f(n){return n>0?1+f(n-1):0};
+    console.log(f,count(4),2147483647,atob(btoa('Mèo')),btoa('a'),atob('YQ'));
+    console.log(/[\\s\\n\\\\\\/='"\\0<>]/.test('strong'),/[\\u0009\\u0020]/.test('input value'),/(?:[\\u05BE-\\u05FF]|\\uD83D[\\uDC00-\\uDFFF])/.test('🐈'));
+    """
+    assert(runClassic(&mut st, &mut doc, source.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "10 4 2147483647 Mèo YQ== a\nfalse true true\n")
+}
+
+test "agents can edit multiline text and discover controls without reading private values" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<head><title>Old</title></head><body><textarea id='a' aria-label='Review'></textarea><div id='b' contenteditable='true'>Old</div><input id='pw' type='password'><input id='r' readonly></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    let area = FindById(&doc, b"a")
+    let edit = FindById(&doc, b"b")
+    assert(replaceField(&mut doc, area, b"first"))
+    assert(editField(&mut doc, area, 13) && editField(&mut doc, area, 65))
+    assert(replaceField(&mut doc, edit, b"hello Mèo") && editField(&mut doc, edit, 8))
+    let pw = FindById(&doc, b"pw")
+    let ro = FindById(&doc, b"r")
+    assert(!replaceField(&mut doc, pw, b"x") && !replaceField(&mut doc, ro, b"no"))
+    assert(runClassic(&mut st, &mut doc, b"document.title='Review page';console.log(document.title,document.getElementById('a').value,document.getElementById('b').textContent)"))
+    assert(st.console_buf[..st.console_len].as_str() == "Review page first\nA hello Mè\n")
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    var query: [48]u8
+    let pos = protocol.PutField(query[..], 4, b"textbox")
+    let n = text.Put(query[..], pos, b"view")
+    var reply: [1024]u8
+    let size = findElements(&ax, query[..n], reply[..])
+    assert(str.contains(reply[..size].as_str(), "Review") && !str.contains(reply[..size].as_str(), "first"))
+}

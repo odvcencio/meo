@@ -18,51 +18,84 @@ var corsTotal: usize
 
 // Keep this path independent of the local login and client certificate
 // paths. Rebuild both the network policy and the Origin in the supervisor.
-func corsRead(broker: &mut cell.CellHandle, page: []u8, packet: []u8, mut body: []mut u8) -> usize uses /proc:exec {
+func corsRead(broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, page: []u8, packet: []u8, mut body: []mut u8) -> usize uses /proc:exec {
     var offset: usize
     let url = protocol.ReadField(packet, 1, &mut offset)
-    if url.is_none() || offset >= packet.len || !protocol.corsAllowed(corsSource.bytes(), corsTarget.bytes(), page, url.val) {
+    if url.is_none() || offset >= packet.len || packet.len - offset > 2049 {
         return 0
     }
+    // An explicit pair can grant a data-only exception to a navigation allowlist.
+    if protocol.corsAllowed(corsSource.bytes(), corsTarget.bytes(), page, url.val) {
+        return anonymousRead(broker, corsSource.bytes(), url.val, protocol.CORS_DATA, packet[offset..], body)
+    }
+    let origin = protocol.webOrigin(policy, page, url.val)
+    if origin.is_none() {
+        return 0
+    }
+    return anonymousRead(broker, origin.val, url.val, protocol.WEB_DATA, packet[offset..], body)
+}
+
+func webAsset(broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, page: []u8, url: []u8, kind: u8, mut body: []mut u8) -> usize uses /proc:exec {
+    let origin = protocol.webOrigin(policy, page, url)
+    if origin.is_none() {
+        return 0
+    }
+    let resource = if kind == protocol.SCRIPT {
+        protocol.CORS_SCRIPT
+    } else if kind == protocol.STYLE {
+        protocol.CORS_STYLE
+    } else {
+        protocol.CORS_IMAGE
+    }
+    let get = [0u8]
+    return anonymousRead(broker, origin.val, url, resource, get[..], body)
+}
+
+func anonymousRead(broker: &mut cell.CellHandle, origin: []u8, url: []u8, kind: u8, mode: []u8, mut body: []mut u8) -> usize uses /proc:exec {
     var policy = protocol.DefaultPolicy()
-    let checked = protocol.CheckNavigation(&policy, url.val)
+    let checked = protocol.CheckNavigation(&policy, url)
     if checked.err != 0 {
         return 0
     }
     let parts = checked.val
     policy.allow_origin_count = 1
-    policy.allow_origins[0] = url.val[parts.host_off..parts.host_off + parts.host_len].as_str()
+    policy.allow_origins[0] = url[parts.host_off..parts.host_off + parts.host_len].as_str()
     var form: [2400]u8
-    let start = protocol.PutField(form[..], 0, corsSource.bytes())
-    if start == 0 || packet.len - offset > 2049 {
+    let start = protocol.PutField(form[..], 0, origin)
+    if start == 0 || mode.len > form.len - start {
         return 0
     }
-    let n = text.Put(form[..], start, packet[offset..])
+    let n = text.Put(form[..], start, mode)
     var pos: usize
     if protocol.corsFields(form[..n], &mut pos).is_none() {
         return 0
     }
     var req: [8192]u8
-    let bytes = fetchMessage(&policy, url.val, b"", form[..n], req[..])
-    if bytes == 0 {
+    let bytes = fetchMessage(&policy, url, b"", form[..n], req[..])
+    let api = kind == protocol.CORS_DATA || kind == protocol.WEB_DATA
+    let skip = if api {
+        2usize
+    } else {
+        0usize
+    }
+    if bytes == 0 || body.len < skip {
         return 0
     }
     corsAttempts += 1
-    let reply = ipcCall(broker, protocol.OP_NET_FETCH, protocol.CORS_DATA << 1u8, req[..bytes], fetchReply[..protocol.CORS_BYTES + 4096])
-    if reply.is_none() {
+    let reply = ipcCall(broker, protocol.OP_NET_FETCH, kind << 1u8, req[..bytes], fetchReply[..body.len - skip + 4096])
+    if reply.is_none() || reply.val.len < 2 {
         return 0
     }
     var final: [2048]u8
     var end: usize
-    if reply.val.len < 2 || body.len < 2 {
-        return 0
-    }
-    let got = unpackFetch(&policy, reply.val, body[2..], final[..], &mut end)
-    if got.is_none() || !text.Equal(final[..end], url.val) {
+    let got = unpackFetch(&policy, reply.val, body[skip..], final[..], &mut end)
+    if got.is_none() || !text.Equal(final[..end], url) {
         return 0
     }
     corsReplies += 1
     corsTotal += got.val.len
-    protocol.PutU16Le(body, 0, protocol.GetU16Le(reply.val, 0))
-    return got.val.len + 2
+    if api {
+        protocol.PutU16Le(body, 0, protocol.GetU16Le(reply.val, 0))
+    }
+    return got.val.len + skip
 }

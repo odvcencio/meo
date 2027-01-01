@@ -384,7 +384,7 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
         return syntax(vm, p, Literal, val, 0, 0, 0)
     }
     if (ch >= 48 && ch <= 57) || (ch == 46 && p.pos < p.src.len && p.src[p.pos] >= 48 && p.src[p.pos] <= 57) {
-        var n: i32
+        var n: u64
         if tok.len > 2 && tok[0] == 48 && (tok[1] == 120 || tok[1] == 88) {
             var value = 0u64
             for i in 2..tok.len {
@@ -412,12 +412,12 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
             for i in 0..tok.len {
                 if (tok[i] == 69 || tok[i] == 101) && i > 0 {
                     let exp = jsInt(tok[i + 1..])
-                    if exp.kind != JNumber || exp.n > 9 {
+                    if exp.kind != JNumber || exp.n < 0 || exp.n > 15 {
                         p.bad = true
                         return 0
                     }
                     for k in 0..exp.n as usize {
-                        if n > 214748364 {
+                        if n > 900719925474099u64 {
                             p.bad = true
                             return 0
                         }
@@ -425,11 +425,15 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
                     }
                     break
                 }
-                if tok[i] < 48 || tok[i] > 57 || n > 214748363 {
+                if tok[i] < 48 || tok[i] > 57 || n > 900719925474099u64 {
                     p.bad = true
                     return 0
                 }
-                n = n * 10 + (tok[i] - 48) as i32
+                n = n * 10u64 + (tok[i] - 48) as u64
+                if n > 9007199254740991u64 {
+                    p.bad = true
+                    return 0
+                }
             }
             lex(p)
         }
@@ -454,7 +458,8 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
                 return syntax(vm, p, Literal, v, 0, 0, 0)
             }
         }
-        return syntax(vm, p, Literal, num(n), 0, 0, 0)
+        let literal = realNumber(vm, n as f64)
+        return syntax(vm, p, Literal, literal, 0, 0, 0)
     }
     if acceptToken(p, "[") {
         let items = parseList(vm, p, "]", false)
@@ -480,15 +485,18 @@ func primaryExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
     let asyncFn = acceptToken(p, "async")
     let classic = acceptToken(p, "function")
     let generator = classic && acceptToken(p, "*")
+    var nameNode: usize
     if classic && p.token.as_str() != "(" {
-        let _name = parseName(vm, p)
+        let name = parseName(vm, p)
+        nameNode = syntax(vm, p, Variable, name, 0, 0, 0)
     }
     if acceptToken(p, "(") {
         let inner = parseList(vm, p, ")", false)
         if classic || acceptToken(p, "=>") {
             let fn = parseLambda(vm, p, inner, asyncFn, !classic)
-            if generator && fn != 0 {
-                vm.code[fn].generator = true
+            if fn != 0 {
+                vm.code[fn].generator = generator
+                vm.code[fn].nameNode = nameNode as u32
             }
             return fn
         }

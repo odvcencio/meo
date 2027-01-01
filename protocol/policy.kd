@@ -28,6 +28,7 @@ struct UrlParts {
 }
 
 struct PolicyEnvelope {
+    web_resources: bool,
     allow_mutate: bool,
     allow_script: bool,
     allow_local: bool,
@@ -326,6 +327,12 @@ func FormatPolicyJson(p: &PolicyEnvelope, mut out: []mut u8) -> usize {
     })
     pos = text.Put(out, pos, b",\"allow_local\":")
     pos = text.Put(out, pos, if p.allow_local {
+        b"true"
+    } else {
+        b"false"
+    })
+    pos = text.Put(out, pos, b",\"web_resources\":")
+    pos = text.Put(out, pos, if p.web_resources {
         b"true"
     } else {
         b"false"

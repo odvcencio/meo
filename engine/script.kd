@@ -197,7 +197,7 @@ func identifier(s: &mut Scanner) -> []u8 {
     let start = s.pos
     while s.pos < s.src.len {
         let c = s.src[s.pos]
-        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || (s.pos > start && c >= 48u8 && c <= 57u8) {
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8 || (s.pos > start && c >= 48u8 && c <= 57u8) {
             s.pos += 1
         } else {
             break
@@ -311,7 +311,7 @@ func domTarget(s: &mut Scanner, doc: &Document) -> i32 {
 }
 
 func tick(st: &mut ScriptState) -> bool {
-    let limit = if st.vm.largest > 262144 {
+    let limit = if st.vm.largest > 131072 {
         10000000usize
     } else {
         protocol.MAX_SCRIPT_STEPS

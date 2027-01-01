@@ -1,0 +1,64 @@
+pkg meo.engine
+
+import (
+    std.base64
+    std.text
+)
+
+// Window's binary strings represent each byte by one Unicode scalar.
+// Work in the renderer arena so large conversions stay within the tab.
+func base64Call(vm: &mut Runtime, src: []u8, encode: bool) -> Value {
+    let start = vm.used
+    let buf = vm.arena[start..]
+    if src.len + 4 > buf.len {
+        return jsFail(vm)
+    }
+    var n: usize
+    if encode {
+        var pos: usize
+        while pos < src.len {
+            let ch = text.NextCodepoint(src, pos)
+            if ch.err != 0 || ch.val.value > 255 {
+                return jsFail(vm)
+            }
+            buf[n] = ch.val.value as u8
+            n += 1
+            pos = ch.val.next
+        }
+        let size = base64.EncodedLen(n)
+        if size > buf.len - n {
+            return jsFail(vm)
+        }
+        let got = base64.Encode(buf[..n], buf[n..])
+        if got.err != 0 {
+            return jsFail(vm)
+        }
+        vm.used += n + got.val
+        return Value.{ kind: JString, n: (start + n) as i32, size: got.val }
+    }
+    for i in 0..src.len {
+        if isWs(src[i]) || src[i] == 12 {
+            continue
+        }
+        buf[n] = src[i]
+        n += 1
+    }
+    if n % 4 == 1 || (n % 4 != 0 && n > 0 && buf[n - 1] == 61) {
+        return jsFail(vm)
+    }
+    while n % 4 != 0 {
+        buf[n] = 61
+        n += 1
+    }
+    let got = base64.Decode(buf[..n], buf[n..])
+    if got.err != 0 || got.val * 3 > buf.len - n {
+        return jsFail(vm)
+    }
+    let begin = n + got.val
+    var pos = begin
+    for i in 0..got.val {
+        pos += encodeScalar(buf[n + i] as i32, buf[pos..])
+    }
+    vm.used += pos
+    return Value.{ kind: JString, n: (start + begin) as i32, size: pos - begin }
+}

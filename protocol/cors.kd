@@ -32,9 +32,60 @@ func corsFields(data: []u8, offset: &mut usize) -> ?[]u8 {
     if origin.is_none() || !corsOrigin(origin.val) || *offset >= data.len {
         return none
     }
-    let mode = data[*offset]
-    if mode > 2 || data.len - *offset > 2049 || (mode == 0 && data.len - *offset != 1) {
+    // Bit 2 requests application/json. The lower bits select GET,
+    // form POST or text POST. No other flags are accepted.
+    let mode = data[*offset] & 3u8
+    if data[*offset] > 6 || mode > 2 || data.len - *offset > 2049 || (mode == 0 && data.len - *offset != 1) {
         return none
     }
     return origin
+}
+
+func corsResource(kind: u8) -> bool {
+    return kind >= CORS_DATA && kind <= WEB_DATA
+}
+
+func scriptResource(kind: u8) -> bool {
+    return kind == SCRIPT || kind == CORS_SCRIPT
+}
+
+// Derive a public HTTPS origin from the final page URL in the supervisor.
+// Only the user can expand the allowed hosts. Local access never applies.
+func webOrigin(policy: &PolicyEnvelope, page: []u8, target: []u8) -> ?[]u8 {
+    if !policy.web_resources {
+        return none
+    }
+    var restricted = *policy
+    restricted.allow_local = false
+    let source = CheckNavigation(&restricted, page)
+    let dest = CheckNavigation(&restricted, target)
+    if source.err != 0 || dest.err != 0 {
+        return none
+    }
+    let origin = page[..source.val.path_off]
+    // Host names are case insensitive. A site can construct a URL
+    // with mixed case even when its own origin is canonical.
+    if !corsOrigin(origin) || dest.val.path_off > 272 || ClientOrigin(origin, target) {
+        return none
+    }
+    var other: [272]u8
+    for i in 0..dest.val.path_off {
+        other[i] = asciiLower(target[i])
+    }
+    if !corsOrigin(other[..dest.val.path_off]) {
+        return none
+    }
+    return some(origin)
+}
+
+func resourceRef(base: []u8, ref: []u8, web: bool, mut out: []mut u8) -> usize {
+    let n = ResourceUrl(base, ref, out)
+    if n > 0 || !web || !base.as_str().starts_with("https://") {
+        return n
+    }
+    let len = ResolveRedirect(base, text.TrimAscii(ref), out)
+    if len == 0 || !out[..len].as_str().starts_with("https://") {
+        return 0
+    }
+    return len
 }

@@ -313,10 +313,10 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         return num(sequenceLength(vm, obj) as i32)
     }
     if obj.kind == JResponse && name == "ok" {
-        return boolean(true)
+        return boolean(obj.status >= 200 && obj.status < 300)
     }
     if obj.kind == JResponse && name == "status" {
-        return num(200)
+        return num(obj.status as i32)
     }
     if obj.kind == JJson {
         let data = rawValue(vm, obj)

@@ -51,6 +51,12 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     let idx = obj.n
     let node = &doc.nodes[idx as usize]
     if obj.kind == JElement {
+        if idx == 0 && key == "title" {
+            return jsString(vm, doc.pool[doc.title_off as usize..(doc.title_off + doc.title_len) as usize])
+        }
+        if idx == 0 && (key == "URL" || key == "documentURI" || key == "baseURI") {
+            return vm.origin
+        }
         if key == "constructor" {
             return makeNative(vm, if idx == 0 || node.kind == NODE_TEXT {
                 b"Node"
@@ -188,6 +194,9 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     }
     if key == "hidden" {
         return boolean(GetAttr(doc, idx, b"hidden").is_some())
+    }
+    if key == "value" && text.Equal(NodeTag(doc, idx), b"textarea") && GetAttr(doc, idx, b"value").is_none() {
+        return textOf(vm, doc, idx)
     }
     if key == "className" || key == "value" || key == "href" || key == "id" || key == "name" || key == "title" {
         let attr = if key == "className" {

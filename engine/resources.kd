@@ -8,9 +8,13 @@ import (
 // A reply can request one resource or two script GETs. Only the supervisor has the final
 // document URL, the navigation policy and a channel to the network broker.
 struct PageLoad {
+    web: bool,
     base: [2048]u8,
     baseLen: usize,
-    modules: [8]Module,
+    modules: [AgentModule]Module,
+    imports: ImportMap,
+    overlay: ImportMap,
+    evaluation: usize,
     count: usize,
     active: usize,
     cursor: usize,
@@ -59,7 +63,7 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         jsReply(st, doc, first ?? b"")
         st.vm.waiting = partner
         jsReply(st, doc, second ?? b"")
-    } else if load.pending == protocol.CORS_DATA || load.pending == protocol.JS_DATA || load.pending == protocol.TIMER || load.pending == protocol.KDB_DATA || load.pending == protocol.KDB_POST {
+    } else if load.pending == protocol.ANONYMOUS_GET || load.pending == protocol.CORS_DATA || load.pending == protocol.JS_DATA || load.pending == protocol.TIMER || load.pending == protocol.KDB_DATA || load.pending == protocol.KDB_POST {
         jsReply(st, doc, data)
     } else if load.pending == protocol.JSON_DATA {
         let ok = resumeFetch(st, doc, data)
@@ -73,15 +77,11 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         let m = &mut load.modules[load.active - 1]
         if data.len == 0 || data.len > protocol.SCRIPT_BYTES {
             finishModule(load, st, false)
-        } else if data.len > m.source.len {
-            m.large = jsString(&mut st.vm, data)
-            if m.large.kind != JString {
-                finishModule(load, st, false)
-            } else {
-                m.length = data.len
-            }
         } else {
-            m.length = text.Put(m.source[..], 0, data)
+            m.source = jsString(&mut st.vm, data)
+            if m.source.kind != JString {
+                finishModule(load, st, false)
+            }
         }
     } else if data.len == 0 {
         return
@@ -155,6 +155,13 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             continue
         }
         let node = i as i32
+        if text.Equal(NodeTag(doc, node), b"script") && protocol.eqAsciiCI(GetAttr(doc, node, b"type") ?? b"", b"importmap") && !doc.nodes[i].inertResource && connected(doc, node) && GetAttr(doc, node, b"src").is_none() {
+            let first = doc.nodes[i].first_child
+            if first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
+                pageMap(load, NodeText(doc, first))
+            }
+            continue
+        }
         let kind = resourceKind(doc, node, load.viewport)
         if kind == 0 || !connected(doc, node) {
             continue
@@ -169,13 +176,17 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             let first = doc.nodes[i].first_child
             var url: [2048]u8
             if path.is_some() {
-                let n = protocol.ResourceUrl(load.base[..load.baseLen], path.val, url[..])
+                let n = protocol.resourceRef(load.base[..load.baseLen], path.val, load.web, url[..])
                 if n > 0 && moduleIndex(load, url[..n]) == 0 {
-                    let _opened = pushModule(load, url[..n], b"", false)
+                    let _opened = pushModule(load, url[..n], Value.{  }, false)
                 }
             } else if first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
                 let n = text.Put(url[..], 0, load.base[..load.baseLen])
-                let _opened = pushModule(load, url[..n], NodeText(doc, first), true)
+                let src = NodeText(doc, first)
+                if src.len <= 32768 {
+                    let code = jsString(&mut st.vm, src)
+                    let _opened = pushModule(load, url[..n], code, true)
+                }
             }
             continue
         }
@@ -195,7 +206,7 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         // and page request budget. The supervisor validates every URL again.
         if load.baseLen > 0 {
             var resolved: [2048]u8
-            if protocol.ResourceUrl(load.base[..load.baseLen], ref, resolved[..]) == 0 {
+            if protocol.resourceRef(load.base[..load.baseLen], ref, load.web, resolved[..]) == 0 {
                 continue
             }
         }

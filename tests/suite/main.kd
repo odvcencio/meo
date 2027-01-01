@@ -325,6 +325,9 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
             println("MEO_BUNDLES_OK")
             return 0
         }
+        if os.argv(1) == "--agents" {
+            return agents()
+        }
         if os.argv(1) == "--browse" {
             return browse()
         }
@@ -334,7 +337,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--web" {
             return web()
         }
-        eprintln("usage: e2e [--bundles|--hosted|--web|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--agents|--bundles|--hosted|--web|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

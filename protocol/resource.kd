@@ -15,6 +15,11 @@ const (
     PAGE_POST: u8 = 9
     JS_PAIR: u8 = 10
     CORS_DATA: u8 = 11
+    CORS_SCRIPT: u8 = 12
+    CORS_STYLE: u8 = 13
+    CORS_IMAGE: u8 = 14
+    WEB_DATA: u8 = 15
+    ANONYMOUS_GET: u8 = 16
     CORS_BYTES: usize = 262144
     PAIR_BYTES: usize = 4105
     FORM_BYTES: usize = 8192

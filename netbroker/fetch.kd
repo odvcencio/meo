@@ -173,7 +173,7 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
         }
         sent += w.val
     }
-    let raw = if config.resource == protocol.SCRIPT {
+    let raw = if protocol.scriptResource(config.resource) {
         wire[..]
     } else {
         wire[..524288]
@@ -228,7 +228,7 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
             break
         }
     }
-    if config.resource == protocol.CORS_DATA {
+    if protocol.corsResource(config.resource) {
         var offset: usize
         let source = protocol.corsFields(config.form, &mut offset)
         if source.is_none() || !permitsOrigin(raw[..total], source.val) {
@@ -252,7 +252,8 @@ func accepts(kind: u8, raw: []u8) -> bool {
         return false
     }
     let status = parseStatusCode(raw[..end.val])
-    guard status == 200 || (kind == protocol.CORS_DATA && status >= 400 && status <= 599) else {
+    let api = kind == protocol.CORS_DATA || kind == protocol.WEB_DATA
+    guard status == 200 || (api && ((status >= 200 && status < 300) || (status >= 400 && status <= 599))) else {
         return false
     }
     let headers = raw[..end.val]
@@ -263,7 +264,19 @@ func accepts(kind: u8, raw: []u8) -> bool {
         return false
     }
     let patch = protocol.eqAsciiCI(mime, b"application/octet-stream") || protocol.eqAsciiCI(mime, b"application/vnd.kuda.kdb") || protocol.eqAsciiCI(mime, b"application/vnd.shimu.kdb1")
-    return match kind {
+    if kind == protocol.WEB_DATA {
+        return protocol.eqAsciiCI(mime, b"application/json") || protocol.eqAsciiCI(mime, b"text/plain") || protocol.eqAsciiCI(mime, b"text/html") || protocol.eqAsciiCI(mime, b"text/csv") || protocol.endsWithCI(mime, b"+json") || status == 204
+    }
+    let media = if kind == protocol.CORS_SCRIPT {
+        protocol.SCRIPT
+    } else if kind == protocol.CORS_STYLE {
+        protocol.STYLE
+    } else if kind == protocol.CORS_IMAGE {
+        protocol.IMAGE
+    } else {
+        kind
+    }
+    return match media {
         protocol.STYLE => protocol.eqAsciiCI(mime, b"text/css"),
         protocol.IMAGE => protocol.eqAsciiCI(mime, b"image/png") || protocol.eqAsciiCI(mime, b"image/jpeg") || protocol.eqAsciiCI(mime, b"image/webp") || protocol.eqAsciiCI(mime, b"image/svg+xml"),
         protocol.SCRIPT => protocol.eqAsciiCI(mime, b"application/javascript") || protocol.eqAsciiCI(mime, b"text/javascript"),

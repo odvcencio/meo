@@ -492,6 +492,10 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
         if txt.len <= current.textCapacity as usize {
             let _written = text.Put(doc.pool[..], current.text_off as usize, txt)
             current.text_len = txt.len as u32
+            if parent > 0 && text.Equal(NodeTag(doc, parent), b"title") {
+                doc.title_off = current.text_off
+                doc.title_len = current.text_len
+            }
             return true
         }
         var to: u32
@@ -502,6 +506,10 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
         doc.nodes[idx as usize].text_off = to
         doc.nodes[idx as usize].text_len = tl
         doc.nodes[idx as usize].textCapacity = tl
+        if parent > 0 && text.Equal(NodeTag(doc, parent), b"title") {
+            doc.title_off = to
+            doc.title_len = tl
+        }
         return true
     }
     let first = doc.nodes[idx as usize].first_child
@@ -525,6 +533,10 @@ func SetNodeText(doc: &mut Document, idx: i32, txt: []u8) -> bool {
     doc.nodes[child as usize].text_off = to
     doc.nodes[child as usize].text_len = tl
     doc.nodes[child as usize].textCapacity = tl
+    if text.Equal(NodeTag(doc, idx), b"title") {
+        doc.title_off = to
+        doc.title_len = tl
+    }
     if first >= 0 {
         doc.styleVersion = 0
     }

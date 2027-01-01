@@ -68,6 +68,8 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --panel NAME              Start in elements, reader, saved or activity")
             println("  --a11y | --dump | --text  Print controls, Markdown or both")
             println("  --mcp ADDR | --plan9 ADDR Serve the tab over HTTP or 9P, or both")
+            println("  --agent                   Start MCP on stdio with browser input and public web resources")
+            println("  --web-resources           Enable anonymous HTTPS resources and API reads with CORS")
             println("  --mcp-stdio               Read one JSON-RPC request per line")
             println("  --allow-origin HOST       Limit navigation to named hosts (repeatable)")
             println("  --allow-local             Permit local navigation")
@@ -96,6 +98,13 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             previewEnabled = true
         } else if a == "--script-stats" {
             showScripts = true
+        } else if a == "--agent" || a == "--web-resources" {
+            desktopWeb = true
+            policy.web_resources = true
+            if a == "--agent" {
+                stdio = true
+                policy.allow_mutate = true
+            }
         } else if a == "--desktop-web" {
             desktopWeb = true
         } else if a == "--dns" && i + 1 < os.argc() {

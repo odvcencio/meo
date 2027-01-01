@@ -369,11 +369,21 @@ func functionValue(vm: &mut Runtime, index: usize, scope: usize) -> Value {
         }
         param = vm.code[param].next
     }
+    // A named expression has a private self-binding, even when its
+    // outer scope contains a variable with the same name.
+    let parent = if fn.nameNode != 0 {
+        allocObject(vm, JObject, scope).n as usize
+    } else {
+        scope
+    }
     var value = allocObject(vm, JFunction, 0)
     if !vm.failed {
-        vm.objects[value.n as usize].constructorScope = scope
+        vm.objects[value.n as usize].constructorScope = parent
         vm.objects[value.n as usize].code = index
-        value.size = scope
+        value.size = parent
+        if fn.nameNode != 0 {
+            putMember(vm, parent, vm.code[fn.nameNode as usize].token, value)
+        }
     }
     return value
 }
@@ -434,7 +444,7 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
             let values = [receiver]
             return nativeCall(st, doc, fn, "call", values[..])
         }
-        if method == "bind" && (receiver.kind == JNative || receiver.kind == JFunction) {
+        if method == "bind" && (receiver.kind == JNative || receiver.kind == JFunction || receiver.kind == JBound) {
             return nativeCall(st, doc, receiver, method, args)
         }
         if method == "apply" && (receiver.kind == JFunction || receiver.kind == JBound) {
@@ -465,7 +475,7 @@ func invokeJs(st: &mut ScriptState, doc: &mut Document, fn: Value, args: []Value
         let count = vm.objects[idx].length
         var all: [32]Value
         var n: usize
-        if args.len + count > all.len || (target.kind != JFunction && target.kind != JNative) {
+        if args.len + count > all.len || (target.kind != JFunction && target.kind != JNative && target.kind != JBound) {
             return jsFail(vm)
         }
         for i in 1..count {

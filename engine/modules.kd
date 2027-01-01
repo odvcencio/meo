@@ -10,10 +10,9 @@ import (
 struct Module {
     url: [2048]u8,
     urlLen: usize,
-    source: [32768]u8,
-    large: Value,
+    // Every module owns a stable slice of the page arena.
+    source: Value,
     started: bool,
-    length: usize,
     pos: usize,
     parent: usize,
     inlineCode: bool,
@@ -25,6 +24,10 @@ struct Module {
 }
 
 func BeginLoad(load: &mut PageLoad, base: []u8) {
+    load.web = false
+    load.imports.size = 0
+    load.overlay.size = 0
+    load.evaluation = 0
     load.cursor = 1
     load.backgroundCursor = 0
     load.viewport = 960
@@ -102,26 +105,28 @@ func moduleIndex(load: &PageLoad, url: []u8) -> usize {
     return 0
 }
 
-func pushModule(load: &mut PageLoad, url: []u8, source: []u8, inlineCode: bool) -> bool {
-    if load.count == load.modules.len || url.len == 0 || url.len > 2048 || source.len > 32768 {
+func pushModule(load: &mut PageLoad, url: []u8, source: Value, inlineCode: bool) -> bool {
+    if load.count == ModuleLimit || url.len == 0 || url.len > 2048 || (inlineCode && source.kind != JString) {
         return false
     }
-    let m = &mut load.modules[load.count]
+    initModule(&mut load.modules[load.count], url, source, inlineCode, load.active)
+    load.count += 1
+    load.active = load.count
+    return true
+}
+
+func initModule(m: &mut Module, url: []u8, source: Value, inlineCode: bool, parent: usize) {
     m.urlLen = text.Put(m.url[..], 0, url)
-    m.length = text.Put(m.source[..], 0, source)
+    m.source = source
     m.pos = 0
-    m.large = Value.{  }
     m.started = false
-    m.parent = load.active
+    m.parent = parent
     m.inlineCode = inlineCode
     m.component = false
     m.running = false
     m.completion = Value.{  }
     m.failed = false
     m.done = false
-    load.count += 1
-    load.active = load.count
-    return true
 }
 
 func finishModule(load: &mut PageLoad, st: &mut ScriptState, ok: bool) {
@@ -187,30 +192,47 @@ func readImport(s: &mut Scanner, st: &mut ScriptState, dep: usize, mut path: []m
     if s.pos == s.src.len {
         return 0
     }
-    if take(s, b"{") {
-        while !take(s, b"}") {
-            let remote = identifier(s)
-            let local = if take(s, b"as ") {
-                identifier(s)
-            } else {
-                remote
-            }
-            if remote.len == 0 || !importBinding(st, dep, remote, local) {
+    let first = s.src[s.pos]
+    if first != 34 && first != 39 {
+        var more = first == 123 || first == 42
+        if !more {
+            let local = identifier(s)
+            if !importBinding(st, dep, b"", local) {
                 return 0
             }
-            if !take(s, b",") {
-                if !take(s, b"}") {
+            more = take(s, b",")
+        }
+        if more && take(s, b"*") {
+            if !take(s, b"as") {
+                return 0
+            }
+            let name = identifier(s)
+            if name.len == 0 || (dep != 0 && (dep >= ReactPackage || !linkNamespace(&mut st.vm, st.scope, dep, name))) {
+                return 0
+            }
+        } else if more {
+            if !take(s, b"{") {
+                return 0
+            }
+            while !take(s, b"}") {
+                let remote = identifier(s)
+                let local = if take(s, b"as") {
+                    identifier(s)
+                } else {
+                    remote
+                }
+                if remote.len == 0 || !importBinding(st, dep, remote, local) {
                     return 0
                 }
-                break
+                if !take(s, b",") {
+                    if !take(s, b"}") {
+                        return 0
+                    }
+                    break
+                }
             }
         }
         if !take(s, b"from") {
-            return 0
-        }
-    } else if s.src[s.pos] != 34 && s.src[s.pos] != 39 {
-        let local = identifier(s)
-        if !importBinding(st, dep, b"", local) || !take(s, b"from") {
             return 0
         }
     }
@@ -250,7 +272,7 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
     while load.active > 0 {
         st.scope = load.active
         let m = &mut load.modules[load.active - 1]
-        if m.length == 0 && !m.inlineCode {
+        if m.source.size == 0 && !m.inlineCode {
             load.pending = protocol.SCRIPT
             out[0] = load.pending
             return text.Put(out, 1, m.url[..m.urlLen])
@@ -271,27 +293,17 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             continue
         }
         if !m.started {
-            beginSource(&mut st.vm, m.length)
+            beginSource(&mut st.vm, m.source.size)
             m.started = true
         }
-        let smallLen = if m.large.kind == JString {
-            0usize
-        } else {
-            m.length
-        }
-        let small: []u8 = m.source[..smallLen]
-        let data = if m.large.kind == JString {
-            rawValue(&st.vm, m.large)
-        } else {
-            small
-        }
+        let data = rawValue(&st.vm, m.source)
         var s = Scanner.{ src: data, pos: m.pos }
         moduleTrivia(&mut s)
         let tail = data[s.pos..].as_str()
-        if !tail.starts_with("import") || tail.len <= 6 || (!isWs(data[s.pos + 6]) && data[s.pos + 6] != 123 && data[s.pos + 6] != 34 && data[s.pos + 6] != 39) {
+        if !tail.starts_with("import") || tail.len <= 6 || (!isWs(data[s.pos + 6]) && data[s.pos + 6] != 42 && data[s.pos + 6] != 123 && data[s.pos + 6] != 34 && data[s.pos + 6] != 39) {
             if !m.component {
-                let base = if m.large.kind == JString {
-                    m.large.n as usize + 1 + s.pos
+                let base = if m.source.size > 4096 {
+                    m.source.n as usize + 1 + s.pos
                 } else {
                     0usize
                 }
@@ -314,8 +326,18 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
         let start = s.pos
         var path: [2048]u8
         let len = readImport(&mut s, st, 0, path[..])
-        let ref = path[..len].as_str()
-        let package = packageId(ref)
+        var mapped: [2048]u8
+        let target = resolveImport(load, path[..len], mapped[..])
+        let ref = if target.is_some() {
+            mapped[..target.val].as_str()
+        } else {
+            path[..len].as_str()
+        }
+        let package = if target.is_none() {
+            packageId(ref)
+        } else {
+            0usize
+        }
         if package != 0 {
             m.component = true
             s.pos = start
@@ -327,14 +349,19 @@ func runModules(load: &mut PageLoad, st: &mut ScriptState, doc: &mut Document, m
             continue
         }
         var url: [2048]u8
-        let n = protocol.ResourceUrl(m.url[..m.urlLen], path[..len], url[..])
+        let base = if target.is_some() {
+            load.base[..load.baseLen]
+        } else {
+            m.url[..m.urlLen]
+        }
+        let n = protocol.resourceRef(base, ref.bytes(), load.web, url[..])
         if n == 0 || !(ref.starts_with("/") || ref.starts_with("./") || ref.starts_with("../") || ref.starts_with("https://") || ref.starts_with("http://")) {
             finishModule(load, st, false)
             continue
         }
         let dep = moduleIndex(load, url[..n])
         if dep == 0 {
-            if !pushModule(load, url[..n], b"", false) {
+            if !pushModule(load, url[..n], Value.{  }, false) {
                 finishModule(load, st, false)
             }
             continue

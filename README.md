@@ -1,6 +1,8 @@
 # Mèo
 
-Mèo is a native browser for macOS, Windows and Linux written in [Kuda](https://github.com/odvcencio/kuda). Search [docs.rs](https://docs.rs/) for `serde`, open the crate and read the documentation. Open **Page lens** to see the links, controls and text an agent can use in the same tab.
+Mèo is a browser for agents on macOS, Windows and Linux. [Start an MCP session](#share-a-tab-with-an-agent) to search [docs.rs](https://docs.rs/) for `serde`, follow a result and read the documentation. The agent can use the page’s links, controls and text without writing JavaScript. Page scripts run inside isolated [Kuda](https://github.com/odvcencio/kuda) cells.
+
+You can also share a visible tab. Open **Page lens** to see the controls and text available to the agent.
 
 ![Mèo displaying the Serde documentation on macOS with Page lens closed](assets/browsing.png)
 
@@ -32,7 +34,7 @@ Install the Vulkan loader, a Vulkan driver and DejaVu Sans regular and bold. Set
 
 On **Windows**, including when launching from WSL, extract the Windows archive onto a local Windows drive. The worker cells need access to the executables there. On **macOS**, the launcher requires the system `sandbox-exec` utility.
 
-On **macOS and Windows**, web navigation requires `--desktop-web`. Use trusted test content. Supply `--dns IPv4` and `--ca-file FILE` for a DNS server and a PEM trust bundle on Windows or when system files are unavailable.
+On **macOS and Windows**, enable web navigation with `--agent`, `--web-resources` or `--desktop-web`. Use trusted test content. Supply `--dns IPv4` and `--ca-file FILE` for a DNS server and a PEM trust bundle on Windows or when system files are unavailable.
 
 ### Build from source
 
@@ -98,6 +100,42 @@ For a terminal-only tour, run these commands from the checkout.
 
 ## Share a tab with an agent
 
+For a local agent, [build from source](#build-from-source). The alpha.3 download predates `--agent`. To try the browser in a terminal, run the following command from the checkout.
+
+```sh
+./dist/meo --agent https://docs.rs/
+```
+
+`--agent` starts MCP on standard input and output, enables typing, clicks, keyboard input and tabs, and lets sites load public HTTPS dependencies. It also enables desktop networking on macOS and Windows. On Windows, add `--ca-file .\roots.pem --dns 1.1.1.1` or your preferred trust bundle and resolver. No listening port is needed.
+
+For clients that use `mcpServers`, replace the example path with the absolute path to your executable. Omit the URL to start on the built-in home page and let the agent choose where to navigate.
+
+```json
+{
+  "mcpServers": {
+    "meo": {
+      "command": "/path/to/meo",
+      "args": ["--agent", "https://docs.rs/"]
+    }
+  }
+}
+```
+
+Find a field, enter a query and follow a result. For a quick terminal session, send one JSON object per line. Replace `e42` with the reference from the first reply.
+
+```jsonl
+{"name":"find_elements","arguments":{"role":"textbox","name":"find crate"}}
+{"name":"type_text","arguments":{"ref":"e42","text":"serde"}}
+{"name":"press_key","arguments":{"key":"Enter"}}
+{"name":"find_elements","arguments":{"role":"link","name":"serde-1."}}
+```
+
+`find_elements` returns up to 24 matches. It matches roles exactly and searches accessible names by substring, ignoring ASCII case. Pass `"offset":24` for the next page. With no filters, it lists focusable controls. The results omit form values. Use `press_key` for Tab, Enter or Backspace, and `type_text` to replace a text field, textarea or editable region.
+
+Use `--mcp-stdio` alone for inspection and navigation. Add `--allow-origin HOST` for each host you want to permit, including API and asset hosts in agent mode. The default agent session keeps direct script evaluation, private networks and profile persistence off. Agent submission of POST forms still requires `--allow-post-origin`.
+
+### Connect to a visible window
+
 Start the window and both listeners in one process. Both follow the active tab, including when you switch tabs. These listeners have no authentication. Use loopback only on a trusted machine.
 
 ```sh
@@ -119,26 +157,42 @@ Use the `ref` fields in `result.structuredContent.a11y` for `type_text` and `cli
 | --- | --- |
 | MCP over HTTP | POST a single JSON-RPC request with Content-Length. Supports `initialize`, `ping`, `tools/list`, `tools/call` and the original direct tool objects. |
 | `--mcp-stdio` | Send one JSON object per line. Notifications have no response. With `--shot` or `--window-shot`, Mèo captures the final state when input closes. |
-| Inspection | `list_tabs`, `get_policy`, `get_a11y_tree`, `get_page_text`, `extract_tables`, `get_viewport`, `get_screenshot`. The screenshot is an MCP image block containing the page only. |
+| Inspection | `find_elements`, `list_tabs`, `get_policy`, `get_a11y_tree`, `get_page_text`, `extract_tables`, `get_viewport`, `get_screenshot`. The screenshot is an MCP image block containing the page only. |
 | Tabs | `new_tab` selects a new start page. `switch_tab` and `close_tab` take an integer `id` from `list_tabs`. IDs survive closing earlier tabs. The agent cannot close the last tab. |
-| Navigation and input | `navigate`, `go_back`, `go_forward`, `reload`, `scroll_to`, `type_text`, `click`, `eval_script`. Pass an absolute document coordinate in pixels as `y` to `scroll_to`. |
+| Navigation and input | `navigate`, `go_back`, `go_forward`, `reload`, `scroll_to`, `type_text`, `press_key`, `click`, `eval_script`, `eval_module`. Pass an absolute document coordinate in pixels as `y` to `scroll_to`. |
 | 9P2000.L | Walk to `/tabs/0/` over TCP. This path always points to the active tab. Read `url`, `markdown`, `a11y`, `policy`, `console` or `shot.png`. Start each PNG at offset zero. Write a single direct `click` or `type_text` object to `act` at offset zero. |
 
 The default policy lets agents inspect the page and call `navigate`. Use `--allow-mutate` to enable clicks, typing, tab changes, history, reload and scrolling. Page scripts run automatically inside the renderer cell on fetched pages. `--allow-script` separately enables direct evaluation by an agent. `--allow-local` permits local HTTP fixtures. Repeat `--allow-origin HOST` to restrict requests and redirects to specific host names.
 
+### Return data from a page module
+
+Start Mèo with `--agent --allow-script https://example.com/` to let a trusted caller evaluate code in the current page. This grants access to the page DOM and site storage. Both evaluation tools execute inside the origin cell. The browser returns the JSON value of a module’s default export after top-level await settles. A module with no default export returns `null`.
+
+```json
+{
+  "name": "eval_module",
+  "arguments": {
+    "imports": {"clsx": "https://cdn.jsdelivr.net/npm/clsx@2.1.1/dist/clsx.mjs"},
+    "code": "import cx from 'clsx'; export default {title: document.title, classes: cx('result', {active:true})}"
+  }
+}
+```
+
+On the line-based transport, send this object on one line. The optional `imports` object maps package names to browser ES modules for this call. The module cache belongs to the page. Code, import map and four bytes of framing must fit in 2,048 bytes. The browser runs no npm installation or lifecycle scripts.
+
 ## Load styles, images and scripts
 
-Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. By default each request must match the page’s scheme, host and port and pass the navigation policy. You can grant a page access to [one JSON API](#search-across-origins) separately. Mèo accepts identity and gzip responses and limits decoded documents to 480 KiB. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 8 MiB of response bodies. Mèo stops starting requests after 15 seconds.
+Open an HTML page normally. Mèo resolves linked stylesheets, images, external scripts and script fetches against the final document URL. By default each request must match the page’s scheme, host and port and pass the navigation policy. Use `--web-resources` or `--agent` for public HTTPS pages that need third-party scripts, stylesheets, images and API responses. The broker sends an anonymous request with the page origin and requires a matching `Access-Control-Allow-Origin` header or `*` even for images and classic scripts. It enforces the host allowlist and blocks private addresses. You can also grant a page access to [one JSON API](#search-across-origins) separately. Mèo accepts identity and gzip responses and limits decoded documents to 480 KiB. A link to a fragment on the current page scrolls to the matching ID or named anchor without reloading. The network worker requires a 200 response with the matching media type for subresources. It rejects redirects for these resources. Each page load or input action gets up to 16 resource or timer requests and 8 MiB of response bodies. Mèo stops starting requests after 15 seconds.
 
 - Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries.
 - Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations, axis-aligned scaling and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
 - Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
-- Mèo runs page JavaScript in the renderer cell. External classic scripts and modules can each be up to 6 MiB. For scripts over 4 KiB the interpreter compiles function bodies on first call. Each load or input action has a budget of 150,000 steps, or 10 million once the page loads a script over 256 KiB. The renderer reserves 16 MiB for source and strings, 262,143 syntax nodes, 131,071 objects including scopes, 524,287 properties and 64 pending jobs.
-- Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules per page. Cycles and dynamic imports are unsupported.
+- Mèo runs page JavaScript in the renderer cell. External classic scripts and modules can each be up to 6 MiB. For scripts over 4 KiB the interpreter compiles function bodies on first call. Each load or input action has a budget of 150,000 steps, or 10 million once the page loads a script over 128 KiB. The renderer reserves 16 MiB for source and strings, 262,143 syntax nodes, 131,071 objects including scopes, 524,287 properties and 64 pending jobs.
+- Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default, namespace or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to 24 modules per page. Place an inline `<script type="importmap">` before the first module to map exact names or slash-terminated prefixes under `imports`. Map targets resolve relative to the document. Mèo uses the first map and supports up to 16 KiB of entries. Cycles and dynamic imports are unsupported.
 
 ### Search across origins
 
-Open [HN Search](https://hn.algolia.com/), type `SQLite` and look for links to matching stories. The React app sends the query to its Algolia index. The second origin is the API used by the hosted bundle.
+Run `./meo --agent https://hn.algolia.com/` and use the search field without configuring an API host. For a narrower grant, open [HN Search](https://hn.algolia.com/) in a window, type `SQLite` and look for links to matching stories. The React app sends the query to its Algolia index. The second origin is the API used by the hosted bundle.
 
 ```sh
 ./meo --window --desktop-web --allow-origin hn.algolia.com \
@@ -150,7 +204,7 @@ On Windows use `.\meo.exe` and add `--dns 1.1.1.1 --ca-file .\roots.pem` before 
 
 `--allow-cors FROM TO` grants one pair of HTTPS origins, in that direction only. Use lowercase origins without a trailing slash. Any script on the source origin can send data to the destination. The grant does not authorize navigation, scripts or other resources. The broker sends the source origin and accepts JSON up to 256 KiB when a single `Access-Control-Allow-Origin` header matches the source or `*`.
 
-The grant covers asynchronous `XMLHttpRequest` GETs and plain text or URL-encoded POSTs with bodies up to 2 KiB. Mèo omits cookies and client certificates. It rejects redirects, credentialed requests and requests that need a preflight. The `fetch` API remains same-origin.
+Both `fetch` and asynchronous `XMLHttpRequest` support cross-origin GETs and plain text or URL-encoded POSTs with bodies up to 2 KiB. Mèo omits cookies and client certificates. It rejects redirects, credentialed cross-origin requests and requests that need a preflight. Public web mode also accepts text, HTML, CSV and JSON-based media types from APIs, up to 256 KiB. An HTTP error response carries its status and `ok: false`. A network denial rejects the fetch promise.
 
 ### Fetch data after a click
 
@@ -168,7 +222,7 @@ document.addEventListener("click", async event => {
 
 Use `DOMContentLoaded`, `click` and `input` listeners, bubbling, `preventDefault()`, `classList`, `dataset` and `style.display`. Create passive elements with `createElement`, insert them with `appendChild` or `replaceChildren`, and detach them with `remove`. Mèo reuses parsed stylesheets across updates at the same viewport width.
 
-Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search and single-select controls and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
+Submit same-origin GET search forms with Enter or a submit button. Mèo includes named text, search, textarea and single-select controls and the clicked submitter. It skips private, hidden and disabled inputs. A submit listener can cancel navigation with `preventDefault()`.
 
 The supervisor handles same-origin GETs for JSON, binary data (`application/octet-stream`) and Shimu KDB1 frames up to 32 KiB. Use `await` directly in declarations, assignments or as a statement. Use `new Promise` for callbacks. Promise chains support `then`, `catch`, `finally`, `Promise.all`, `Promise.allSettled` and `Promise.race`. Microtasks run before the next request. Mèo can send two independent script GETs through separate network cells. Each counts against the request budget. Mèo delivers their replies to JavaScript in request order, so a slow first response can delay the second. Factotum sessions use one broker. Mèo clamps timer delays to 0–100 ms. The browser waits for this work before completing the action.
 
@@ -273,7 +327,7 @@ The hosted Playground’s own bundle manages the files and receives edits. Mèo 
 
 `--vue-preview` authorizes the broker to download Vue 3.5.13 from jsDelivr and check its SHA-256 digest. The preview uses this version regardless of the Playground’s version selector. Its JavaScript runs in a separate interpreter inside the renderer cell. It has its own DOM and no network, navigation or profile storage. The page and preview share only the editor source and the displayed result.
 
-Mèo does not load Monaco, run TypeScript language services, resolve npm imports or compile server-side output. The Playground’s **SSR** switch changes the site setting. It does not enable server rendering.
+The Playground preview uses its own native editor and local component resolver. Its **SSR** switch changes the site setting. The general browser module loader is separate from this preview.
 
 ### Try built-in component imports
 
@@ -411,16 +465,20 @@ Follow the instructions in the bottom bar within 90 seconds. Move the pointer, c
 Run these optional checks in the extracted test directory. Use a trusted DNS resolver and CA bundle on Windows just as you would for the browser.
 
 ```sh
+./e2e --agents
 ./e2e --hosted
 ./e2e --browse
 ./e2e --web
 ```
 
 ```powershell
+.\e2e.exe --agents --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --hosted --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --browse --dns 1.1.1.1 --ca-file .\roots.pem
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
+
+The `--agents` check searches docs.rs and HN Search through MCP with direct evaluation off. A separate session on example.com uses `eval_module` to fetch a public Hacker News item from Firebase, load clsx, edit Unicode text with Monaco’s piece-tree buffer, transpile TypeScript with Sucrase and render a component to escaped HTML with Preact’s server renderer. It exercises the text buffer and transpiler only. The full Monaco widget, the TypeScript language service and an external SSR server are outside this check. Look for `MEO_AGENTS_OK`, `agent-docs.png` and `agent-search.png`.
 
 The `--hosted` check opens [HN Search](https://hn.algolia.com/) and [Vue SFC Playground](https://play.vuejs.org/) with agent script evaluation disabled. It requires a script of at least 2 MiB on HN Search and 5 MiB on Vue Playground. It checks **Help** and **About** without a cross-origin grant, then checks live search results and article links with the grant. The Playground test creates and imports a component, exercises props and events, edits the child, recovers from a syntax error and checks reactive input, computed values, undo, redo and the output tabs. It also switches **SSR** on and **AutoSave** off. Look for `MEO_HOSTED_OK` and inspect `about.png`, `hn-search.png` and `toggle.png`.
 

@@ -1,5 +1,7 @@
 pkg meo.engine
 
+import std.text
+
 // Route matchers use nested alternatives, optional segments, captures and
 // lookahead. Compile a bounded instruction list, then search iteratively.
 // Pattern size, pending alternatives and work per call are independent caps.
@@ -234,6 +236,86 @@ func rxFind(st: &mut ScriptState, p: &RxProgram, src: []u8, start: usize, result
     return false
 }
 
+// Unicode property tables in editor bundles are unions of UTF-16
+// character ranges. Decode them once per test, including a leading
+// high surrogate paired with a class of low surrogates.
+func unicodeClassTest(st: &mut ScriptState, pattern: []u8, src: []u8) -> ?bool {
+    var ranges: [192][2]i32
+    var n: usize
+    var i: usize
+    let group = pattern.as_str().starts_with("(?:")
+    if group {
+        i = 3
+    }
+    while i < pattern.len {
+        var offset: i32
+        if pattern[i..].as_str().starts_with("\\u") {
+            let high = regexChar(pattern, &mut i)
+            if high < 55296 || high > 56319 {
+                return none
+            }
+            offset = 65536 + (high - 55296) * 1024 - 56320
+        }
+        if i >= pattern.len || pattern[i] != 91 {
+            return none
+        }
+        i += 1
+        while i < pattern.len && pattern[i] != 93 {
+            if !pattern[i..].as_str().starts_with("\\u") || n == ranges.len {
+                return none
+            }
+            let lo = regexChar(pattern, &mut i)
+            var hi = lo
+            if i < pattern.len && pattern[i] == 45 {
+                i += 1
+                if !pattern[i..].as_str().starts_with("\\u") {
+                    return none
+                }
+                hi = regexChar(pattern, &mut i)
+            }
+            if lo > hi || (offset != 0 && (lo < 56320 || hi > 57343)) {
+                return none
+            }
+            ranges[n][0] = lo + offset
+            ranges[n][1] = hi + offset
+            n += 1
+        }
+        if i >= pattern.len {
+            return none
+        }
+        i += 1
+        if i < pattern.len && pattern[i] == 124 {
+            i += 1
+            continue
+        }
+        break
+    }
+    if group && i < pattern.len && pattern[i] == 41 {
+        i += 1
+    }
+    if n == 0 || i != pattern.len {
+        return none
+    }
+    var pos: usize
+    while pos < src.len {
+        if !tick(st) {
+            return none
+        }
+        let decoded = text.NextCodepoint(src, pos)
+        if decoded.err != 0 {
+            return none
+        }
+        let scalar = decoded.val.value as i32
+        pos = decoded.val.next
+        for j in 0..n {
+            if scalar >= ranges[j][0] && scalar <= ranges[j][1] {
+                return some(true)
+            }
+        }
+    }
+    return some(false)
+}
+
 func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Value {
     let vm = &mut st.vm
     let data = if input.kind == JString {
@@ -254,6 +336,12 @@ func regexExec(st: &mut ScriptState, rx: Value, input: Value, test: bool) -> Val
         let prev = readMember(vm, fields.n as usize, key)
         if prev.kind == JNumber && prev.n > 0 {
             start = prev.n as usize
+        }
+    }
+    if test && !rx.globalMatch && pattern.len <= 4096 && (pattern.as_str().starts_with("[\\u") || pattern.as_str().starts_with("(?:[\\u")) {
+        let found = unicodeClassTest(st, pattern, src)
+        if found.is_some() {
+            return boolean(found.val)
         }
     }
     if pattern.len > 512 {

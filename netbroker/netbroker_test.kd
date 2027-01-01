@@ -110,3 +110,12 @@ test "anonymous JSON requires one matching Origin response header and cannot red
     assert(!accepts(protocol.CORS_DATA, b"HTTP/1.1 302 Found\r\nContent-Type: application/json\r\nLocation: https://data.example/\r\n\r\n"))
     assert(!accepts(protocol.CORS_DATA, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}"))
 }
+
+test "cross-origin modules and data keep distinct response types" {
+    let js = b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+    let html = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+    assert(accepts(protocol.CORS_SCRIPT, js) && !accepts(protocol.CORS_SCRIPT, html))
+    assert(accepts(protocol.WEB_DATA, html) && !accepts(protocol.CORS_DATA, html))
+    assert(!accepts(protocol.CORS_STYLE, js) && !accepts(protocol.CORS_IMAGE, html))
+    assert(!accepts(protocol.CORS_SCRIPT, b"HTTP/1.1 302 Found\r\nContent-Type: application/javascript\r\nLocation: https://other.example/\r\n\r\n"))
+}

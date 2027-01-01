@@ -1,0 +1,134 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+// Keep import maps in their document. The supervisor still checks the
+// resolved URL, whether it came from a map, an import or an agent.
+struct ImportMap {
+    entries: [16384]u8,
+    size: usize,
+}
+
+func readMap(m: &mut ImportMap, src: []u8) -> bool {
+    m.size = 0
+    if src.len == 0 || src.len > m.entries.len {
+        return false
+    }
+    let span = json.ReadValue(src, 0)
+    if span.err != 0 || src[span.val.start] != 123 || json.SkipWs(src, span.val.end) != src.len {
+        return false
+    }
+    m.size = text.Put(m.entries[..], 0, src)
+    return true
+}
+
+func pageMap(load: &mut PageLoad, src: []u8) {
+    if load.imports.size != 0 || load.count != 0 || src.len > 32768 {
+        return
+    }
+    let entries = json.Field(src, b"imports")
+    if entries.err == 0 {
+        let _ok = readMap(&mut load.imports, src[entries.val.start..entries.val.end])
+    }
+}
+
+// An absent match leaves a URL import alone. A matching null or invalid
+// target blocks the import instead of falling back to another resolver.
+func mapTarget(m: &ImportMap, ref: []u8, mut dest: []mut u8) -> ?usize {
+    if m.size == 0 || ref.len == 0 {
+        return none
+    }
+    let data = m.entries[..m.size]
+    var end = ref.len
+    while end > 0 {
+        let value = json.Field(data, ref[..end])
+        if value.err == 0 {
+            let raw = data[value.val.start..value.val.end]
+            if raw[0] != 34 {
+                return some(0usize)
+            }
+            let path = json.UnescapeString(raw, dest)
+            if path.err != 0 || path.val.len == 0 || path.val.len + ref.len - end > dest.len {
+                return some(0usize)
+            }
+            let url = path.val.as_str()
+            if !url.starts_with("./") && !url.starts_with("../") && !url.starts_with("/") && !url.starts_with("https://") && !url.starts_with("http://") {
+                return some(0usize)
+            }
+            if end < ref.len && (!url.ends_with("/") || text.Find(ref[end..], b"..").is_some()) {
+                return some(0usize)
+            }
+            return some(text.Put(dest, path.val.len, ref[end..]))
+        }
+        end -= 1
+        while end > 0 && ref[end - 1] != 47 {
+            end -= 1
+        }
+    }
+    return none
+}
+
+func resolveImport(load: &PageLoad, ref: []u8, mut dest: []mut u8) -> ?usize {
+    let agent = mapTarget(&load.overlay, ref, dest)
+    if agent.is_some() {
+        return agent
+    }
+    return mapTarget(&load.imports, ref, dest)
+}
+
+// Agent modules use the ordinary module graph and the same cell, DOM,
+// request budget and live bindings. Their optional map lasts one call.
+func agentModule(load: &mut PageLoad, vm: &mut Runtime, payload: []u8) -> bool {
+    load.overlay.size = 0
+    load.evaluation = 0
+    var pos: usize
+    let map = protocol.ReadField(payload, 0, &mut pos)
+    if map.is_none() || pos >= payload.len || load.active != 0 || load.pending != 0 || load.baseLen == 0 {
+        return false
+    }
+    if map.val.len > 0 && !readMap(&mut load.overlay, map.val) {
+        return false
+    }
+    if payload.len - pos > 32768 {
+        return false
+    }
+    // Reuse one entry point. Imported URLs keep their cached bindings
+    // without spending a dependency slot on every agent request.
+    let src = jsString(vm, payload[pos..])
+    if src.kind != JString {
+        return false
+    }
+    initModule(&mut load.modules[ModuleLimit], load.base[..load.baseLen], src, true, 0)
+    load.active = AgentModule
+    load.evaluation = AgentModule
+    return true
+}
+
+func moduleResult(load: &mut PageLoad, vm: &mut Runtime) -> ?[]u8 {
+    load.overlay.size = 0
+    let id = load.evaluation
+    load.evaluation = 0
+    if id != AgentModule {
+        return none
+    }
+    defer {
+        vm.scopes[id] = 0
+        vm.exported[id] = 0
+    }
+    if !load.modules[id - 1].done || load.modules[id - 1].failed || vm.scopes[id] == 0 {
+        return none
+    }
+    let slot = exportSlot(vm, id, b"default")
+    if slot == 0 {
+        return some(b"null")
+    }
+    let result = stringify(vm, vm.props[slot].value)
+    if result.kind != JString {
+        return none
+    }
+    return some(rawValue(vm, result))
+}

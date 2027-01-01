@@ -208,24 +208,3 @@ func editorAction(e: &mut Editor, screen: &Document, st: &mut ScriptState, doc: 
     }
     return Dispatch(&mut e.view.js, child, node, click || key == 13)
 }
-
-func editField(doc: &mut Document, idx: i32, key: u8) -> bool {
-    if idx < 0i32 || !text.Equal(NodeTag(doc, idx), b"input") {
-        return false
-    }
-    let prev = GetAttr(doc, idx, b"value") ?? b""
-    if key == 8u8 && prev.len > 0 {
-        var end = prev.len - 1
-        while end > 0 && (prev[end] & 192u8) == 128u8 {
-            end -= 1
-        }
-        return SetAttr(doc, idx, b"value", prev[0..end])
-    }
-    var buf: [2048]u8
-    if key < 32u8 || key > 126u8 || prev.len >= buf.len {
-        return false
-    }
-    let n = text.Put(buf[..], 0, prev)
-    buf[n] = key
-    return SetAttr(doc, idx, b"value", buf[0..n + 1])
-}

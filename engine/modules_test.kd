@@ -15,7 +15,7 @@ test "modules resolve from their importer, share live exports and run queued cal
     var out: [2049]u8
     let first = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
     assert(out[0] == protocol.SCRIPT && out[1..first].as_str() == "https://example.com/app/js/main.js")
-    let main = b"import { count as value, inc } from './state.js'; import report from '../report.js'; const count = 22; report(); console.log(count); const btn = document.querySelector('button'); btn.addEventListener('click', () => { inc(); queueMicrotask(() => { console.log(value); }); console.log('click'); });"
+    let main = b"import { count as value, inc } from './state.js'; import * as state from './state.js'; import report from '../report.js'; const count = 22; report(); console.log(count); const btn = document.querySelector('button'); btn.addEventListener('click', () => { inc(); queueMicrotask(() => { console.log(value,state.count); }); console.log('click'); });"
     let second = Advance(&mut load, &mut doc, &mut st, main, false, out[..])
     assert(out[1..second].as_str() == "https://example.com/app/js/state.js")
     let third = Advance(&mut load, &mut doc, &mut st, b"export let count = 3; export function inc() { count++; }", false, out[..])
@@ -23,7 +23,7 @@ test "modules resolve from their importer, share live exports and run queued cal
     let done = Advance(&mut load, &mut doc, &mut st, b"import { count } from './js/state.js'; export default function emit() { console.log(count); }", false, out[..])
     assert(done == 0 && st.vm.listenerCount == 1 && load.count == 3 && !load.modules[0].failed)
     assert(Dispatch(&mut st, &mut doc, 1, true))
-    assert(st.console_buf[..st.console_len].as_str() == "3\n22\nclick\n4\n")
+    assert(st.console_buf[..st.console_len].as_str() == "3\n22\nclick\n4 4\n")
 }
 
 test "unavailable, cyclic and cross-origin imports stop their module only" {
@@ -39,4 +39,61 @@ test "unavailable, cyclic and cross-origin imports stop their module only" {
     assert(n > 1 && text.Equal(out[1..n], b"https://example.com/missing.js"))
     assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
     assert(st.console_buf[..st.console_len].as_str() == "last\n")
+}
+
+test "import maps resolve npm names and URL prefixes through the document broker" {
+    var doc: Document
+    let html = """
+    <script type="importmap">{"imports":{"react":"https://cdn.example/react.mjs","kit/":"./vendor/","blocked":null}}</script>
+    <script type="module">import {format} from 'react';import name from 'kit/name.mjs';console.log(format(name))</script>
+    <script type="module">import 'blocked';console.log('no')</script>
+    """
+    ParseHtml(&mut doc, html.bytes())
+    var st: ScriptState
+    InitScript(&mut st)
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://site.example/a/")
+    load.web = true
+    var req: [protocol.PAIR_BYTES]u8
+    let n = Advance(&mut load, &mut doc, &mut st, b"", false, req[..])
+    assert(req[0] == protocol.SCRIPT && req[1..n].as_str() == "https://cdn.example/react.mjs")
+    let m = Advance(&mut load, &mut doc, &mut st, b"export function format(name){return 'hi '+name}", false, req[..])
+    assert(req[1..m].as_str() == "https://site.example/a/vendor/name.mjs")
+    assert(Advance(&mut load, &mut doc, &mut st, b"export default 'Mèo';", false, req[..]) == 0)
+    assert(st.console_buf[..st.console_len].as_str() == "hi Mèo\n")
+    assert(load.modules[load.count - 1].failed)
+    BeginLoad(&mut load, b"https://site.example/b/")
+    assert(load.imports.size == 0 && !load.web)
+}
+
+test "agent modules return the awaited default export without leaking their map" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<head><title>Demo</title></head><body></body>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://site.example/")
+    var req: [protocol.PAIR_BYTES]u8
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, req[..]) == 0)
+    var pay: [512]u8
+    let pos = protocol.PutField(pay[..], 0, b"{\"module\":\"./value.js\"}")
+    let end = text.Put(pay[..], pos, b"import value from 'module'; const v=await Promise.resolve(value); export default {text:document.title,n:v}")
+    assert(agentModule(&mut load, &mut st.vm, pay[..end]))
+    let size = Advance(&mut load, &mut doc, &mut st, b"", false, req[..])
+    assert(req[1..size].as_str() == "https://site.example/value.js")
+    assert(Advance(&mut load, &mut doc, &mut st, b"export default 42", false, req[..]) == 0)
+    assert((moduleResult(&mut load, &mut st.vm) ?? b"").as_str() == "{\"text\":\"Demo\",\"n\":42}")
+    assert(load.overlay.size == 0 && moduleResult(&mut load, &mut st.vm).is_none())
+    let begin = protocol.PutField(pay[..], 0, b"")
+    let n = text.Put(pay[..], begin, b"import 'module';export default 0")
+    assert(agentModule(&mut load, &mut st.vm, pay[..n]))
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, req[..]) == 0)
+    assert(moduleResult(&mut load, &mut st.vm).is_none())
+    let next = text.Put(pay[..], begin, b"import value from './value.js';export {value as default}")
+    for i in 0..30 {
+        assert(agentModule(&mut load, &mut st.vm, pay[..next]))
+        assert(Advance(&mut load, &mut doc, &mut st, b"", false, req[..]) == 0)
+        assert((moduleResult(&mut load, &mut st.vm) ?? b"").as_str() == "42")
+    }
+    assert(load.count == 1)
 }

@@ -1,0 +1,72 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+func editableContent(doc: &Document, idx: i32) -> bool {
+    let attr = GetAttr(doc, idx, b"contenteditable")
+    return attr.is_some() && (attr.val.len == 0 || protocol.eqAsciiCI(attr.val, b"true") || protocol.eqAsciiCI(attr.val, b"plaintext-only"))
+}
+
+func multilineField(doc: &Document, idx: i32) -> bool {
+    return idx > 0 && idx as usize < doc.node_count && (text.Equal(NodeTag(doc, idx), b"textarea") || editableContent(doc, idx))
+}
+
+func replaceField(doc: &mut Document, idx: i32, value: []u8) -> bool {
+    if idx <= 0 || idx as usize >= doc.node_count || value.len > 2048 {
+        return false
+    }
+    let node = &doc.nodes[idx as usize]
+    if node.privateInput || node.disabled || GetAttr(doc, idx, b"disabled").is_some() || GetAttr(doc, idx, b"readonly").is_some() || protocol.eqAsciiCI(GetAttr(doc, idx, b"aria-readonly") ?? b"", b"true") {
+        return false
+    }
+    let tag = NodeTag(doc, idx)
+    if text.Equal(tag, b"input") {
+        let kind = GetAttr(doc, idx, b"type") ?? b"text"
+        if submitButton(doc, idx) || protocol.eqAsciiCI(kind, b"file") || protocol.eqAsciiCI(kind, b"checkbox") || protocol.eqAsciiCI(kind, b"radio") || protocol.eqAsciiCI(kind, b"hidden") || protocol.eqAsciiCI(kind, b"button") || protocol.eqAsciiCI(kind, b"reset") {
+            return false
+        }
+        return SetAttr(doc, idx, b"value", value)
+    }
+    if text.Equal(tag, b"textarea") {
+        return SetAttr(doc, idx, b"value", value) && SetNodeText(doc, idx, value)
+    }
+    return editableContent(doc, idx) && SetNodeText(doc, idx, value)
+}
+
+func editField(doc: &mut Document, idx: i32, key: u8) -> bool {
+    if idx <= 0 || idx as usize >= doc.node_count {
+        return false
+    }
+    var buf: [2049]u8
+    let lines = multilineField(doc, idx)
+    let size = if lines {
+        CollectText(doc, idx, buf[..], 0)
+    } else {
+        0usize
+    }
+    let prev = GetAttr(doc, idx, b"value") ?? b""
+    if prev.len > 2048 || size > 2048 {
+        return false
+    }
+    let n = if lines {
+        size
+    } else {
+        text.Put(buf[..], 0, prev)
+    }
+    if key == 8 {
+        let end = prevColumn(buf[..n], n)
+        return replaceField(doc, idx, buf[..end])
+    }
+    if (key < 32 && !(key == 13 && lines)) || key > 126 || n >= 2048 {
+        return false
+    }
+    buf[n] = if key == 13 {
+        10u8
+    } else {
+        key
+    }
+    return replaceField(doc, idx, buf[..n + 1])
+}

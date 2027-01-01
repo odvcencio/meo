@@ -45,6 +45,9 @@ const (
     ACT_FORWARD: u8 = 18u8
     ACT_RELOAD: u8 = 19u8
     ACT_SCROLL: u8 = 20u8
+    ACT_MODULE: u8 = 21
+    ACT_FIND: u8 = 22
+    ACT_KEY: u8 = 23
 )
 
 func readNumber(args: []u8, field: []u8) -> ?u32 {
@@ -138,6 +141,47 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         return MCP_ERR_BAD_REQ
     }
     let name = nameBuf[0..nameOpt.val].as_str()
+    if name == "find_elements" {
+        if field.is_none() {
+            args = b"{}"
+        }
+        var role: [64]u8
+        var label: [256]u8
+        let r = jsonFindStrField(args, b"role", role[..])
+        let q = jsonFindStrField(args, b"name", label[..])
+        let skip = readNumber(args, b"offset")
+        if (r.is_none() && json.FindFieldValue(args, b"role").is_some()) || (q.is_none() && json.FindFieldValue(args, b"name").is_some()) || (skip.is_none() && json.FindFieldValue(args, b"offset").is_some()) {
+            *err_out = b"invalid role, name or offset"
+            return MCP_ERR_BAD_REQ
+        }
+        protocol.PutU32Le(act.arg_buf[..], 0, skip ?? 0u32)
+        let pos = protocol.PutField(act.arg_buf[..], 4, role[..r ?? 0usize])
+        act.arg_len = text.Put(act.arg_buf[..], pos, label[..q ?? 0usize])
+        act.kind = ACT_FIND
+        return MCP_OK
+    }
+    if name == "press_key" {
+        if !policy.allow_mutate {
+            *err_out = b"mutation denied (pass --allow-mutate)"
+            return MCP_ERR_DENIED
+        }
+        let n = jsonFindStrField(args, b"key", act.arg_buf[..])
+        let key = act.arg_buf[..n ?? 0usize].as_str()
+        let code = match key {
+            "Enter" => 13u8,
+            "Tab" => 9u8,
+            "Backspace" => 8u8,
+            _ => 0u8,
+        }
+        if code == 0 {
+            *err_out = b"expected Enter, Tab or Backspace"
+            return MCP_ERR_BAD_REQ
+        }
+        act.arg_buf[0] = code
+        act.arg_len = 1
+        act.kind = ACT_KEY
+        return MCP_OK
+    }
     if name == "get_screenshot" {
         act.kind = ACT_SCREENSHOT
         return MCP_OK
@@ -251,18 +295,36 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         act.kind = ACT_TYPE
         return MCP_OK
     }
-    if name == "eval_script" {
+    if name == "eval_script" || name == "eval_module" {
         if !policy.allow_script {
             *err_out = b"script eval denied (pass --allow-script)"
             return MCP_ERR_DENIED
         }
-        let cLen = jsonFindStrField(args, b"code", act.arg_buf[..])
+        var start: usize
+        if name == "eval_module" {
+            let imports = json.FindFieldValue(args, b"imports")
+            let source = if imports.is_some() {
+                args[imports.val.start..imports.val.end]
+            } else {
+                b""
+            }
+            start = protocol.PutField(act.arg_buf[..], 0, source)
+            if start == 0 || (imports.is_some() && !validObject(source)) {
+                *err_out = b"invalid import map"
+                return MCP_ERR_BAD_REQ
+            }
+        }
+        let cLen = jsonFindStrField(args, b"code", act.arg_buf[start..])
         if cLen.is_none() {
             *err_out = b"missing code"
             return MCP_ERR_BAD_REQ
         }
-        act.arg_len = cLen.val
-        act.kind = ACT_EVAL_SCRIPT
+        act.arg_len = start + cLen.val
+        act.kind = if name == "eval_module" {
+            ACT_MODULE
+        } else {
+            ACT_EVAL_SCRIPT
+        }
         return MCP_OK
     }
     * err_out = b"unknown tool"
@@ -283,11 +345,14 @@ func ToolsListJson() -> []u8 {
   {"name":"get_viewport","description":"Read active tab ID, document height, scroll offset and viewport dimensions in pixels.","inputSchema":{"type":"object","properties":{}}},
   {"name":"get_screenshot","description":"Capture the active page viewport as a PNG image. Excludes the browser controls and other tabs.","inputSchema":{"type":"object","properties":{}}},
   {"name":"scroll_to","description":"Scroll to an absolute document y coordinate, clamped to page bounds.","inputSchema":{"type":"object","properties":{"y":{"type":"integer","minimum":0,"maximum":999999999}},"required":["y"]}},
+  {"name":"find_elements","description":"Find up to 24 accessible elements by exact role and part of their name. With no filters, list focusable controls. Pass offset for more.","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
+  {"name":"press_key","inputSchema":{"type":"object","properties":{"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},
   {"name":"get_a11y_tree","description":"Read element references and document-relative boxes on the active page.","inputSchema":{"type":"object","properties":{}}},
   {"name":"get_page_text","inputSchema":{"type":"object","properties":{}}},
   {"name":"extract_tables","inputSchema":{"type":"object","properties":{}}},
   {"name":"click","inputSchema":{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]}},
   {"name":"type_text","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},
+  {"name":"eval_module","description":"Run an ES module in the page cell and return its JSON default export. Optional imports map package names to URLs.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"imports":{"type":"object"}},"required":["code"]}},
   {"name":"eval_script","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},
   {"name":"get_policy","inputSchema":{"type":"object","properties":{}}}
 ]}

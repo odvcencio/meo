@@ -19,38 +19,107 @@ func linkJs(vm: &mut Runtime, module: usize, dep: usize, remote: []u8, local: []
     if dst == 0 || vm.failed || findMember(vm, dst, key) != 0 {
         return false
     }
+    let target = exportSlot(vm, dep, if remote.len == 0 {
+        b"default"
+    } else {
+        remote
+    })
+    if target == 0 {
+        return false
+    }
+    putMember(vm, dst, key, Value.{  })
+    let slot = findMember(vm, dst, key)
+    if slot == 0 {
+        return false
+    }
+    vm.props[slot].imported = target
+    return true
+}
+
+func exportSlot(vm: &mut Runtime, dep: usize, name: []u8) -> usize {
     if vm.exported[dep] != 0 {
-        let alias = jsString(vm, if remote.len == 0 {
-            b"default"
-        } else {
-            remote
-        })
+        let alias = jsString(vm, name)
         let target = readMember(vm, vm.exported[dep], alias)
-        if target.kind == JNumber && target.n > 0 {
-            putMember(vm, dst, key, Value.{  })
-            let slot = findMember(vm, dst, key)
-            if slot == 0 {
-                return false
+        if target.kind == JNumber && target.n > 0 && target.n as usize <= vm.members {
+            let slot = target.n as usize
+            let imported = vm.props[slot].imported
+            return if imported == 0 {
+                slot
+            } else {
+                imported
             }
-            vm.props[slot].imported = target.n as usize
-            return true
         }
     }
     var i = vm.objects[vm.scopes[dep]].head
     while i != 0 {
         let entry = &vm.props[i]
-        if (remote.len == 0 && entry.exportKind == 2) || (entry.exportKind == 1 && text.Equal(rawValue(vm, entry.key), remote)) {
-            putMember(vm, dst, key, Value.{  })
-            let slot = findMember(vm, dst, key)
-            if slot == 0 {
-                return false
-            }
-            vm.props[slot].imported = i
-            return true
+        if (entry.exportKind == 2 && name.as_str() == "default") || (entry.exportKind == 1 && text.Equal(rawValue(vm, entry.key), name)) {
+            return i
         }
         i = entry.prev
     }
-    return false
+    return 0
+}
+
+func namespaceMember(vm: &mut Runtime, obj: usize, key: Value, source: usize) -> bool {
+    if source == 0 || source > vm.members || findMember(vm, obj, key) != 0 {
+        return false
+    }
+    putMember(vm, obj, key, Value.{  })
+    let field = findMember(vm, obj, key)
+    if field == 0 {
+        return false
+    }
+    let alias = vm.props[source].imported
+    vm.props[field].imported = if alias == 0 {
+        source
+    } else {
+        alias
+    }
+    return true
+}
+
+// Namespace reads use the same live slots as individual imports.
+func linkNamespace(vm: &mut Runtime, module: usize, dep: usize, name: []u8) -> bool {
+    let scope = moduleScope(vm, module)
+    let key = jsString(vm, name)
+    if scope == 0 || vm.scopes[dep] == 0 || findMember(vm, scope, key) != 0 {
+        return false
+    }
+    let exports = allocObject(vm, JObject, 0)
+    let obj = exports.n as usize
+    if vm.failed {
+        return false
+    }
+    var i = vm.objects[vm.scopes[dep]].head
+    while i > 0 {
+        let entry = vm.props[i]
+        if entry.exportKind != 0 {
+            let field = if entry.exportKind == 2 {
+                jsString(vm, b"default")
+            } else {
+                entry.key
+            }
+            if !namespaceMember(vm, obj, field, i) {
+                return false
+            }
+        }
+        i = entry.prev
+    }
+    if vm.exported[dep] != 0 {
+        i = vm.objects[vm.exported[dep]].head
+        while i > 0 {
+            let entry = vm.props[i]
+            if entry.value.kind != JNumber || !namespaceMember(vm, obj, entry.key, entry.value.n as usize) {
+                return false
+            }
+            i = entry.prev
+        }
+    }
+    vm.objects[obj].closed = true
+    vm.objects[obj].frozen = true
+    putMember(vm, scope, key, exports)
+    return !vm.failed
 }
 
 func startJsModule(st: &mut ScriptState, doc: &mut Document, module: usize, source: []u8, base: usize) -> Value {

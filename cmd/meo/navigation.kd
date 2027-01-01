@@ -24,7 +24,11 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
     let startHtml = protocol.PutField(payload[..], local, stored(base, desk.tabs[desk.active].id + 1u32))
     let endHtml = text.Put(payload[..], startHtml, html)
     var request: [protocol.PAIR_BYTES]u8
-    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, 4u8, payload[..endHtml], request[..])
+    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, if policy.web_resources {
+        12u8
+    } else {
+        4u8
+    }, payload[..endHtml], request[..])
     return reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base)
 }
 
@@ -64,8 +68,26 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
             } else {
                 protocol.CORS_BYTES + 2
             }
-            size = corsRead(broker, base, request[..sizeIn], payload[..limit])
+            size = corsRead(broker, policy, base, request[..sizeIn], payload[..limit])
             budget -= size
+        } else if n == 0 && policy.web_resources && (kind == protocol.SCRIPT || kind == protocol.STYLE || kind == protocol.IMAGE) {
+            let length = protocol.resourceRef(base, request[1..sizeIn], true, url[..])
+            let limit = if kind == protocol.SCRIPT {
+                budget
+            } else if budget < 262144 {
+                budget
+            } else {
+                262144usize
+            }
+            let cap = if limit < payload.len {
+                limit
+            } else {
+                payload.len
+            }
+            if length > 0 {
+                size = webAsset(broker, policy, base, url[..length], kind, payload[..cap])
+                budget -= size
+            }
         } else if kind == protocol.JS_PAIR {
             if requests == protocol.RESOURCE_LIMIT {
                 break
@@ -74,7 +96,7 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
             size = fetchPair(base, request[1..sizeIn], broker, policy, payload[..], &mut budget)
         } else if kind == protocol.TIMER && sizeIn == 2 && request[1] <= 100 {
             clock.sleep_ms(request[1] as i32)
-        } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.KDB_DATA) {
+        } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.ANONYMOUS_GET || kind == protocol.KDB_DATA) {
             var final: [2048]u8
             var len: usize
             let capacity = if kind == protocol.SCRIPT {
@@ -160,7 +182,8 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if protocol.CheckNavigation(policy, url).err != 0 {
         return none
     }
-    if os.windows() && desktopWeb && publicSize > 0 {
+    let anonymous = resource == protocol.ANONYMOUS_GET
+    if !anonymous && os.windows() && desktopWeb && publicSize > 0 {
         let local = protocol.LocalClient(policy, identityOrigin.bytes(), url)
         if local.is_some() {
             let result = localLogin(netCell, url, &local.val, resource, form, body_out)
@@ -171,7 +194,7 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
         }
     }
     var req: [24576]u8
-    let useIdentity = publicSize != 0 && protocol.ClientOrigin(identityOrigin.bytes(), url)
+    let useIdentity = !anonymous && publicSize != 0 && protocol.ClientOrigin(identityOrigin.bytes(), url)
     let size = if useIdentity {
         publicSize
     } else {
@@ -182,7 +205,12 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     if rp == 0 {
         return none
     }
-    var flags = resource << 1u8
+    let kind = if anonymous {
+        protocol.JS_DATA
+    } else {
+        resource
+    }
+    var flags = kind << 1u8
     if policy.allow_local {
         flags |= 1u8
     }
@@ -291,7 +319,13 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
 
 func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     var href: [protocol.FORM_REQUEST]u8
-    let reply = ipcCall(origin, op, 0u8, payload, href[..])
+    // Keep agent Enter distinct from physical input when authorizing POST.
+    let wire = if op == protocol.OP_ACT_KEY {
+        protocol.OP_KEY
+    } else {
+        op
+    }
+    let reply = ipcCall(origin, wire, 0u8, payload, href[..])
     if reply.is_none() {
         return false
     }
@@ -302,10 +336,10 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
         return true
     }
     if reply.val[0] == protocol.KDB_POST || reply.val[0] == protocol.PAGE_POST {
-        let allowed = op == protocol.OP_POINTER || (op == protocol.OP_KEY && payload.len == 1 && payload[0] == 13) || (op == protocol.OP_ACT_CLICK && policy.allow_mutate && protocol.ClientOrigin(postOrigin.bytes(), url[..* urlLen]))
+        let allowed = op == protocol.OP_POINTER || (op == protocol.OP_KEY && payload.len == 1 && payload[0] == 13) || ((op == protocol.OP_ACT_CLICK || (op == protocol.OP_ACT_KEY && payload.len == 1 && payload[0] == 13)) && policy.allow_mutate && protocol.ClientOrigin(postOrigin.bytes(), url[..* urlLen]))
         return sendForm(reply.val, allowed, policy, origin, broker, url, urlLen)
     }
-    if reply.val[0] == protocol.CORS_DATA || reply.val[0] == protocol.JS_PAIR || reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
+    if reply.val[0] == protocol.ANONYMOUS_GET || reply.val[0] == protocol.CORS_DATA || reply.val[0] == protocol.JS_PAIR || reply.val[0] == protocol.JS_DATA || reply.val[0] == protocol.TIMER || reply.val[0] == protocol.KDB_DATA {
         return driveRequests(origin, url[..* urlLen], broker, policy, reply.val) && pullStorage(origin, url[..* urlLen])
     }
     if str.starts_with(reply.val.as_str(), "about:") {

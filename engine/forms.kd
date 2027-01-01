@@ -187,7 +187,14 @@ func encodeFields(doc: &Document, form: i32, target: i32, mut out: []mut u8, sta
             continue
         }
         var value: []u8 = b""
-        if searchInput(doc, idx) || (target == idx && submitButton(doc, idx)) {
+        var area: [2049]u8
+        if text.Equal(NodeTag(doc, idx), b"textarea") {
+            let size = CollectText(doc, idx, area[..], 0)
+            if size == area.len {
+                return 0
+            }
+            value = GetAttr(doc, idx, b"value") ?? area[..size]
+        } else if searchInput(doc, idx) || (target == idx && submitButton(doc, idx)) {
             value = GetAttr(doc, idx, b"value") ?? b""
         } else if text.Equal(NodeTag(doc, idx), b"select") && GetAttr(doc, idx, b"disabled").is_none() {
             let choice = selectValue(doc, idx)

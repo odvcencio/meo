@@ -80,6 +80,42 @@ func typedWrite(vm: &mut Runtime, view: Value, index: usize, value: i32) {
     }
 }
 
+// Snapshot overlapping views before writing, including mixed element widths.
+func typedSet(vm: &mut Runtime, dest: Value, args: []Value) -> Value {
+    if args.len < 1 || args.len > 2 || (args.len == 2 && args[1].kind != JNumber) {
+        return jsFail(vm)
+    }
+    var src = args[0]
+    let start = if args.len == 2 {
+        args[1].n as usize
+    } else {
+        0usize
+    }
+    let n = sequenceLength(vm, src)
+    if start > dest.size || n > dest.size - start || (src.kind != JArray && (src.kind < JBytes || src.kind > JSignedBytes)) {
+        return jsFail(vm)
+    }
+    if src.kind != JArray {
+        let a = dest.n as usize + start * typedWidth(dest.kind)
+        let b = src.n as usize
+        if a < b + n * typedWidth(src.kind) && b < a + n * typedWidth(dest.kind) {
+            src = typedArray(vm, src.kind, src)
+            if vm.failed {
+                return Value.{  }
+            }
+        }
+    }
+    for i in 0..n {
+        let item = if src.kind == JArray {
+            readMember(vm, src.n as usize, num(i as i32))
+        } else {
+            typedRead(vm, src, i)
+        }
+        typedWrite(vm, dest, start + i, item.n)
+    }
+    return Value.{  }
+}
+
 func dataCall(vm: &mut Runtime, view: Value, name: str, args: []Value) -> Value {
     let write = name.starts_with("set")
     let index = if write {

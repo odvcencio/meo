@@ -128,6 +128,10 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
         }
         let pay = payOpt.val
         hdr.flags &= 127u8
+        let web = hdr.op == protocol.OP_LOAD_DOC && hdr.flags == 12
+        if web {
+            hdr.flags = 4
+        }
         if hdr.op == protocol.OP_QUIT {
             sendResp(protocol.OP_RESP_OK, b"bye")
             break
@@ -228,6 +232,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 } else {
                     engine.BeginLoad(&mut load, b"")
                 }
+                load.web = web
                 load.viewport = vw
                 engine.ParseHtml(&mut doc, pay[start..])
                 if hdr.flags == 1 || hdr.flags == 2 || hdr.flags == 3 || hdr.flags == 4 {
@@ -286,7 +291,10 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_QUERY_A11Y {
-            if hdr.flags == 1u8 {
+            if hdr.flags == 2 {
+                let n = engine.findElements(&ax, pay, tx[..])
+                sendResp(protocol.OP_RESP_OK, tx[..n])
+            } else if hdr.flags == 1u8 {
                 let n = protocol.FormatAXNodesText(ax.nodes[0..ax.count], ax.pool[0..ax.pool_len], tx[..])
                 sendResp(protocol.OP_RESP_OK, tx[0..n])
             } else {
@@ -343,7 +351,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 if pay[0] == 9u8 {
                     target = engine.FindDomByRef(&ax, engine.FocusNext(&ax))
                     activate = false
-                } else if pay[0] != 13u8 && (!editor.active || target < 0 || target as usize < editor.first) {
+                } else if (pay[0] != 13u8 || engine.multilineField(visible, target)) && (!editor.active || target < 0 || target as usize < editor.first) {
                     if !engine.editField(&mut doc, target, pay[0]) {
                         sendResp(protocol.OP_RESP_ERR, b"no editable focus")
                         continue
@@ -378,7 +386,7 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             }
             editor.focus = 0
             if hdr.op == protocol.OP_ACT_TYPE {
-                if !text.Equal(engine.NodeTag(&doc, target), b"input") || pay.len > 2052 || !engine.SetAttr(&mut doc, target, b"value", pay[4..pay.len]) {
+                if pay.len > 2052 || !engine.replaceField(&mut doc, target, pay[4..]) {
                     sendResp(protocol.OP_RESP_ERR, b"not editable")
                     continue
                 }
@@ -436,10 +444,31 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             }
             continue
         }
+        if hdr.op == protocol.OP_MODULE_RESULT {
+            let result = engine.moduleResult(&mut load, &mut script.vm)
+            if result.is_some() {
+                sendResp(protocol.OP_RESP_OK, result.val)
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"module did not complete")
+            }
+            continue
+        }
         if hdr.op == protocol.OP_EVAL_SCRIPT {
             script.steps = 0
             script.vm.measurements = 0
             script.aborted = false
+            if hdr.flags == 1 {
+                if !engine.agentModule(&mut load, &mut script.vm, pay) {
+                    sendResp(protocol.OP_RESP_ERR, b"invalid module")
+                    continue
+                }
+                let size = engine.Advance(&mut load, &mut doc, &mut script, b"", false, tx[..])
+                if size == 0 {
+                    rebuild(&mut doc, &mut ax, vw)
+                }
+                sendResp(protocol.OP_RESP_OK, tx[..size])
+                continue
+            }
             let ok = engine.runClassic(&mut script, &mut doc, pay)
             rebuild(&mut doc, &mut ax, vw)
             if ok {

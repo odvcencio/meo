@@ -1,0 +1,91 @@
+// The driver sends inert MCP requests. All module loading, evaluation
+// and serialization happen in the browser's sealed origin cell.
+pkg main
+
+import std.text
+
+func publicModules(b: &Browser) uses /proc:exec, /io/stdout:wo {
+    let title = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"export default document.title\"}}\n")
+    assert(str.contains(title, "Example Domain"))
+    let story = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"const res=await fetch('https://hacker-news.firebaseio.com/v0/item/2.json');const story=await res.json();export default {status:res.status,title:story.title}\"}}\n")
+    assert(str.contains(story, "A Student's Guide to Startups"))
+    println("PASS CORS fetch and top-level await")
+    let classes = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"imports\":{\"clsx\":\"https://cdn.jsdelivr.net/npm/clsx@2.1.1/dist/clsx.mjs\"},\"code\":\"import cx, {clsx as classes} from 'clsx'; export default cx('browser',classes({agent:true,other:false}))\"}}\n")
+    assert(str.contains(classes, "\"browser agent\""))
+    println("PASS npm default import")
+    let typescript = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"imports\":{\"sucrase\":\"https://esm.sh/sucrase@3.35.0/es2022/sucrase.bundle.mjs\"},\"code\":\"import {transform} from 'sucrase'; const src='interface User {name:string}; const id:number=42; const u:User={name:\\\"Mèo\\\"}'; export default transform(src,{transforms:['typescript']}).code\"}}\n")
+    assert(str.contains(typescript, "const id=42"))
+    println("PASS TypeScript transform and transitive import")
+    let html = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"imports\":{\"preact\":\"https://cdn.jsdelivr.net/npm/preact@10.26.4/dist/preact.module.js\",\"preact-render-to-string\":\"https://cdn.jsdelivr.net/npm/preact-render-to-string@6.5.13/dist/index.module.js\"},\"code\":\"import {h} from 'preact'; import render from 'preact-render-to-string';export default render(h('article',null,h('strong',null,'Mèo & <Hello>')))\"}}\n")
+    assert(str.contains(html, "<article><strong>Mèo &amp; &lt;Hello></strong></article>"))
+    println("PASS Preact SSR with escaped HTML")
+    let model = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"imports\":{\"monaco-editor\":\"https://esm.sh/monaco-editor@0.52.2/es2022/esm/vs/editor/common/model/textModel.bundle.mjs\"},\"code\":\"import * as monaco from 'monaco-editor';const b=monaco.createTextBuffer('monaco\\\\nMèo',1).textBuffer;const e=b.getPositionAt(b.getLength());b.applyEdits([{range:{isEmpty(){return false},startLineNumber:1,startColumn:1,endLineNumber:e.lineNumber,endColumn:e.column},text:'New\\\\nMèo 🐈'}],false,false);export default {text:b.getLinesContent().join('/'),line:b.getPositionAt(4).lineNumber}\"}}\n")
+    assert(str.contains(model, "\"text\":\"New/Mèo 🐈\",\"line\":2"))
+    println("PASS Monaco piece-tree edits and line lookup")
+    let again = ask(b, "{\"name\":\"eval_module\",\"arguments\":{\"code\":\"import {clsx} from 'https://cdn.jsdelivr.net/npm/clsx@2.1.1/dist/clsx.mjs';export default clsx('cached','module')\"}}\n")
+    assert(str.contains(again, "cached module"))
+}
+
+func agentSearch(b: &Browser) uses /proc:exec, /io/stdout:wo {
+    let found = ask(b, "{\"name\":\"find_elements\",\"arguments\":{\"role\":\"textbox\",\"name\":\"find crate\"}}\n")
+    let id = reference(found, "\",\"role\":\"textbox\",\"name\":\"Find crate", false)
+    assert(!str.contains(found, "\"role\":\"link\""))
+    var buf: [196]u8
+    let _type = ask(b, format(buf[..], "{{\"name\":\"type_text\",\"arguments\":{{\"ref\":\"e{}\",\"text\":\"serdex\"}}}}\n", id) ?? "")
+    let _back = ask(b, "{\"name\":\"press_key\",\"arguments\":{\"key\":\"Backspace\"}}\n")
+    let _enter = ask(b, "{\"name\":\"press_key\",\"arguments\":{\"key\":\"Enter\"}}\n")
+    let page = ask(b, "{\"name\":\"get_page_text\"}\n")
+    assert(str.contains(page, "Search results for 'serde'"))
+    let links = ask(b, "{\"name\":\"find_elements\",\"arguments\":{\"role\":\"link\",\"name\":\"serde-1.\"}}\n")
+    clickRef(b, reference(links, "\",\"role\":\"link\",\"name\":\"serde-1.", false))
+    assert(str.contains(ask(b, "{\"name\":\"list_tabs\"}\n"), "docs.rs/serde/"))
+    println("PASS docs.rs filtered lookup, keyboard submission and result navigation")
+}
+
+func agents() -> i32 uses /proc:exec, /clock:ro, /io/stdout:wo {
+    let extra = os.argc() - 2
+    if extra > 4 || extra % 2 != 0 {
+        return 2
+    }
+    let urls = ["https://example.com/", "https://docs.rs/", "https://hn.algolia.com/"]
+    let shots = ["modules.png", "agent-docs.png", "agent-search.png"]
+    for i in 0..urls.len {
+        var args = ["--agent", "--renderer", "gpu", "--window-shot", shots[i], urls[i], "", "", "", "", ""]
+        var count = 6usize
+        if i == 0 {
+            args[count] = "--allow-script"
+            count += 1
+        }
+        for j in 0..extra {
+            let a = os.argv(2 + j)
+            if j % 2 == 0 && a != "--ca-file" && a != "--dns" {
+                return 2
+            }
+            args[count + j] = a
+        }
+        var b: Browser
+        var env: [0]str
+        let bin = if os.windows() {
+            ".\\meo.exe"
+        } else {
+            "./meo"
+        }
+        println("Opening {}", urls[i])
+        let child = proc.start_pipes(bin, args[..count + extra], env[..], "", &mut b.writer, &mut b.reader)
+        assert(child.err == 0)
+        if i == 0 {
+            publicModules(&b)
+        } else {
+            let policy = ask(&b, "{\"name\":\"get_policy\"}\n")
+            assert(str.contains(policy, "\"web_resources\":true") && str.contains(policy, "\"allow_script\":false"))
+            if i == 1 {
+                agentSearch(&b)
+            } else {
+                searchHosted(&b)
+            }
+        }
+        finishBrowser(&b, child.val)
+    }
+    println("MEO_AGENTS_OK")
+    return 0
+}

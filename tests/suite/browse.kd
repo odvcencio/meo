@@ -110,6 +110,8 @@ func navigationMenu(b: &Browser) uses /proc:exec {
 // Only this origin opts into script evaluation. Exercise its live JSON
 // service without relying on the site's compiled search UI.
 func storyRequests(b: &Browser) uses /proc:exec {
+    let _cross = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"fetch('https://hacker-news.firebaseio.com/v0/item/2.json',{mode:'cors',credentials:'omit',headers:{Accept:'application/json'}}).then(r=>{if(!r.ok||r.status!==200)throw Error();return r.json()}).then(x=>document.querySelector('body').textContent=x.by+' / '+x.title);\"}}\n")
+    assert(str.contains(ask(b, "{\"name\":\"get_page_text\"}\n"), "phyllis / A Student's Guide to Startups"))
     let _loaded = ask(b, "{\"name\":\"eval_script\",\"arguments\":{\"code\":\"async function story(path){const r=await fetch(path);const data=await r.json();return data.title;} Promise.all([story('/api/v1/items/2'),story('/api/v1/items/3')]).then(v=>{localStorage.setItem('title',v[0]);sessionStorage.setItem('second',v[1]);document.querySelector('body').textContent=v.join(' / ');});\"}}\n")
     let result = ask(b, "{\"name\":\"get_page_text\"}\n")
     assert(str.contains(result, "Guide to Startups / Woz Interview"))
@@ -131,11 +133,14 @@ func browse() -> i32 uses /proc:exec, /io/stdout:wo, /clock:ro {
         return 2
     }
     for i in 0..hosts.len {
-        var args = ["--mcp-stdio", "--desktop-web", "--allow-mutate", "--allow-origin", hosts[i], "--window-shot", shots[i], urls[i], "", "", "", "", ""]
+        var args = ["--mcp-stdio", "--desktop-web", "--allow-mutate", "--allow-origin", hosts[i], "--window-shot", shots[i], urls[i], "", "", "", "", "", "", "", ""]
         var count = 8usize
         if i == 3 {
             args[count] = "--allow-script"
-            count += 1
+            args[count + 1] = "--allow-cors"
+            args[count + 2] = "https://hn.algolia.com"
+            args[count + 3] = "https://hacker-news.firebaseio.com"
+            count += 4
         }
         for j in 0..extra {
             let arg = os.argv(2 + j)

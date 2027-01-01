@@ -52,12 +52,14 @@ const (
 struct Value {
     kind: u8,
     globalMatch: bool,
+    status: u16,
     n: i32,
     size: usize,
 }
 
 struct Syntax {
     labels: u32,
+    nameNode: u32,
     usesArguments: bool,
     generator: bool,
     derived: bool,
@@ -147,8 +149,8 @@ struct Runtime {
     smallObjects: [6144]JsObject,
     objects: []mut JsObject,
     allocated: usize,
-    scopes: [9]usize,
-    exported: [9]usize,
+    scopes: [AgentModule + 1]usize,
+    exported: [AgentModule + 1]usize,
     savedObjects: usize,
     savedMembers: usize,
     savedBytes: usize,
@@ -567,7 +569,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"navigator") {
         return Value.{ kind: JNavigator }
     }
-    let globals = ["XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "Array", "location", "history", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
+    let globals = ["btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "cancelAnimationFrame", "requestAnimationFrame", "URL", "Array", "location", "history", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

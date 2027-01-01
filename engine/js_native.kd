@@ -16,6 +16,9 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if first.kind == JProxy && (method == "entries" || method == "keys" || method == "values") && (global || (receiver.kind == JNative && rawValue(vm, receiver).as_str() == "Object")) {
         return proxyEntries(st, doc, first, method)
     }
+    if global && (method == "btoa" || method == "atob") && args.len == 1 && first.kind == JString {
+        return base64Call(vm, rawValue(vm, first), method == "btoa")
+    }
     if global && method == "XMLHttpRequest" {
         return newXhr(vm)
     }
@@ -188,6 +191,25 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         putMember(vm, result.n as usize, dk, boolean(done))
         return result
     }
+    if (global || receiver.kind == JNative) && method == "pow" && args.len == 2 && isNumeric(first) && args[1].kind == JNumber && args[1].n >= -53 && args[1].n <= 53 {
+        let exponent = args[1].n
+        var power = 1.0
+        for i in 0..(if exponent < 0 {
+            -exponent
+        } else {
+            exponent
+        }
+        ) as usize {
+            power *= realValue(first)
+        }
+        if exponent < 0 {
+            if power == 0.0 {
+                return Value.{ kind: JInfinity }
+            }
+            power = 1.0 / power
+        }
+        return realNumber(vm, power)
+    }
     if (global || receiver.kind == JNative) && (method == "floor" || method == "round" || method == "ceil" || method == "trunc") {
         if first.kind == JFraction {
             let up = (method == "ceil" && first.n > 0) || (method == "round" && first.n >= 1073741824)
@@ -226,6 +248,9 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     }
     if global && (method == "encodeURI" || method == "encodeURIComponent") {
         return encodeUri(vm, jsText(vm, first), method == "encodeURI")
+    }
+    if receiver.kind >= JBytes && receiver.kind <= JSignedBytes && method == "set" {
+        return typedSet(vm, receiver, args)
     }
     if receiver.kind >= JBytes && receiver.kind <= JSignedBytes && (method == "slice" || method == "subarray") {
         let start = if args.len > 0 {
@@ -472,7 +497,11 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if receiver.kind == JNative && method == "toString" {
         return jsString(vm, b"function () { [native code] }")
     }
-    if (receiver.kind == JNative || receiver.kind == JFunction) && method == "bind" {
+    if (receiver.kind == JNative || receiver.kind == JFunction || receiver.kind == JBound) && method == "bind" {
+        if receiver.kind == JBound && args.len <= 1 {
+            // A second bind cannot replace the original this.
+            return receiver
+        }
         let bound = allocObject(vm, JBound, 0)
         let idx = bound.n as usize
         if !vm.failed {
@@ -804,15 +833,8 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
     if method == "isNaN" {
         return boolean(first.kind != JNumber)
     }
-    if method == "fetch" && args.len > 1 {
-        // Reject request options that the GET broker cannot honor.
-        let promise = newPromise(vm)
-        settle(vm, promise, Value.{  }, true)
-        return promise
-    }
-    if method == "fetch" && args.len == 1 && first.kind == JString && first.size > 0 && first.size <= 2048 {
-        let promise = newPromise(vm)
-        return queueJs(vm, JsJob.{ kind: FetchJob, promise: promise, arg: first })
+    if method == "fetch" {
+        return fetchCall(vm, args)
     }
     if method == "queueMicrotask" && (first.kind == JFunction || first.kind == JBound || first.kind == JNative) {
         return queueJs(vm, JsJob.{ kind: Microtask, fn: first })

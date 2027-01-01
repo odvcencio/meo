@@ -264,6 +264,19 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
         let _defined = builtinObject(vm, method, params[..])
         return target
     }
+    if target.kind >= JBytes && target.kind <= JSignedBytes && (method == "setPrototypeOf" || method == "getPrototypeOf") {
+        let props = nativeProperties(vm, target)
+        if method == "getPrototypeOf" {
+            let only = [props]
+            return builtinObject(vm, method, only[..])
+        }
+        if args.len != 2 {
+            return jsFail(vm)
+        }
+        let pair = [props, args[1]]
+        let _proto = builtinObject(vm, method, pair[..])
+        return target
+    }
     if method == "setPrototypeOf" && args.len == 2 && target.kind == JNative {
         let obj = nativeProperties(vm, target)
         let values = [obj, args[1]]
@@ -301,6 +314,22 @@ func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
     }
     if method == "getPrototypeOf" && objectLike(target) {
         let parent = vm.objects[target.n as usize].proto
+        if parent == 0 && target.kind == JFunction && vm.code[vm.objects[target.n as usize].code].generator {
+            // Generator functions share an intrinsic prototype whose
+            // own prototype property is the parent of generated iterators.
+            let shared = nativeProperties(vm, makeNative(vm, b"GeneratorFunction.prototype"))
+            if property(vm, shared, b"prototype").kind == JUndefined {
+                let base = allocObject(vm, JObject, 0)
+                let instance = allocObject(vm, JObject, 0)
+                if vm.failed {
+                    return Value.{  }
+                }
+                vm.objects[instance.n as usize].proto = base.n as usize
+                let key = jsString(vm, b"prototype")
+                putMember(vm, shared.n as usize, key, instance)
+            }
+            return shared
+        }
         if parent == 0 {
             return Value.{ kind: JNull }
         }

@@ -1,0 +1,136 @@
+pkg meo.engine
+
+// Run between input events only. Slots and the work queue fit in u16.
+// Keep source offsets stable so lazy functions still point at their bytes.
+struct LiveGraph {
+    objects: [6144]u16,
+    members: [20480]u16,
+    queue: [6144]u16,
+    count: usize,
+}
+
+func markObject(g: &mut LiveGraph, i: usize) {
+    if i == 0 || g.objects[i] != 0 {
+        return
+    }
+    g.objects[i] = 1
+    g.queue[g.count] = i as u16
+    g.count += 1
+}
+
+func refersToObject(v: Value) -> bool {
+    return objectLike(v) || v.kind == JBound || v.kind == JMap || v.kind == JSet || v.kind == JPromise
+}
+
+func markValue(g: &mut LiveGraph, v: Value) {
+    if refersToObject(v) {
+        markObject(g, v.n as usize)
+    }
+    if v.kind == JFunction || v.kind == JEvent {
+        markObject(g, v.size)
+    }
+}
+
+func relocate(g: &LiveGraph, v: &mut Value) {
+    if refersToObject(*v) {
+        v.n = g.objects[v.n as usize] as i32
+    }
+    if v.kind == JFunction || v.kind == JEvent {
+        v.size = g.objects[v.size] as usize
+    }
+}
+
+func collectFrames(vm: &mut Runtime) {
+    if vm.allocated < 3500 && vm.members < 14000 {
+        return
+    }
+    if vm.depth != 0 || vm.inTurn || vm.signaling || vm.jobCount != 0 || vm.waiting.kind != 0 || vm.partner.kind != 0 || vm.paused {
+        return
+    }
+    // Module completion promises also live in the loader outside Runtime.
+    for i in 0..vm.scopes.len {
+        if vm.scopes[i] != 0 {
+            return
+        }
+    }
+    var graph: LiveGraph
+    let g = &mut graph
+    markObject(g, 1)
+    for i in 0..vm.listenerCount {
+        markValue(g, vm.listeners[i].callback)
+    }
+    for i in 0..vm.expandos.len {
+        markObject(g, vm.expandos[i])
+    }
+    for i in 0..vm.bindingCount {
+        markObject(g, vm.bindings[i].scope)
+    }
+    var next: usize
+    while next < g.count {
+        let obj = vm.objects[g.queue[next] as usize]
+        next += 1
+        markObject(g, obj.parent)
+        markObject(g, obj.constructorScope)
+        markObject(g, obj.proto)
+        markValue(g, obj.bound)
+        var j = obj.head
+        while j != 0 {
+            let m = vm.props[j]
+            g.members[j] = 1
+            markValue(g, m.key)
+            markValue(g, m.value)
+            markValue(g, m.getter)
+            markValue(g, m.setter)
+            j = m.prev
+        }
+    }
+    // Preserve order so dense array slots stay contiguous. Each link to a
+    // previous member already has its final destination when we visit it.
+    var count: usize
+    for i in 1..vm.allocated + 1 {
+        if g.objects[i] == 0 {
+            continue
+        }
+        count += 1
+        g.objects[i] = count as u16
+    }
+    var slots: usize
+    for i in 1..vm.members + 1 {
+        if g.members[i] == 0 {
+            continue
+        }
+        slots += 1
+        g.members[i] = slots as u16
+        var m = vm.props[i]
+        m.prev = g.members[m.prev] as usize
+        relocate(g, &mut m.key)
+        relocate(g, &mut m.value)
+        relocate(g, &mut m.getter)
+        relocate(g, &mut m.setter)
+        vm.props[slots] = m
+    }
+    for i in 1..vm.allocated + 1 {
+        if g.objects[i] == 0 {
+            continue
+        }
+        var obj = vm.objects[i]
+        obj.parent = g.objects[obj.parent] as usize
+        obj.constructorScope = g.objects[obj.constructorScope] as usize
+        obj.proto = g.objects[obj.proto] as usize
+        obj.head = g.members[obj.head] as usize
+        relocate(g, &mut obj.bound)
+        vm.objects[g.objects[i] as usize] = obj
+    }
+    for i in 0..vm.listenerCount {
+        relocate(g, &mut vm.listeners[i].callback)
+    }
+    for i in 0..vm.expandos.len {
+        vm.expandos[i] = g.objects[vm.expandos[i]] as usize
+    }
+    for i in 0..vm.bindingCount {
+        vm.bindings[i].scope = g.objects[vm.bindings[i].scope] as usize
+    }
+    vm.result = Value.{  }
+    vm.allocated = count
+    vm.members = slots
+}

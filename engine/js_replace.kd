@@ -1,0 +1,133 @@
+pkg meo.engine
+
+import std.text
+
+// A bounded matcher for literal strings and simple regular expressions.
+// Each successful atom consumes one byte. No backtracking is needed.
+func atomMatches(pattern: []u8, at: &mut usize, c: u8) -> bool {
+    let i = *at
+    let ch = pattern[i]
+    * at += 1
+    if ch == 92 && *at < pattern.len {
+        let escaped = pattern[*at]
+        * at += 1
+        if escaped == 119 {
+            return nameByte(c) || (c >= 48 && c <= 57)
+        }
+        if escaped == 100 {
+            return c >= 48 && c <= 57
+        }
+        if escaped == 115 {
+            return isWs(c)
+        }
+        return c == escaped
+    }
+    if ch == 46 {
+        return c != 10 && c != 13
+    }
+    if ch != 91 {
+        return ch == c
+    }
+    var hit = false
+    let neg = *at < pattern.len && pattern[*at] == 94
+    if neg {
+        *at += 1
+    }
+    while *at < pattern.len && pattern[*at] != 93 {
+        if pattern[*at] == 92 && *at + 1 < pattern.len {
+            *at += 1
+        }
+        let lo = pattern[*at]
+        * at += 1
+        if *at + 1 < pattern.len && pattern[*at] == 45 && pattern[*at + 1] != 93 {
+            if c >= lo && c <= pattern[*at + 1] {
+                hit = true
+            }
+            * at += 2
+        } else if c == lo {
+            hit = true
+        }
+    }
+    if *at >= pattern.len {
+        return false
+    }
+    * at += 1
+    return hit != neg
+}
+
+func matchPrefix(s: []u8, pattern: []u8, capture: &mut Value, base: i32) -> usize {
+    var i: usize
+    var n: usize
+    var start: usize
+    while i < pattern.len {
+        if pattern[i] == 40 {
+            start = n
+            i += 1
+            continue
+        }
+        if pattern[i] == 41 {
+            if n < start {
+                return 0
+            }
+            * capture = Value.{ kind: JString, n: base + start as i32, size: n - start }
+            i += 1
+            continue
+        }
+        if n >= s.len || !atomMatches(pattern, &mut i, s[n]) {
+            return 0
+        }
+        n += 1
+    }
+    return n
+}
+
+func replaceString(st: &mut ScriptState, doc: &mut Document, value: Value, pattern: Value, replace: Value) -> Value {
+    let vm = &mut st.vm
+    let s = rawValue(vm, value)
+    let pat = jsText(vm, pattern)
+    if pat.len == 0 || pat.len > 256 || s.len > 8192 {
+        return jsFail(vm)
+    }
+    var out: [8192]u8
+    var pos: usize
+    var start: usize
+    var used: usize
+    while pos < s.len {
+        var capture: Value
+        let n = if pattern.kind == JRegex {
+            matchPrefix(s[pos..], pat, &mut capture, value.n + pos as i32)
+        } else if s[pos..].as_str().starts_with(pat.as_str()) {
+            pat.len
+        } else {
+            0usize
+        }
+        if n == 0 {
+            pos += 1
+            continue
+        }
+        var replacement = replace
+        if replace.kind == JFunction {
+            let args = [Value.{ kind: JString, n: value.n + pos as i32, size: n }, capture, num(pos as i32), value]
+            replacement = invokeJs(st, doc, replace, args[..], Value.{  })
+        }
+        let bytes = jsText(vm, replacement)
+        if vm.failed || bytes.len + pos - start > out.len - used {
+            return jsFail(vm)
+        }
+        used = text.Put(out[..], used, s[start..pos])
+        used = text.Put(out[..], used, bytes)
+        pos += n
+        start = pos
+        if pattern.kind != JRegex || !pattern.globalMatch {
+            break
+        }
+    }
+    if start == 0 {
+        return value
+    }
+    if s.len - start > out.len - used {
+        return jsFail(vm)
+    }
+    used = text.Put(out[..], used, s[start..])
+    return jsString(vm, out[..used])
+}

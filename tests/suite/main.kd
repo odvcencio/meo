@@ -279,15 +279,59 @@ func checkBoard() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
+// The third item is page two. Both packages move their active class
+// across the midpoint of the page on the fifth click.
+func checkPagination(file: str) -> bool uses /fs:ro, /io/stdout:wo {
+    let capture = fs.mmap_ro(file)
+    guard capture.err == 0 else {
+        return false
+    }
+    defer fs.munmap(capture.val)
+    guard decode(capture.val, nativeRgb[..]) else {
+        return false
+    }
+    var first: usize
+    var second: usize
+    var idle: usize
+    for y in 96..736 {
+        for x in 0..1264 {
+            let i = y * rowBytes + 1 + x * 3
+            let r = nativeRgb[i]
+            let g = nativeRgb[i + 1]
+            let b = nativeRgb[i + 2]
+            if r == 210 && g == 249 && b == 235 {
+                if x < 632 {
+                    first += 1
+                } else {
+                    second += 1
+                }
+            }
+            if r == 230 && g == 238 && b == 251 {
+                idle += 1
+            }
+        }
+    }
+    println("{} page one highlight={} page two highlight={} inactive={}", file, first, second, idle)
+    return first == 0 && second > 2000 && idle > 6000
+}
+
 func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if os.argc() > 1 {
+        if os.argv(1) == "--bundles" && os.argc() == 2 {
+            let args = ["--beside", "--bundles"]
+            guard run("identity", args[..], b"", "MEO production bundles passed vue.png") && checkPagination("react.png") && checkPagination("vue.png") else {
+                return 1
+            }
+            println("MEO_BUNDLES_OK")
+            return 0
+        }
         if os.argv(1) == "--browse" {
             return browse()
         }
         if os.argv(1) == "--web" {
             return web()
         }
-        eprintln("usage: e2e [--web|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--bundles|--web|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

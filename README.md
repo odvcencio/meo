@@ -133,7 +133,7 @@ Open an HTML page normally. Mèo resolves linked stylesheets, images, external s
 - Linked stylesheets can use up to 256 KiB each and 512 KiB total. The cascade processes up to 2,048 selectors across embedded and linked sheets. Combine tags, classes, IDs and simple attribute tests with descendant and child selectors. Mèo handles `!important`, inherited custom properties, `var()` fallbacks, screen width media queries and percentage widths. It uses the page viewport for media queries.
 - Use same-origin SVG files in images and CSS backgrounds. Mèo resolves background URLs relative to their stylesheet and fetches only matching backgrounds. Its static SVG decoder handles filled paths with lines, quadratic and cubic curves, translations, axis-aligned scaling and simple styles. It uses the first color stop for gradients. SVG scripts and external references never run. Arcs, strokes and filters remain unsupported.
 - Images can be non-interlaced PNGs, baseline grayscale or YCbCr JPEGs, or still WebP images (lossy and lossless, including alpha). Use images up to 1024 × 1024. The renderer keeps up to 16,384 samples per image and 32,768 per document. Larger images lose detail. Supply `alt` text for missing images or unsupported formats such as progressive JPEG and animated WebP.
-- Mèo compiles classic scripts and ordinary modules to a reusable syntax tree in the renderer cell. Functions can close over local state. Use objects, arrays, integer arithmetic, template strings, conditionals and loops. The interpreter limits each load or input action to 50,000 steps. It has room for 8,191 syntax nodes, 2,047 objects including scopes, and 64 pending jobs. Large production bundles can exceed these limits.
+- Mèo compiles classic scripts and ordinary modules to a reusable syntax tree in the renderer cell. Functions can close over local state. Use objects, arrays, integer arithmetic, template strings, conditionals and loops. The interpreter accepts classic scripts up to 256 KiB. For scripts over 4 KiB it compiles function bodies on first call. Each load or input action has a budget of 150,000 steps. A page has room for 28,671 syntax nodes, 6,143 objects including scopes, 20,479 properties and 64 pending jobs. Between input events Mèo can reclaim unused objects from idle classic scripts. Compiled code and source bytes stay with the page.
 - Start a module with `<script type="module" src="./main.js"></script>`. Put static named, default or side-effect imports first. Imported URLs resolve relative to their importer. Each URL runs once. Use up to eight modules of 32 KiB each. Cycles and dynamic imports are unsupported.
 
 ### Fetch data after a click
@@ -234,7 +234,11 @@ Each frame can contain up to 64 operations in 32 KiB. Decimal `data-kdb` values 
 
 For direct calls, `document.applyPatch(frame)` returns a boolean and leaves revision ordering to the app. The [travel app](tests/identity/app.kd) uses all ten operations in one receipt. Servers using GSXM must switch to KDB1.
 
-### Try component APIs
+### Load React or Vue from a script tag
+
+Serve the production scripts from the same origin as your HTML. The [package reader test](#exercise-production-javascript-bundles) uses React and React DOM 18.3.1 with React Paginate 8.3.0, and Vue 2.7.16 with Vuejs Paginate 2.1.0. Both use the framework’s own renderer. Mèo supports a subset of the JavaScript these packages use, including constructors, prototype methods, accessors, bound callbacks and DOM updates. Large bundles, dynamic code generation, Vue 3’s proxy-based reactivity and JSX compilation are outside this subset.
+
+### Try built-in component imports
 
 The [example travel app](tests/identity/app.kd) uses [two small components](tests/identity/components.kd). Mèo provides a limited set of named exports for bare package imports inside its renderer cell.
 
@@ -244,7 +248,7 @@ The [example travel app](tests/identity/app.kd) uses [two small components](test
 | `react-dom/client` | `createRoot(element).render(h(Component))` |
 | `vue` | `createApp`, `h`, numeric `ref` and mounting by ID |
 
-Mount into an empty container. These APIs build a fixed tree of elements with text expressions, classes, IDs and click handlers. State changes update text while keeping accessibility references stable. The renderer can queue a bounded number of callbacks with `queueMicrotask` or `Promise.resolve().then`. It does not run the upstream framework bundles or support JSX, template compilation, effects, routing or general reconciliation. A URL import always goes through the usual network policy.
+Mount into an empty container. These APIs build a fixed tree of elements with text expressions, classes, IDs and click handlers. State changes update text while keeping accessibility references stable. The renderer can queue a bounded number of callbacks with `queueMicrotask` or `Promise.resolve().then`. These bare imports use Mèo’s built-in components and skip the upstream bundles. They lack JSX, template compilation, effects, routing and general reconciliation. A URL import always goes through the usual network policy.
 
 ## Use Factotum with a test site
 
@@ -332,6 +336,25 @@ The runner checks terminal output, permission defaults, script evaluation and th
 A separate test executable runs the browser event loop with input from a Kuda cell. It types, clicks, searches Elements, scrolls Reader, saves a page, traverses history and checks that tabs retain their state. The test saves `signal.png`, `guide.png` and `mars.png`. Input enters after the OS translates physical events. This exercises hidden windows and leaves the test input source out of the shipping browser.
 
 The live clients type through 9P, click through MCP and compare the two views of the same tab. They also check the four-tab limit and recovery after a tab closes. A disposable Factotum service authenticates 11 HTTPS requests during startup and two more when the user joins a trip. The runner gets control references from the accessibility tree, types a name and joins the trip. It checks the JSON itinerary, two independent component counters, the new party size, filtered availability and a Shimu receipt. It submits a multipart POST and checks the sanitized reply. Separate sessions verify that an agent can submit an ordinary URL-encoded POST only with explicit permission for that origin. A second session loads the departures board over mutual TLS and submits three managed forms. The runner checks the computed totals, retained note and three painted rows in `departures.png`. It also checks the external theme, PNG, JPEG, both WebP formats and the confirmation color in `app.png`. The test checks that page text, accessibility and policy replies omit the test password and cookie value, key name and socket path.
+
+### Exercise production JavaScript bundles
+
+In an extracted test directory, download these five published scripts and two npm package records. The test checks the scripts against pinned SHA-256 digests before serving them. On Windows, use `curl.exe` and run `.\e2e.exe --bundles`.
+
+```sh
+curl -fsSL https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js -o react.production.min.js
+curl -fsSL https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js -o react-dom.production.min.js
+curl -fsSL https://cdn.jsdelivr.net/npm/react-paginate@8.3.0/dist/react-paginate.js -o react-paginate@8.3.0.js
+curl -fsSL https://cdn.jsdelivr.net/npm/vue@2.7.16/dist/vue.runtime.min.js -o vue.runtime.min.js
+curl -fsSL https://cdn.jsdelivr.net/npm/vuejs-paginate@2.1.0/dist/index.js -o vuejs-paginate@2.1.0.js
+curl -fsSL https://registry.npmjs.org/react/18.3.1 -o react.json
+curl -fsSL https://registry.npmjs.org/vue/2.7.16 -o vue.json
+./e2e --bundles
+```
+
+The [package readers](tests/identity/bundles.kd) run on a local HTTPS origin with a disposable Factotum identity. Each reader loads its production runtime, pagination component and application script through the network cell. The script fetches both records and mounts the component. The test follows **Next** and **Back** five times through the accessibility tree and checks the description and file count after every click. The runner checks that the highlight moved to page two in both GPU captures, `react.png` and `vue.png`. Look for `MEO_BUNDLES_OK`.
+
+This exercises the published renderers and pagination components with local application code. It does not test a hosted React or Vue site. The public browsing checks below cover separate workflows.
 
 ### Verify a physical Linux console
 

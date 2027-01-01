@@ -35,7 +35,7 @@ func makePassive(doc: &mut Document, tag: []u8) -> i32 {
 }
 
 func passiveTag(tag: []u8) -> bool {
-    let allowed = ["li", "p", "span", "div", "strong", "button", "h2", "h3", "ul", "ol"]
+    let allowed = ["li", "a", "style", "header", "main", "section", "article", "h1", "nav", "small", "em", "p", "span", "div", "strong", "button", "h2", "h3", "ul", "ol"]
     for i in 0..allowed.len {
         if !text.Equal(tag, allowed[i].bytes()) {
             continue
@@ -68,14 +68,15 @@ func branchDepth(doc: &Document, root: i32) -> usize {
 }
 
 func attachPassive(doc: &mut Document, parent: i32, child: i32) -> bool {
-    if child <= 0 || parent <= 0 || doc.nodes[child as usize].parent != -1 || doc.nodes[child as usize].kind != NODE_ELEM {
+    if child <= 0 || parent <= 0 || doc.nodes[child as usize].parent != -1 || (doc.nodes[child as usize].kind != NODE_TEXT && doc.nodes[child as usize].kind != NODE_ELEM) {
         return false
     }
-    // Require an attached parent and reserve depth for the child's text.
+    // Frameworks assemble trees before mounting them. Reject cycles
+    // even when the prospective parent is still detached.
     var node = parent
     var depth = 2usize
-    while node != 0 {
-        if node < 0 || depth >= protocol.MAX_DOM_DEPTH || doc.nodes[node as usize].kind != NODE_ELEM {
+    while node > 0 {
+        if node == child || depth >= protocol.MAX_DOM_DEPTH || doc.nodes[node as usize].kind != NODE_ELEM {
             return false
         }
         node = doc.nodes[node as usize].parent

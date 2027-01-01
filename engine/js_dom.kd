@@ -50,6 +50,41 @@ func datasetKey(name: str, mut out: []mut u8) -> usize {
 func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
     let idx = obj.n
     let node = &doc.nodes[idx as usize]
+    if obj.kind == JElement {
+        if key == "nodeType" {
+            return num(if idx == 0 {
+                9i32
+            } else if node.kind == NODE_TEXT {
+                3i32
+            } else {
+                1i32
+            })
+        }
+        if key == "ownerDocument" {
+            return element(0)
+        }
+        if key == "nodeName" || key == "tagName" {
+            let tag = jsString(vm, NodeTag(doc, idx))
+            var empty: [0]Value
+            return stringCall(vm, tag, "toUpperCase", empty[..])
+        }
+        if key == "firstChild" {
+            return element(node.first_child)
+        }
+        if key == "lastChild" {
+            return element(node.last_child)
+        }
+        if key == "namespaceURI" {
+            return jsString(vm, b"http://www.w3.org/1999/xhtml")
+        }
+        let props = vm.expandos[idx as usize]
+        if props > 0 {
+            let k = jsString(vm, key.bytes())
+            if findMember(vm, props, k) != 0 {
+                return readMember(vm, props, k)
+            }
+        }
+    }
     if obj.kind == JDataset {
         var buf: [200]u8
         let n = datasetKey(key, buf[..])
@@ -81,7 +116,7 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
         } else {
             node.next_sibling
         }
-        while c >= 0 && doc.nodes[c as usize].kind != NODE_ELEM {
+        while key != "nextSibling" && c >= 0 && doc.nodes[c as usize].kind != NODE_ELEM {
             c = doc.nodes[c as usize].next_sibling
         }
         return element(c)
@@ -97,11 +132,16 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
         }
         return list
     }
+    if key == "nodeValue" && node.kind == NODE_TEXT {
+        return jsString(vm, NodeText(doc, idx))
+    }
     if key == "textContent" || key == "innerText" || key == "innerHTML" {
         return textOf(vm, doc, idx)
     }
-    if key == "body" || key == "documentElement" || key == "activeElement" {
-        let tag = if key == "body" {
+    if key == "head" || key == "body" || key == "documentElement" || key == "activeElement" {
+        let tag = if key == "head" {
+            b"head"
+        } else if key == "body" {
             b"body"
         } else {
             b"html"
@@ -134,7 +174,7 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
 }
 
 func attrWritable(name: str) -> bool {
-    return name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
+    return name == "role" || name == "tabindex" || name == "tabIndex" || name == "type" || name == "rel" || name == "id" || name == "value" || name == "class" || name == "title" || name == "hidden" || name == "disabled" || name == "checked" || name == "placeholder" || name.starts_with("data-") || name.starts_with("aria-")
 }
 
 func changeAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove: bool) -> bool {
@@ -213,18 +253,63 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         }
         return
     }
-    if obj.kind == JObject || obj.kind == JArray {
+    if obj.kind == JArray && key.kind == JString && rawValue(vm, key).as_str() == "length" {
+        if vm.objects[obj.n as usize].frozen || value.kind != JNumber || value.n < 0 || value.n > 2048 {
+            vm.failed = true
+            return
+        }
+        let array = &mut vm.objects[obj.n as usize]
+        let size = value.n as usize
+        if size != array.length {
+            array.dense = false
+            var j = array.head
+            while j != 0 {
+                let field = vm.props[j].key
+                if field.kind == JNumber && field.n >= value.n {
+                    vm.props[j].key = Value.{ kind: JBad }
+                }
+                j = vm.props[j].prev
+            }
+            array.length = size
+        }
+        return
+    }
+    if objectLike(obj) {
         putMember(vm, obj.n as usize, key, value)
         if !vm.failed && obj.kind == JArray && key.kind == JNumber && key.n >= 0 && key.n < 2048 && key.n as usize >= vm.objects[obj.n as usize].length {
             vm.objects[obj.n as usize].length = key.n as usize + 1
         }
         return
     }
-    if (obj.kind != JElement && obj.kind != JStyle && obj.kind != JDataset) || obj.n <= 0 || doc.nodes[obj.n as usize].privateInput {
+    if (obj.kind != JElement && obj.kind != JStyle && obj.kind != JDataset) || obj.n < 0 || doc.nodes[obj.n as usize].privateInput {
         vm.failed = true
         return
     }
     let name = jsText(vm, key).as_str()
+    if obj.kind == JElement && (name == "onclick" || name == "oninput") && value.kind == JFunction {
+        if vm.listenerCount == vm.listeners.len {
+            vm.failed = true
+            return
+        }
+        let event = jsString(vm, name.bytes()[2..])
+        vm.listeners[vm.listenerCount] = Listener.{ node: obj.n, event: event, callback: value }
+        vm.listenerCount += 1
+        vm.keep = true
+        return
+    }
+    if obj.kind == JElement && (name.starts_with("_") || name.starts_with("$")) {
+        if vm.expandos[obj.n as usize] == 0 {
+            let props = allocObject(vm, JObject, 0)
+            vm.keep = true
+            vm.expandos[obj.n as usize] = props.n as usize
+        }
+        putMember(vm, vm.expandos[obj.n as usize], key, value)
+        return
+    }
+    if obj.n == 0 {
+        vm.failed = true
+        return
+    }
     let val = jsText(vm, value)
     var ok = false
     if obj.kind == JDataset {
@@ -233,7 +318,7 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         ok = n > 0 && changeAttr(doc, obj.n, buf[..n].as_str(), val, false)
     } else if obj.kind == JStyle {
         ok = name == "display" && setDisplay(doc, obj.n, val)
-    } else if name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
+    } else if (name == "nodeValue" && doc.nodes[obj.n as usize].kind == NODE_TEXT) || name == "textContent" || name == "innerText" || (name == "innerHTML" && text.FindByte(val, 60).is_none()) {
         ok = SetNodeText(doc, obj.n, val)
     } else if name == "hidden" || name == "checked" || name == "disabled" {
         ok = changeAttr(doc, obj.n, name, b"", !truth(value))
@@ -446,6 +531,49 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
     let arg = args[0]
     if method == "applyPatch" && idx == 0 && arg.kind == JBuffer {
         return boolean(applyKdb(st, doc, rawValue(vm, arg)))
+    }
+    if (method == "createTextNode" || method == "createComment") && idx == 0 {
+        if doc.node_count >= doc.nodes.len {
+            return jsFail(vm)
+        }
+        let node = doc.node_count
+        doc.node_count += 1
+        doc.nodes[node] = DomNode.{ kind: NODE_TEXT, parent: -1, last_child: -1, first_child: -1, next_sibling: -1, first_attr: -1 }
+        if method != "createComment" && !SetNodeText(doc, node as i32, jsText(vm, arg)) {
+            return jsFail(vm)
+        }
+        return element(node as i32)
+    }
+    if method == "insertBefore" && idx > 0 && args.len == 2 && arg.kind == JElement {
+        let ref = args[1]
+        if ref.kind == JNull {
+            if !attachPassive(doc, idx, arg.n) {
+                return jsFail(vm)
+            }
+            return arg
+        }
+        if ref.kind != JElement || doc.nodes[ref.n as usize].parent != idx {
+            return jsFail(vm)
+        }
+        var prior = -1i32
+        var current = doc.nodes[idx as usize].first_child
+        while current > 0 && current != ref.n {
+            prior = current
+            current = doc.nodes[current as usize].next_sibling
+        }
+        let last = doc.nodes[idx as usize].last_child
+        if current != ref.n || !attachPassive(doc, idx, arg.n) {
+            return jsFail(vm)
+        }
+        doc.nodes[last as usize].next_sibling = -1
+        doc.nodes[idx as usize].last_child = last
+        if prior > 0 {
+            doc.nodes[prior as usize].next_sibling = arg.n
+        } else {
+            doc.nodes[idx as usize].first_child = arg.n
+        }
+        doc.nodes[arg.n as usize].next_sibling = ref.n
+        return arg
     }
     if method == "appendChild" || method == "append" {
         if arg.kind != JElement || !attachPassive(doc, idx, arg.n) {

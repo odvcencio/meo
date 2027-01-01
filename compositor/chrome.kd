@@ -438,13 +438,6 @@ func Compose(f: &mut Framebuffer, page: &Framebuffer, b: &Browser) {
             Label(f, 530, 744, 50, 5u8, true, LILAC, b"9P")
         }
     }
-    Label(f, 1060, 744, 190, 5u8, false, MUTED, if os.darwin() {
-        b"Built in Kuda   /   macOS"
-    } else if os.windows() {
-        b"Built in Kuda   /   Windows"
-    } else {
-        b"Built in Kuda   /   Linux"
-    })
     if b.drawCursor {
         pointer(f, b.mx, b.my, b.input.pressed)
     }

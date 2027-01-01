@@ -1,0 +1,272 @@
+pkg main
+
+import (
+    std.crypto
+    std.hex
+    std.fs as files
+    std.tls
+    std.text
+)
+
+// Serve the upstream production distributions byte for byte. Only the
+// package reader and its HTML live in the test. The browser sees HTTPS.
+const catalog = """
+<html><head><title>Package index</title>
+<style>
+body { background: #f5f6f9; color: #182847; padding: 32px; }
+h1 { color: #234587; }
+section { background: #ffffff; padding: 24px; }
+h2 { color: #096659; }
+p { padding: 6px; }
+ul { display: flex; gap: 12px; }
+li.selected, li.active { color: #0b6253; background: #d2f9eb; }
+li { width: 84px; background: #e6eefb; padding: 10px; }
+a { color: #234587; }
+</style></head>
+<body><h1>npm package index</h1><main id="app"></main>
+"""
+
+const reactScripts = """
+<script src="/react.production.min.js"></script>
+<script src="/react-dom.production.min.js"></script>
+<script src="/react-paginate@8.3.0.js"></script>
+<script src="/catalog.js"></script></body>
+"""
+
+const vueScripts = """
+<script src="/vue.runtime.min.js"></script>
+<script src="/vuejs-paginate@2.1.0.js"></script>
+<script src="/catalog.js"></script></body>
+"""
+
+const reactReader = """
+fetch("/react.json").then(r => r.json()).then(react => {
+    fetch("/vue.json").then(r => r.json()).then(vue => {
+        const packages = [react, vue];
+        const h = React.createElement;
+        const root = ReactDOM.createRoot(document.querySelector("#app"));
+        function Catalog() {
+            const state = React.useState(0);
+            const pkg = packages[state[0]];
+            return h("section", null,
+                h("h2", null, pkg.name + "  /  " + pkg.version),
+                h("p", null, pkg.description),
+                h("p", null, pkg.license + " license   /   " + pkg.dist.fileCount + " files"),
+                h(ReactPaginate.default, {
+                    pageCount: packages.length,
+                    onPageChange: event => state[1](event.selected),
+                    nextLabel: "Next",
+                    previousLabel: "Back"
+                })
+            );
+        }
+        ReactDOM.flushSync(() => root.render(h(Catalog)));
+    });
+});
+"""
+
+const vueReader = """
+fetch("/react.json").then(r => r.json()).then(react => {
+    fetch("/vue.json").then(r => r.json()).then(vue => {
+        const packages = [react, vue];
+        const app = new Vue({
+            data: function() { return {page: 1} },
+            render: function(h) {
+                const pkg = packages[this.page - 1];
+                return h("section", [
+                    h("h2", pkg.name + "  /  " + pkg.version),
+                    h("p", pkg.description),
+                    h("p", pkg.license + " license   /   " + pkg.dist.fileCount + " files"),
+                    h(VuejsPaginate, {props: {
+                        value: this.page,
+                        pageCount: packages.length,
+                        clickHandler: n => { this.page = n },
+                        nextText: "Next",
+                        prevText: "Back"
+                    }})
+                ]);
+            }
+        });
+        app.$mount("#app");
+    });
+});
+"""
+
+var vendor: [7][132000]u8
+
+var sizes: [7]usize
+
+var usingVue: bool
+
+func bundleResponse(fd: i32, request: []u8, index: usize) uses /net:rw, /clock:ro {
+    var buf: [2048]u8
+    var path: [128]u8
+    var body: []u8
+    var mime = "application/javascript"
+    let react = ["", "react.production.min.js", "react-dom.production.min.js", "react-paginate@8.3.0.js", "catalog.js", "react.json", "vue.json"]
+    let vue = ["", "vue.runtime.min.js", "vuejs-paginate@2.1.0.js", "catalog.js", "react.json", "vue.json"]
+    let name = if usingVue {
+        vue[index]
+    } else {
+        react[index]
+    }
+    let prefix = format(path[..], "GET /{} HTTP/1.1\r\n", name) ?? ""
+    assert(prefix.len > 0 && request.as_str().starts_with(prefix))
+    if index == 0 {
+        let html = format(buf[..], "{}{}", catalog, if usingVue {
+            vueScripts
+        } else {
+            reactScripts
+        }) ?? ""
+        body = html.bytes()
+        mime = "text/html"
+    } else if name == "catalog.js" {
+        body = if usingVue {
+            vueReader.bytes()
+        } else {
+            reactReader.bytes()
+        }
+    } else {
+        let reactAssets = [0usize, 0, 1, 2, 0, 5, 6]
+        let vueAssets = [0usize, 3, 4, 0, 5, 6]
+        let i = if usingVue {
+            vueAssets[index]
+        } else {
+            reactAssets[index]
+        }
+        body = vendor[i][..sizes[i]]
+        if name.ends_with(".json") {
+            mime = "application/json"
+        }
+    }
+    var header: [192]u8
+    let head = format(header[..], "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n", mime, body.len) ?? ""
+    assert(head.len > 0 && body.len > 0 && tls.Write(&mut connection, fd, head.bytes()).err == 0)
+    var offset: usize
+    while offset < body.len {
+        let end = if offset + 8192 < body.len {
+            offset + 8192
+        } else {
+            body.len
+        }
+        assert(tls.Write(&mut connection, fd, body[offset..end]).err == 0)
+        offset = end
+    }
+}
+
+func bundleResponses(n: usize) uses /net:rw, /clock:ro, /rand:ro {
+    for i in 0..n {
+        site(20 + i)
+    }
+}
+
+func bundleSignatures(n: usize) uses /net:rw, /clock:ro {
+    for i in 0..n {
+        signOnce()
+    }
+}
+
+func bundleBrowser(vue: bool) uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /io/stdout:wo {
+    usingVue = vue
+    let capture = if vue {
+        "vue.png"
+    } else {
+        "react.png"
+    }
+    let args = ["--allow-local", "--desktop-web", "--factotum", socketName, "--client-key", "test-leaf", "--client-cert", certName, "--client-origin", origin, "--ca-file", rootsName, "--mcp-stdio", "--allow-mutate", origin, "--renderer", "gpu", "--window-shot", capture]
+    let bin = if os.windows() {
+        ".\\meo.exe"
+    } else {
+        "./meo"
+    }
+    var writer: i32
+    var reader: i32
+    var env: [0]str
+    let pid = proc.start_pipes(bin, args[..], env[..], "", &mut writer, &mut reader)
+    assert(pid.err == 0)
+    defer proc.cell_pipe_close(reader)
+    assert(proc.cell_pipe_write(writer, b"{\"name\":\"get_a11y_tree\"}\n").err == 0)
+    let count = if vue {
+        6usize
+    } else {
+        7usize
+    }
+    par {
+        bundleResponses(count)
+        bundleSignatures(count)
+    }
+    let n = readTree(reader)
+    let tree = output[..n].as_str()
+    assert(str.contains(tree, "React is a JavaScript library") && !str.contains(tree, "component-oriented"))
+    var treeSize = n
+    for step in 0..5 {
+        let forward = step % 2 == 0
+        let label = if forward {
+            "\",\"role\":\"link\",\"name\":\"Next\""
+        } else {
+            "\",\"role\":\"link\",\"name\":\"Back\""
+        }
+        let link = control(output[..treeSize], label)
+        assert(link.len > 1)
+        clickAndRead(writer, link)
+        var end: usize
+        var lines: usize
+        while lines < 2 && end < output.len {
+            let got = proc.cell_pipe_read(reader, output[end..])
+            assert(got.err == 0 && got.val > 0)
+            for j in end..end + got.val {
+                if output[j] == 10 {
+                    lines += 1
+                }
+            }
+            end += got.val
+        }
+        let after = output[..end].as_str()
+        assert(str.contains(after, "\"clicked\":true"))
+        assert(str.contains(after, "component-oriented") == forward)
+        assert(str.contains(after, if forward {
+            "228 files"
+        } else {
+            "20 files"
+        }))
+        assert(str.contains(after, "React is a JavaScript library") != forward)
+        if step < 4 {
+            assert(proc.cell_pipe_write(writer, b"{\"name\":\"get_a11y_tree\"}\n").err == 0)
+            treeSize = readTree(reader)
+        }
+    }
+    proc.cell_pipe_close(writer)
+    var code: i32
+    // The driver can still be starting up when the final MCP reply arrives.
+    let start = clock.mono_ns()
+    while clock.mono_ns() - start < 15000000000u64 {
+        let done = proc.wait_nb(pid.val, &mut code)
+        assert(done.err == 0)
+        if done.val {
+            assert(code == 0)
+            println("MEO production bundles passed {}", capture)
+            return
+        }
+        clock.sleep_ms(10)
+    }
+    assert(false)
+}
+
+@budget(threads = 3)
+func bundleTests() uses /net:rw, /clock:ro, /rand:ro, /proc:exec, /fs:ro, /io/stdout:wo {
+    let names = ["react.production.min.js", "react-dom.production.min.js", "react-paginate@8.3.0.js", "vue.runtime.min.js", "vuejs-paginate@2.1.0.js", "react.json", "vue.json"]
+    let hashes = ["d949f1c3687aedadcedac85261865f29b17cd273997e7f6b2bfc53b2f9d4c4dd", "35f4f974f4b2bcd44da73963347f8952e341f83909e4498227d4e26b98f66f0d", "00a966c0563f5a91c046c622e5accab3e80d0bc319ae7bff7e2ade27bd8b1291", "c403020f02111ef6dde6088c72e4baf584adb5b408a562bef1413e1f53e0b899", "21674287d3ebe9c47528fa8e3d4bb4ebe0596101528bbb264a05983e8f3b2004"]
+    for i in 0..names.len {
+        let read = files.ReadFileAll(names[i], vendor[i][..])
+        assert(read.err == 0 && read.val > 0 && read.val < vendor[i].len)
+        sizes[i] = read.val
+        if i < hashes.len {
+            var digest: [32]u8
+            var encoded: [64]u8
+            assert(crypto.Sha256Into(vendor[i][..read.val], digest[..]))
+            assert(hex.Encode(digest[..], encoded[..]).err == 0 && encoded[..].as_str() == hashes[i])
+        }
+    }
+    bundleBrowser(false)
+    bundleBrowser(true)
+}

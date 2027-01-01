@@ -1,0 +1,104 @@
+pkg meo.engine
+
+import std.text
+
+test "lazy functions own source bytes and compile only on first use" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    var data: [8192]u8
+    let end = text.Put(data[..], 0, b"function later(v){var f=function(){return arguments[0]+1};return f(v)} function bad(){var x=;} ")
+    for i in end..data.len {
+        data[i] = 32
+    }
+    assert(runClassic(&mut st, &mut doc, data[..]))
+    for i in 0..end {
+        data[i] = 0
+    }
+    let before = st.vm.compiled
+    assert(runClassic(&mut st, &mut doc, b"console.log(later(4))"))
+    assert(st.vm.compiled > before + 6 && st.console_buf[..st.console_len].as_str() == "5\n")
+    assert(!runClassic(&mut st, &mut doc, b"bad()"))
+    assert(st.vm.code[0].op == 0 && st.vm.code[0].next == 0)
+    assert(runClassic(&mut st, &mut doc, b"console.log(later(7))"))
+    assert(st.console_buf[..st.console_len].as_str() == "5\n8\n")
+}
+
+test "package factories support inheritance, accessors, nested constructors and bound callbacks" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let code = """
+    (function(root,f){root.pkg=f()})(this,function(){
+      function Store(n){this.raw=n}
+      Object.defineProperty(Store.prototype,"count",{get:function(){return this.raw},set:function(v){this.raw=v}});
+      Store.prototype.add=function(n){this.count+=n;return this.count};
+      return {Store:Store}
+    });
+    var s=new pkg.Store(1), next=s.add.bind(s,2);
+    console.log(s instanceof pkg.Store,next(),next(),s.count);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "true 3 5 5\n")
+}
+
+test "batched updates can empty a queue and insert new items" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    let code = """
+    var q=[1,4];
+    q.splice(1,0,2,3);
+    var removed=q.splice(-2,1);
+    console.log(q.join("-"),removed[0]);
+    q.length=0;
+    q.push.apply(q,[8,9]);
+    console.log(q.length,q.join("-"),typeof q[2]);
+    var sample=Object.freeze({a:1});
+    console.log(Object.isFrozen(sample),Object.isExtensible(sample));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    assert(st.console_buf[..st.console_len].as_str() == "1-2-4 3\n2 8-9 undefined\ntrue false\n")
+}
+
+test "collection preserves cyclic graphs, closures, map keys and DOM properties across turns" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<button id='next'>go</button>")
+    let code = """
+    (function(){
+      var button=document.getElementById("next"), key={}, cache=new Map();
+      key.self=key;
+      button._store=key;
+      cache.set(key,0);
+      button.addEventListener("click",function(){
+        for(var i=0;i<800;i++){var scratch={value:i}}
+        var k=button._store.self;
+        cache.set(k,cache.get(k)+1);
+        button.textContent="Page "+cache.get(k);
+      })
+    })();
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let target = FindById(&doc, b"next")
+    // Retain an escaping value each turn to exercise the tracing path.
+    for i in 0..12 {
+        assert(Dispatch(&mut st, &mut doc, target, true))
+        assert(runClassic(&mut st, &mut doc, b"for(var n=0;n<400;n++){var temp={x:n}}"))
+    }
+    var buf: [32]u8
+    let n = CollectText(&doc, target, buf[..], 0)
+    assert(buf[..n].as_str() == "Page 12" && st.vm.allocated < 5000)
+}
+
+test "detached components mount in order and cannot introduce DOM cycles" {
+    var st: ScriptState
+    var doc: Document
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<body><p id='end'>last</p></body>")
+    assert(runClassic(&mut st, &mut doc, b"var a=document.createElement('section'),b=document.createElement('span');a.appendChild(b);b.appendChild(document.createTextNode('first'));"))
+    assert(!runClassic(&mut st, &mut doc, b"b.appendChild(a)"))
+    assert(runClassic(&mut st, &mut doc, b"document.body.insertBefore(a,document.getElementById('end'));console.log(document.body.textContent)"))
+    assert(st.console_buf[..st.console_len].as_str() == "firstlast\n")
+}

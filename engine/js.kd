@@ -28,16 +28,24 @@ const (
     JRegex: u8 = 17
     JDataset: u8 = 18
     JStorage: u8 = 19
+    JBound: u8 = 24
+    JFraction: u8 = 23
+    JSet: u8 = 21
+    JMap: u8 = 22
+    JNavigator: u8 = 20
     JBad: u8 = 255
 )
 
 struct Value {
     kind: u8,
+    globalMatch: bool,
     n: i32,
     size: usize,
 }
 
 struct Syntax {
+    usesArguments: bool,
+    arrow: bool,
     op: u8,
     exportKind: u8,
     token: Value,
@@ -48,6 +56,9 @@ struct Syntax {
 }
 
 struct Member {
+    hidden: bool,
+    getter: Value,
+    setter: Value,
     key: Value,
     value: Value,
     prev: usize,
@@ -60,6 +71,13 @@ struct JsObject {
     parent: usize,
     length: usize,
     dense: bool,
+    sealed: bool,
+    frozen: bool,
+    closed: bool,
+    bound: Value,
+    constructorScope: usize,
+    proto: usize,
+    code: usize,
 }
 
 struct Listener {
@@ -72,20 +90,25 @@ struct Runtime {
     bindings: [256]Directive,
     bindingCount: usize,
     stores: [2]protocol.WebMap,
-    arena: [262144]u8,
+    breakLabel: Value,
+    continuing: bool,
+    breaking: bool,
+    seed: u32,
+    arena: [655360]u8,
     used: usize,
-    code: [8192]Syntax,
+    code: [28672]Syntax,
     compiled: usize,
-    props: [8192]Member,
+    props: [20480]Member,
     members: usize,
-    objects: [2048]JsObject,
+    objects: [6144]JsObject,
     allocated: usize,
     scopes: [9]usize,
     savedObjects: usize,
     savedMembers: usize,
     savedBytes: usize,
     inTurn: bool,
-    listeners: [128]Listener,
+    expandos: [4096]usize,
+    listeners: [384]Listener,
     listenerCount: usize,
     inlineCode: [8192]usize,
     origin: Value,
@@ -114,6 +137,7 @@ func initRuntime(vm: &mut Runtime) {
     for i in 0..2 {
         vm.stores[i] = protocol.WebMap.{  }
     }
+    vm.seed = 0x712acd83u32
     vm.used = 0
     vm.compiled = 0
     vm.members = 0
@@ -124,6 +148,9 @@ func initRuntime(vm: &mut Runtime) {
     vm.allocated = 1
     vm.objects[1] = JsObject.{  }
     vm.listenerCount = 0
+    for i in 0..vm.expandos.len {
+        vm.expandos[i] = 0
+    }
     vm.origin = Value.{  }
     vm.signaling = false
     vm.prevented = false
@@ -136,6 +163,10 @@ func initRuntime(vm: &mut Runtime) {
     vm.jobOrder = 0
     vm.partner = JsJob.{  }
     vm.waiting = JsJob.{  }
+    vm.result = Value.{  }
+    vm.breakLabel = Value.{  }
+    vm.continuing = false
+    vm.breaking = false
     vm.ready = false
     vm.bindingCount = 0
     vm.paused = false
@@ -274,6 +305,21 @@ func findMember(vm: &Runtime, obj: usize, key: Value) -> usize {
     return 0
 }
 
+func inheritedSlot(vm: &Runtime, obj: usize, key: Value) -> usize {
+    var current = obj
+    for i in 0..32 {
+        if current == 0 {
+            break
+        }
+        let slot = findMember(vm, current, key)
+        if slot != 0 {
+            return slot
+        }
+        current = vm.objects[current].proto
+    }
+    return 0
+}
+
 func readMember(vm: &Runtime, obj: usize, key: Value) -> Value {
     let i = findMember(vm, obj, key)
     let alias = vm.props[i].imported
@@ -290,7 +336,7 @@ func putMember(vm: &mut Runtime, obj: usize, key: Value, value: Value) {
         return
     }
     var i = findMember(vm, obj, key)
-    if vm.props[i].imported != 0 {
+    if vm.objects[obj].frozen || (i == 0 && vm.objects[obj].closed) || vm.props[i].imported != 0 {
         vm.failed = true
         return
     }
@@ -346,7 +392,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"document") {
         return element(0)
     }
-    if text.Equal(name, b"window") || text.Equal(name, b"globalThis") {
+    if text.Equal(name, b"self") || text.Equal(name, b"this") || text.Equal(name, b"window") || text.Equal(name, b"globalThis") {
         return Value.{ kind: JObject, n: 1 }
     }
     if text.Equal(name, b"true") || text.Equal(name, b"false") {
@@ -364,7 +410,10 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"sessionStorage") {
         return Value.{ kind: JStorage, n: 1 }
     }
-    let globals = ["console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "requestAnimationFrame", "URL", "Array", "location", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener"]
+    if text.Equal(name, b"navigator") {
+        return Value.{ kind: JNavigator }
+    }
+    let globals = ["Boolean", "Function", "Symbol", "Object", "Date", "Math", "RegExp", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "requestAnimationFrame", "URL", "Array", "location", "parseInt", "parseFloat", "isNaN", "String", "Number", "addEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

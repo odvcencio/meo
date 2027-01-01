@@ -90,7 +90,14 @@ func sequenceLength(vm: &Runtime, obj: Value) -> usize {
     return 0
 }
 
-func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
+func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> Value {
+    let vm = &mut st.vm
+    if obj.kind == JNavigator && jsText(vm, key).as_str() == "userAgent" {
+        return jsString(vm, b"Meo/1.0")
+    }
+    if obj.kind == JRegex && jsText(vm, key).as_str() == "source" {
+        return Value.{ kind: JString, n: obj.n, size: obj.size }
+    }
     if obj.kind == JStorage {
         if jsText(vm, key).as_str() == "length" {
             return num(vm.stores[obj.n as usize].count as i32)
@@ -103,12 +110,39 @@ func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
     }
     if obj.kind == JObject && obj.n == 1 && key.kind == JString {
         let name = rawValue(vm, key).as_str()
-        if name == "localStorage" || name == "sessionStorage" {
+        if name == "navigator" || name == "document" || name == "localStorage" || name == "sessionStorage" {
             return jsName(vm, 1, key)
         }
     }
-    if obj.kind == JObject || (obj.kind == JArray && key.kind == JNumber) {
-        return readMember(vm, obj.n as usize, key)
+    if objectLike(obj) {
+        let slot = inheritedSlot(vm, obj.n as usize, key)
+        if slot != 0 {
+            let getter = vm.props[slot].getter
+            if getter.kind == JFunction {
+                var empty: [0]Value
+                return invokeJs(st, doc, getter, empty[..], obj)
+            }
+            let alias = vm.props[slot].imported
+            return if alias == 0 {
+                vm.props[slot].value
+            } else {
+                vm.props[alias].value
+            }
+        }
+        if obj.kind == JFunction && jsText(vm, key).as_str() == "prototype" {
+            let proto = allocObject(vm, JObject, 0)
+            let name = jsString(vm, b"constructor")
+            putMember(vm, proto.n as usize, name, obj)
+            let slot = findMember(vm, proto.n as usize, name)
+            if slot != 0 {
+                vm.props[slot].hidden = true
+            }
+            putMember(vm, obj.n as usize, key, proto)
+            return proto
+        }
+        if obj.kind != JArray {
+            return Value.{  }
+        }
     }
     if obj.kind == JString && key.kind == JNumber {
         if key.n < 0 || key.n as usize >= obj.size {
@@ -121,6 +155,15 @@ func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
         return domGet(vm, doc, obj, name)
     }
     if obj.kind == JEvent {
+        if name == "preventDefault" || name == "stopPropagation" {
+            return makeNative(vm, name.bytes())
+        }
+        if name == "button" {
+            return num(0)
+        }
+        if name == "bubbles" || name == "cancelable" {
+            return boolean(true)
+        }
         if obj.n == 4 && name == "detail" {
             return Value.{ kind: JObject, n: obj.size as i32 }
         }
@@ -137,6 +180,9 @@ func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
             let names = ["input", "click", "submit", "DOMContentLoaded", "kdb:signal"]
             return jsString(vm, names[obj.n as usize].bytes())
         }
+    }
+    if obj.kind == JArray && name == "push" {
+        return makeNative(vm, b"push")
     }
     if name == "length" && (obj.kind == JString || obj.kind == JArray) {
         return num(sequenceLength(vm, obj) as i32)
@@ -171,6 +217,13 @@ func jsGet(vm: &mut Runtime, doc: &Document, obj: Value, key: Value) -> Value {
 
 func stringCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Value {
     let s = rawValue(vm, obj)
+    if method == "concat" {
+        var result = obj
+        for i in 0..args.len {
+            result = joinStrings(vm, result, args[i])
+        }
+        return result
+    }
     if method == "trim" {
         return jsString(vm, text.TrimAscii(s))
     }
@@ -191,7 +244,30 @@ func stringCall(vm: &mut Runtime, obj: Value, method: str, args: []Value) -> Val
     if args.len == 0 {
         return jsFail(vm)
     }
+    if method == "charAt" || method == "charCodeAt" {
+        let n = args[0].n as usize
+        if method == "charAt" {
+            return if n >= s.len {
+                jsString(vm, b"")
+            } else {
+                Value.{ kind: JString, n: obj.n + n as i32, size: 1 }
+            }
+        }
+        return if n < s.len {
+            num(s[n] as i32)
+        } else {
+            Value.{  }
+        }
+    }
     let part = jsText(vm, args[0])
+    if method == "indexOf" {
+        let found = text.Find(s, part)
+        return num(if found.is_some() {
+            found.val as i32
+        } else {
+            -1i32
+        })
+    }
     if method == "includes" {
         return boolean(text.Find(s, part).is_some())
     }
@@ -258,6 +334,121 @@ func arrayCall(st: &mut ScriptState, doc: &mut Document, arr: Value, method: str
     let vm = &mut st.vm
     let count = sequenceLength(vm, arr)
     let obj = arr.n as usize
+    if vm.objects[obj].frozen && (method == "splice" || method == "pop" || method == "sort" || method == "unshift" || method == "push") {
+        return jsFail(vm)
+    }
+    if method == "sort" && args.len == 1 && args[0].kind == JFunction {
+        for i in 1..count {
+            let item = readMember(vm, obj, num(i as i32))
+            var j = i
+            while j > 0 && !vm.failed {
+                let prev = readMember(vm, obj, num((j - 1) as i32))
+                let pair = [prev, item]
+                let cmp = invokeJs(st, doc, args[0], pair[..], Value.{  })
+                if cmp.n <= 0 {
+                    break
+                }
+                putMember(vm, obj, num(j as i32), prev)
+                j -= 1
+            }
+            putMember(vm, obj, num(j as i32), item)
+        }
+        return arr
+    }
+    if method == "splice" && args.len > 0 {
+        if args[0].kind != JNumber || (args.len > 1 && args[1].kind != JNumber) {
+            return jsFail(vm)
+        }
+        var at = args[0].n
+        if at < 0 {
+            at += count as i32
+        }
+        let start = if at < 0 {
+            0usize
+        } else if at as usize > count {
+            count
+        } else {
+            at as usize
+        }
+        var remove = count - start
+        if args.len > 1 && args[1].n < remove as i32 {
+            remove = if args[1].n < 0 {
+                0usize
+            } else {
+                args[1].n as usize
+            }
+        }
+        let add = if args.len > 2 {
+            args.len - 2
+        } else {
+            0usize
+        }
+        let size = count - remove + add
+        if size > 2048 {
+            return jsFail(vm)
+        }
+        let removed = allocObject(vm, JArray, 0)
+        for i in 0..remove {
+            let value = readMember(vm, obj, num((start + i) as i32))
+            jsPush(vm, removed, value)
+        }
+        vm.objects[obj].dense = false
+        let tail = count - start - remove
+        for i in 0..tail {
+            let j = if add > remove {
+                tail - 1 - i
+            } else {
+                i
+            }
+            let item = readMember(vm, obj, num((start + remove + j) as i32))
+            putMember(vm, obj, num((start + add + j) as i32), item)
+        }
+        for i in 0..add {
+            putMember(vm, obj, num((start + i) as i32), args[2 + i])
+        }
+        for i in size..count {
+            let slot = findMember(vm, obj, num(i as i32))
+            if slot != 0 {
+                vm.props[slot].key = Value.{ kind: JBad }
+            }
+        }
+        vm.objects[obj].length = size
+        return removed
+    }
+    if method == "pop" {
+        if count == 0 {
+            return Value.{  }
+        }
+        let key = num((count - 1) as i32)
+        let item = readMember(vm, obj, key)
+        putMember(vm, obj, key, Value.{  })
+        vm.objects[obj].dense = false
+        vm.objects[obj].length -= 1
+        return item
+    }
+    if method == "concat" || method == "slice" {
+        let list = allocObject(vm, JArray, 0)
+        for i in 0..count {
+            let value = readMember(vm, obj, num(i as i32))
+            if method == "slice" && ((args.len > 0 && (i as i32) < args[0].n) || (args.len > 1 && (i as i32) >= args[1].n)) {
+                continue
+            }
+            jsPush(vm, list, value)
+        }
+        if method == "concat" {
+            for i in 0..args.len {
+                if args[i].kind == JArray {
+                    for j in 0..sequenceLength(vm, args[i]) {
+                        let val = readMember(vm, args[i].n as usize, num(j as i32))
+                        jsPush(vm, list, val)
+                    }
+                } else {
+                    jsPush(vm, list, args[i])
+                }
+            }
+        }
+        return list
+    }
     if method == "join" {
         let sep = if args.len == 0 {
             b","
@@ -278,10 +469,16 @@ func arrayCall(st: &mut ScriptState, doc: &mut Document, arr: Value, method: str
         }
         return jsString(vm, data[..n])
     }
+    if method == "push" {
+        for i in 0..args.len {
+            jsPush(vm, arr, args[i])
+        }
+        return num(sequenceLength(vm, arr) as i32)
+    }
     if args.len == 0 {
         return jsFail(vm)
     }
-    if method == "push" || method == "unshift" {
+    if method == "unshift" {
         jsPush(vm, arr, args[0])
         if method == "unshift" && !vm.failed {
             var i = count
@@ -293,18 +490,6 @@ func arrayCall(st: &mut ScriptState, doc: &mut Document, arr: Value, method: str
             putMember(vm, obj, num(0), args[0])
         }
         return num((count + 1) as i32)
-    }
-    if method == "splice" && args.len == 2 && args[1].n == 1 && args[0].n >= 0 && args[0].n as usize < count {
-        let removed = allocObject(vm, JArray, 0)
-        jsPush(vm, removed, readMember(vm, obj, args[0]))
-        for i in args[0].n as usize..count - 1 {
-            let v = readMember(vm, obj, num((i + 1) as i32))
-            putMember(vm, obj, num(i as i32), v)
-        }
-        putMember(vm, obj, num((count - 1) as i32), Value.{  })
-        vm.objects[obj].dense = false
-        vm.objects[obj].length -= 1
-        return removed
     }
     if method == "indexOf" || method == "includes" {
         for i in 0..count {

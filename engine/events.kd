@@ -124,6 +124,7 @@ func listen(st: &mut ScriptState, s: &mut Scanner, target: i32) -> bool {
 func Dispatch(st: &mut ScriptState, doc: &mut Document, node: i32, click: bool) -> bool {
     st.steps = 0
     st.aborted = false
+    collectFrames(&mut st.vm)
     let delivered = fireEvent(st, doc, node, if click {
         "click"
     } else {

@@ -1,0 +1,339 @@
+pkg meo.engine
+
+import std.text
+
+func sequenceExpr(vm: &mut Runtime, p: &mut JsParser) -> usize {
+    let first = parseJsExpr(vm, p, 1)
+    return sequenceTail(vm, p, first)
+}
+
+func sequenceTail(vm: &mut Runtime, p: &mut JsParser, first: usize) -> usize {
+    var last = first
+    while !p.bad && acceptToken(p, ",") {
+        let next = parseJsExpr(vm, p, 1)
+        if last != 0 {
+            vm.code[last].next = next
+        }
+        last = next
+    }
+    if first == last {
+        return first
+    }
+    return syntax(vm, p, Sequence, Value.{  }, first, 0, 0)
+}
+
+func regexEnd(p: &mut JsParser) -> usize {
+    var group = false
+    while p.pos < p.src.len {
+        let ch = p.src[p.pos]
+        p.pos += 1
+        if ch == 92 && p.pos < p.src.len {
+            p.pos += 1
+        } else if ch == 91 {
+            group = true
+        } else if ch == 93 {
+            group = false
+        } else if ch == 47 && !group {
+            let end = p.pos - 1
+            while p.pos < p.src.len && nameByte(p.src[p.pos]) {
+                p.pos += 1
+            }
+            return end
+        } else if ch == 10 || ch == 13 {
+            break
+        }
+    }
+    p.bad = true
+    return 0
+}
+
+// Package code can contain hundreds of functions that never run. Retain
+// a single owned source and lazily compile bodies at their first call.
+func skipBody(p: &mut JsParser) -> usize {
+    var braces = 1usize
+    var prefix = true
+    lex(p)
+    while p.token.len > 0 && !p.bad {
+        let s = p.token.as_str()
+        if s == "{" {
+            braces += 1
+        }
+        if s == "}" {
+            braces -= 1
+            if braces == 0 {
+                let end = p.start
+                lex(p)
+                return end
+            }
+        }
+        if s == "/" && prefix {
+            let _end = regexEnd(p)
+            prefix = false
+        } else if s == "`" {
+            while p.pos < p.src.len {
+                let c = p.src[p.pos]
+                p.pos += 1
+                if c == 96 {
+                    break
+                }
+                if c == 92 && p.pos < p.src.len {
+                    p.pos += 1
+                }
+            }
+            prefix = false
+        } else {
+            prefix = s == "(" || s == "{" || s == "[" || s == "=" || s == "," || s == ":" || s == ";" || s == "return" || s == "!" || s == "?" || s == "&&" || s == "||" || s == "=>" || s == "case"
+        }
+        lex(p)
+    }
+    p.bad = true
+    return 0
+}
+
+func compileBody(vm: &mut Runtime, index: usize) -> bool {
+    let node = vm.code[index]
+    if node.c == 0 {
+        return true
+    }
+    let oldBytes = vm.used
+    let oldCode = vm.compiled
+    var p = JsParser.{ src: rawValue(vm, node.token), base: node.token.n as usize + 1 }
+    lex(&mut p)
+    let root = parseStatements(vm, &mut p)
+    if p.bad || p.token.len != 0 || vm.failed {
+        vm.compiled = oldCode
+        vm.used = oldBytes
+        vm.failed = true
+        return false
+    }
+    vm.keep = true
+    vm.code[index].b = root
+    vm.code[index].c = 0
+    return true
+}
+
+func objectLike(v: Value) -> bool {
+    return v.kind == JObject || v.kind == JFunction || v.kind == JArray
+}
+
+func property(vm: &mut Runtime, obj: Value, name: []u8) -> Value {
+    let key = jsString(vm, name)
+    return readMember(vm, obj.n as usize, key)
+}
+
+func objectKeys(vm: &mut Runtime, v: Value) -> Value {
+    let keys = allocObject(vm, JArray, 0)
+    if objectLike(v) {
+        var cursor = vm.objects[v.n as usize].head
+        var stack: [2048]Value
+        var n: usize
+        while cursor != 0 {
+            if n == stack.len {
+                return jsFail(vm)
+            }
+            if vm.props[cursor].hidden || vm.props[cursor].key.kind == JBad {
+                cursor = vm.props[cursor].prev
+                continue
+            }
+            stack[n] = vm.props[cursor].key
+            n += 1
+            cursor = vm.props[cursor].prev
+        }
+        while n > 0 && !vm.failed {
+            n -= 1
+            jsPush(vm, keys, stack[n])
+        }
+    }
+    return keys
+}
+
+func makeNative(vm: &mut Runtime, name: []u8) -> Value {
+    var f = jsString(vm, name)
+    if !vm.failed {
+        f.kind = JNative
+    }
+    return f
+}
+
+func builtinObject(vm: &mut Runtime, method: str, args: []Value) -> Value {
+    let target = if args.len == 0 {
+        Value.{  }
+    } else {
+        args[0]
+    }
+    if method == "setPrototypeOf" && args.len == 2 && objectLike(target) {
+        if !objectLike(args[1]) && args[1].kind != JNull {
+            return jsFail(vm)
+        }
+        let proto = args[1].n as usize
+        var current = proto
+        for i in 0..32 {
+            if current == 0 {
+                if vm.objects[target.n as usize].closed {
+                    return jsFail(vm)
+                }
+                if vm.inTurn {
+                    vm.keep = true
+                }
+                vm.objects[target.n as usize].proto = proto
+                return target
+            }
+            if current == target.n as usize {
+                break
+            }
+            current = vm.objects[current].proto
+        }
+        return jsFail(vm)
+    }
+    if method == "getPrototypeOf" && objectLike(target) {
+        let parent = vm.objects[target.n as usize].proto
+        if parent == 0 {
+            return Value.{ kind: JNull }
+        }
+        if vm.objects[parent].code != 0 {
+            return Value.{ kind: JFunction, n: parent as i32, size: vm.objects[parent].constructorScope }
+        }
+        return Value.{ kind: JObject, n: parent as i32 }
+    }
+    if method == "isExtensible" {
+        return boolean(objectLike(target) && !vm.objects[target.n as usize].closed)
+    }
+    if method == "isFrozen" {
+        return boolean(!objectLike(target) || vm.objects[target.n as usize].frozen)
+    }
+    if method == "isSealed" {
+        return boolean(!objectLike(target) || vm.objects[target.n as usize].sealed)
+    }
+    if method == "freeze" || method == "seal" || method == "preventExtensions" {
+        if objectLike(target) {
+            let obj = &mut vm.objects[target.n as usize]
+            obj.closed = true
+            if method != "preventExtensions" {
+                obj.sealed = true
+            }
+            if method == "freeze" {
+                obj.frozen = true
+            }
+        }
+        return target
+    }
+    if method == "create" || method == "Object" {
+        let obj = allocObject(vm, JObject, 0)
+        if objectLike(target) && !vm.failed {
+            vm.objects[obj.n as usize].proto = target.n as usize
+        }
+        if args.len == 2 && args[1].kind == JObject {
+            var cur = vm.objects[args[1].n as usize].head
+            while cur > 0 && !vm.failed {
+                let pair = vm.props[cur]
+                let desc = [obj, pair.key, pair.value]
+                let _added = builtinObject(vm, "defineProperty", desc[..])
+                cur = pair.prev
+            }
+        }
+        return obj
+    }
+    if method == "getOwnPropertyNames" || method == "keys" {
+        return objectKeys(vm, target)
+    }
+    if method == "isArray" {
+        return boolean(target.kind == JArray)
+    }
+    if method == "assign" && objectLike(target) {
+        for i in 1..args.len {
+            if !objectLike(args[i]) {
+                continue
+            }
+            var cur = vm.objects[args[i].n as usize].head
+            while cur > 0 && !vm.failed {
+                let pair = vm.props[cur]
+                if !pair.hidden && pair.key.kind != JBad {
+                    putMember(vm, target.n as usize, pair.key, pair.value)
+                }
+                cur = pair.prev
+            }
+        }
+        return target
+    }
+    if method == "getOwnPropertyDescriptor" && args.len >= 2 && objectLike(target) {
+        let slot = findMember(vm, target.n as usize, args[1])
+        if slot == 0 {
+            return Value.{  }
+        }
+        let pair = vm.props[slot]
+        let desc = allocObject(vm, JObject, 0)
+        let names = ["get", "set", "value", "configurable", "enumerable"]
+        let values = [pair.getter, pair.setter, pair.value, boolean(!vm.objects[target.n as usize].sealed), boolean(!pair.hidden)]
+        for i in 0..names.len {
+            let key = jsString(vm, names[i].bytes())
+            putMember(vm, desc.n as usize, key, values[i])
+        }
+        return desc
+    }
+    if method == "defineProperty" && args.len >= 3 && objectLike(target) && objectLike(args[2]) {
+        let field = jsString(vm, b"value")
+        let val = if findMember(vm, args[2].n as usize, field) == 0 {
+            readMember(vm, target.n as usize, args[1])
+        } else {
+            readMember(vm, args[2].n as usize, field)
+        }
+        putMember(vm, target.n as usize, args[1], val)
+        let slot = findMember(vm, target.n as usize, args[1])
+        if slot != 0 {
+            let get = property(vm, args[2], b"get")
+            let set = property(vm, args[2], b"set")
+            let enumerable = property(vm, args[2], b"enumerable")
+            if vm.inTurn {
+                vm.keep = true
+            }
+            vm.props[slot].hidden = !truth(enumerable)
+            vm.props[slot].getter = get
+            vm.props[slot].setter = set
+        }
+        return target
+    }
+    if method == "Array" {
+        let list = allocObject(vm, JArray, 0)
+        if args.len == 1 && target.kind == JNumber {
+            if target.n < 0 || target.n > 2048 {
+                return jsFail(vm)
+            }
+            for i in 0..target.n as usize {
+                jsPush(vm, list, Value.{  })
+            }
+        } else {
+            for i in 0..args.len {
+                jsPush(vm, list, args[i])
+            }
+        }
+        return list
+    }
+    return jsFail(vm)
+}
+
+// A var in an untaken branch still shadows an enclosing variable.
+func hoistNames(vm: &mut Runtime, scope: usize, head: usize, depth: usize) {
+    if depth > 64 {
+        vm.failed = true
+        return
+    }
+    var i = head
+    while i > 0 && !vm.failed {
+        let node = vm.code[i]
+        if node.op == Declare && findMember(vm, scope, node.token) == 0 {
+            putMember(vm, scope, node.token, Value.{  })
+        } else if node.op == Block {
+            hoistNames(vm, scope, node.a, depth + 1)
+        } else if node.op == Branch || node.op == Loop || node.op == Iterate || node.op == Enumerate || node.op == SwitchStmt {
+            hoistNames(vm, scope, node.b, depth + 1)
+            if node.op == Branch {
+                hoistNames(vm, scope, node.c, depth + 1)
+            }
+        } else if node.op == TryBlock {
+            hoistNames(vm, scope, node.a, depth + 1)
+            hoistNames(vm, scope, node.b, depth + 1)
+            hoistNames(vm, scope, node.c, depth + 1)
+        }
+        i = node.next
+    }
+}

@@ -12,7 +12,7 @@ const (
     MAX_DOM_DEPTH: usize = 128
     MAX_DISPLAY_CMDS: usize = 8192
     MAX_AX_NODES: usize = 1024
-    MAX_SCRIPT_STEPS: usize = 50000
+    MAX_SCRIPT_STEPS: usize = 150000
     MAX_BODY_BYTES: usize = 1048576
     MAX_REDIRECTS: usize = 5
     OP_LOAD_DOC: u8 = 1u8

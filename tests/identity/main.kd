@@ -67,6 +67,11 @@ func site(index: usize) uses /net:rw, /clock:ro, /rand:ro {
     let n = tls.Read(&mut connection, fd.val, request[..])
     assert(n.err == 0 && n.val > 0)
     var reply: [17408]u8
+    if index >= 20 {
+        bundleResponse(fd.val, request[..n.val], index - 20)
+        tls.Close(&mut connection, fd.val)
+        return
+    }
     let size = response(index, request[..n.val], reply[..])
     assert(tls.Write(&mut connection, fd.val, reply[..size]).err == 0)
     tls.Close(&mut connection, fd.val)
@@ -318,6 +323,10 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /fs:rw, /proc:exec, /io/st
     let profile = format(profileName[..], "profile-{}.meo", id) ?? ""
     profileSize = profile.len
     defer fs.unlink(profile)
+    if beside && os.argc() == 3 && os.argv(2) == "--bundles" {
+        bundleTests()
+        return 0
+    }
     browser(Trip)
     browser(Departures)
     browser(PostDenied)

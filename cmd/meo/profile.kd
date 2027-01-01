@@ -116,6 +116,10 @@ func stored(url: []u8, tab: u32) -> []u8 {
 // Derive the namespace from the final URL held by the supervisor. The
 // renderer can update values, never the tab, origin or file name.
 func pullStorage(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:exec {
+    return importStorage(origin, url, false)
+}
+
+func importStorage(origin: &mut cell.CellHandle, url: []u8, inherited: bool) -> bool uses /proc:exec {
     if desk.tabs[desk.active].offline {
         return true
     }
@@ -125,7 +129,11 @@ func pullStorage(origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:exe
         return true
     }
     var buf: [2 * protocol.STORE_BYTES + 8]u8
-    let reply = ipcCall(origin, protocol.OP_STORAGE, 0, b"", buf[..])
+    let reply = ipcCall(origin, protocol.OP_STORAGE, if inherited {
+        2u8
+    } else {
+        0u8
+    }, b"", buf[..])
     if reply.is_none() {
         return false
     }

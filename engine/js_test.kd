@@ -136,7 +136,10 @@ test "GET search preserves form order and excludes credentials and disabled inpu
     assert(out[next] == 0 && out[next + 1..posted].as_str() == "s=d&q=A%2BB%20%26%20C")
     assert(SetAttr(&mut doc, 1, b"action", b"https://other.example.com/"))
     assert(Submit(&mut st, &mut doc, q, true, base, out[..]) == 0)
-    assert(SubmitInput(&mut st, &mut doc, q, true, true, base, out[..]) == 1 && out[0] == 0)
+    let cross = SubmitInput(&mut st, &mut doc, q, true, true, base, out[..])
+    let dest = protocol.ReadField(out[..cross], 1, &mut next)
+    assert(cross > 0 && out[0] == protocol.PAGE_POST && dest.is_some() && dest.val.as_str() == "https://other.example.com/")
+    assert(out[next] == 0 && out[next + 1..cross].as_str() == "s=d&q=A%2BB%20%26%20C")
 }
 
 test "submit events bubble and cancellation stops default navigation" {

@@ -20,6 +20,7 @@ struct ToolAction {
     ref_id: u32,
     number: u32,
     trial: u32,
+    advance: bool,
     if_tab: ?u32,
     arg_buf: [2048]u8,
     arg_len: usize,
@@ -132,6 +133,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     act.ref_id = 0u32
     act.number = 0u32
     act.trial = 0u32
+    act.advance = false
     act.arg_len = 0
     if !validObject(json_body) {
         *err_out = b"invalid tool request"
@@ -179,13 +181,14 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         act.kind = ACT_TRY
         return MCP_OK
     }
-    if name == "propose_trial" {
+    if name == "propose_trial" || name == "advance_trial" {
         let id = readNumber(args, b"id")
         if id.is_none() || id.val == 0 {
             *err_out = b"expected a positive trial ID"
             return MCP_ERR_BAD_REQ
         }
         act.number = id.val
+        act.advance = name == "advance_trial"
         act.kind = ACT_PROPOSE
         return MCP_OK
     }
@@ -472,6 +475,7 @@ func ToolsListJson() -> []u8 {
 {"tools":[
   {"name":"try_actions","description":"Start a fresh offline trial or append steps to trial_id in --review mode. Use the returned new ID for inspection and subsequent actions. Up to 12 steps total. Enter may follow typing. A final GET or POST stays unsent until native approval.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"steps":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"name":{"enum":["type_text","select_option","click","press_key"]},"ref":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"label":{"type":"string"},"key":{"enum":["Enter"]}},"required":["name"]}}},"required":["steps"]}},
   {"name":"review_status","description":"Compare the retained trial outcomes and read the native review decision.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
+  {"name":"advance_trial","description":"Request native approval to load the staged GET or POST in the trial. The live tab stays unchanged. Wait for any redirect decisions, then use latest_id for the new page.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"propose_trial","description":"Recommend a trial by ID for human approval in the native window. This cannot approve or apply it.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"discard_trials","description":"Clear the current alternatives before asking for review.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
   {"name":"list_tabs","description":"List open tabs. IDs survive closing earlier tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},

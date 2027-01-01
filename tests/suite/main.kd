@@ -186,8 +186,16 @@ func web() -> i32 uses /fs:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
-func reviewJourney() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func reviewJourney(redirects: bool) -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     var args = ["--window", "--headless", "--review", "--desktop-web", "--allow-origin", "www.wikipedia.org", "--allow-origin", "en.wikipedia.org", "--allow-origin", "html.duckduckgo.com", "--allow-origin", "www.sqlite.org", "https://www.wikipedia.org/", "", "", "", ""]
+    var base = 13usize
+    if redirects {
+        args[5] = "forms.test"
+        args[7] = "httpbingo.org"
+        args[9] = "www.sqlite.org"
+        args[10] = "about:meo"
+        base = 11
+    }
     let extra = os.argc() - 2
     if extra > 4 || extra % 2 != 0 {
         return 2
@@ -197,12 +205,16 @@ func reviewJourney() -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
         if i % 2 == 0 && a != "--ca-file" && a != "--dns" {
             return 2
         }
-        args[13 + i] = a
+        args[base + i] = a
     }
-    if !run("journey", args[..13 + extra], b"", "MEO_JOURNEY_OK") {
+    if !run("journey", args[..base + extra], b"", "MEO_JOURNEY_OK") {
         return 1
     }
-    println("MEO_REVIEW_OK")
+    if redirects {
+        println("MEO_REDIRECTS_OK")
+    } else {
+        println("MEO_REVIEW_OK")
+    }
     return 0
 }
 
@@ -414,10 +426,10 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:ro, /proc:exec, /io/stdout:wo, /
         if os.argv(1) == "--web" {
             return web()
         }
-        if os.argv(1) == "--review" {
-            return reviewJourney()
+        if os.argv(1) == "--review" || os.argv(1) == "--redirects" {
+            return reviewJourney(os.argv(1) == "--redirects")
         }
-        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--browse [--dns IPv4] [--ca-file PEM]]")
+        eprintln("usage: e2e [--all|--fonts|--tasks|--agents|--bundles|--hosted|--web|--review|--redirects|--browse [--dns IPv4] [--ca-file PEM]]")
         return 2
     }
     // Windows AppContainer brokers cannot connect to a loopback listener.

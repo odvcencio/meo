@@ -105,6 +105,7 @@ func trialTask(b: &Browser, i: usize) uses /proc:exec, /io/stdout:wo {
         expectDenied(b, "{\"name\":\"propose_trial\",\"arguments\":{\"id\":1}}\n", "unknown trial")
         let typeCall = format(buf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"steps\":[{{\"name\":\"type_text\",\"ref\":\"e{}\",\"text\":\"serde\"}}]}}}}\n", id) ?? ""
         assert(str.contains(ask(b, typeCall), "\"latest_id\":2"))
+        expectDenied(b, "{\"name\":\"advance_trial\",\"arguments\":{\"id\":2}}\n", "staged navigation")
         let lookup = "{\"name\":\"find_elements\",\"arguments\":{\"trial_id\":2,\"role\":\"textbox\",\"name\":\"find crate\"}}\n"
         assert(str.contains(ask(b, lookup), "\"focused\":true"))
         assert(str.contains(ask(b, "{\"name\":\"get_a11y_tree\",\"arguments\":{\"trial_id\":2}}\n"), "Find crate"))

@@ -23,6 +23,17 @@ struct Trial {
     count: usize,
     steps: [12]Step,
     ticks: usize,
+    page: [2048]u8,
+    pageLen: usize,
+    pages: usize,
+    pageStart: usize,
+    posts: usize,
+    redirectedPost: bool,
+    via: [2048]u8,
+    viaLen: usize,
+    redirects: usize,
+    redirect: u16,
+    opaque: bool,
     url: [2048]u8,
     urlLen: usize,
     crossOrigin: bool,
@@ -120,7 +131,7 @@ func AppendSteps(raw: []u8, t: &mut Trial) -> bool {
     }
     let start = t.count
     var prev: u8
-    if start != 0 {
+    if start > t.pageStart {
         prev = t.steps[start - 1].op
     }
     while true {

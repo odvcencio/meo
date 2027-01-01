@@ -172,7 +172,7 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
     } else if encrypted && !handshake(&mut conn, fd, host, config.roots) {
         fail protocol.PolicyErr.BadUrl
     }
-    var req: [4096 + protocol.FORM_BYTES + 1]u8
+    var req: [4096 + protocol.REVIEW_FORM_BYTES]u8
     let rp = protocol.buildRequest(url, &parts, config.resource, config.form, preflight, req[..])
     if rp == 0 {
         fail protocol.PolicyErr.BadUrl
@@ -190,7 +190,7 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
     }
     let raw = if protocol.scriptResource(config.resource) {
         wire[..]
-    } else if config.resource == 0 || config.resource == protocol.PAGE_POST {
+    } else if config.resource == 0 || config.resource == protocol.PAGE_POST || protocol.ReviewedRequest(config.resource) {
         wire[..protocol.DOCUMENT_BYTES + 65536]
     } else {
         wire[..524288]
@@ -278,6 +278,9 @@ func accepts(kind: u8, raw: []u8) -> bool {
         return false
     }
     let status = parseStatusCode(raw[..end.val])
+    if protocol.ReviewedRequest(kind) && protocol.RedirectStatus(status) {
+        return singleLocation(raw[..end.val])
+    }
     let api = kind == protocol.CORS_DATA || kind == protocol.WEB_DATA
     guard status == 200 || (api && ((status >= 200 && status < 300) || (status >= 400 && status <= 599))) else {
         return false
@@ -310,6 +313,8 @@ func accepts(kind: u8, raw: []u8) -> bool {
         protocol.KDB_DATA => patch,
         protocol.KDB_POST => patch,
         protocol.PAGE_POST => protocol.eqAsciiCI(mime, b"text/html"),
+        protocol.REVIEW_POST => protocol.eqAsciiCI(mime, b"text/html"),
+        protocol.REVIEW_GET => protocol.eqAsciiCI(mime, b"text/html"),
         protocol.CORS_DATA => protocol.eqAsciiCI(mime, b"application/json"),
         protocol.JSON_DATA => protocol.eqAsciiCI(mime, b"application/json"),
         _ => false,
@@ -356,7 +361,7 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
     let hdrEnd = hdrEndOpt.val
     let hdrs = resp[0..hdrEnd]
     let status = parseStatusCode(hdrs)
-    if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+    if protocol.RedirectStatus(status) {
         let loc = ExtractHeader(hdrs, b"location")
         if url.len > 0 && loc.is_some() {
             *next_url_len = ResolveRedirect(url, loc.val, next_url_out)
@@ -427,6 +432,10 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
 }
 
 func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8, cert: []u8, mut body_out: []mut u8, resp: &mut FetchResponse) -> void ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+    let reviewed = protocol.ReviewedRequest(config.resource)
+    if reviewed && (cert.len != 0 || policy.allow_local || !start_url.as_str().starts_with("https://")) {
+        fail protocol.PolicyErr.OriginDenied
+    }
     var cur: [2048]u8
     var curLen = text.Put(cur[..], 0, start_url)
     var hops: usize
@@ -436,7 +445,7 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
         var nextLen: usize
         var bodyLen: usize
         let status = FetchHttpOnce(config, policy.allow_local, cur[0..curLen], cert, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen)?
-        if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+        if protocol.RedirectStatus(status) {
             if cert.len > 0 {
                 fail protocol.PolicyErr.OriginDenied
             }
@@ -445,6 +454,15 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
             }
             if protocol.eqAsciiCI(cur[0.._parts.scheme_len], b"https") && (nextLen < 8 || !protocol.eqAsciiCI(nextBuf[..8], b"https://")) {
                 fail protocol.PolicyErr.BadScheme
+            }
+            if reviewed {
+                // One approval authorizes exactly one exchange. Return
+                // Location without resolving DNS or sending a second body.
+                let _allowed = CheckFetchUrl(policy, nextBuf[..nextLen])?
+                resp.status = status
+                resp.final_url_len = text.Put(resp.final_url_buf[..], 0, nextBuf[..nextLen])
+                resp.body_len = 0
+                return
             }
             curLen = text.Put(cur[..], 0, nextBuf[0..nextLen])
             hops += 1

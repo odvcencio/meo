@@ -83,6 +83,9 @@ func reviewClick(b: &mut Browser) -> u8 {
         return STAY
     }
     for i in 0..r.count {
+        if i != r.selected && (r.advancing || r.trials[r.selected].redirect != 0) {
+            continue
+        }
         if over(b, 48, 226 + 118 * i as i32, 338, 104) {
             r.selected = i
             r.confirming = false
@@ -180,10 +183,21 @@ func choice(f: &mut Framebuffer, b: &Browser, i: usize) {
     Label(f, 68, y + 14, 120, 1, true, INK, id.bytes())
     if r.recommended == i {
         rounded(f, 220, y + 11, 148, 24, 8, 0x173633u32)
-        Label(f, 234, y + 15, 132, 6, true, MINT, b"Agent recommends")
+        Label(f, 234, y + 15, 132, 6, true, MINT, if t.redirect != 0 {
+            b"Site redirect"
+        } else {
+            b"Agent recommends"
+        })
     }
-    let first = &t.steps[0]
-    caption(f, 68, y + 45, 296, INK, if first.size != 0 {
+    let first = &t.steps[if t.pageStart < t.count {
+        t.pageStart
+    } else {
+        0usize
+    }
+    ]
+    caption(f, 68, y + 45, 296, INK, if t.pageStart == t.count && t.pages > 0 {
+        t.page[..t.pageLen]
+    } else if first.size != 0 {
         first.value[..first.size]
     } else {
         first.target[..first.length]
@@ -202,7 +216,11 @@ func choice(f: &mut Framebuffer, b: &Browser, i: usize) {
         LILAC
     } else {
         MUTED
-    }, if t.post.size != 0 {
+    }, if t.redirect != 0 && t.post.size != 0 {
+        b"Resend the form"
+    } else if t.post.size != 0 && t.crossOrigin {
+        b"Send to a different origin"
+    } else if t.post.size != 0 {
         b"Review POST submission"
     } else if t.crossOrigin {
         b"Open another site"
@@ -224,7 +242,12 @@ func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
         "multipart/form-data"
     }
     var buf: [128]u8
-    let info = format(buf[..], "POST    /    {}    /    {} bytes", encoding, post.size - 1) ?? ""
+    let method = if t.crossOrigin {
+        "Cross-origin POST"
+    } else {
+        "POST"
+    }
+    let info = format(buf[..], "{}    /    {}    /    {} bytes", method, encoding, post.size - 1) ?? ""
     Label(f, 440, 249, 750, 5, true, AMBER, info.bytes())
     Label(f, 440, 281, 750, 5, false, INK, t.url[..t.urlLen])
     fillRect(f, 440, 316, 748, 1, LINE)
@@ -261,7 +284,13 @@ func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
     }
     if ReadyToApply(&b.review) {
         Label(f, 242, 668, 346, 5, true, AMBER, b"Sending may change data on this site.")
-        reviewButton(f, b, 802, 202, b"Send POST", true)
+        reviewButton(f, b, 802, 202, if t.redirect != 0 {
+            b"Resend POST"
+        } else if b.review.advancing {
+            b"Send in trial"
+        } else {
+            b"Send POST"
+        }, true)
         reviewButton(f, b, 1020, 196, b"Back to steps", false)
     } else {
         reviewButton(f, b, 1020, 196, b"Next fields", true)
@@ -273,15 +302,43 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
     let t = &r.trials[r.selected]
     fillRect(f, 0, TOP, 1264, PAGE_H, BASE)
     let submit = r.confirming && t.post.size != 0
-    Label(f, 48, 126, 1150, 3, true, INK, if submit {
+    var title: [96]u8
+    let redirect = format(title[..], "Review redirect    /    HTTP {}", t.redirect) ?? ""
+    Label(f, 48, 126, 1150, 3, true, INK, if t.redirect != 0 {
+        redirect.bytes()
+    } else if submit && t.crossOrigin {
+        b"Send a form to another origin"
+    } else if submit {
         b"Review form submission"
+    } else if r.advancing {
+        b"Load the next trial page"
+    } else if t.pages > 0 {
+        b"Review the trial page"
     } else if r.confirming {
         b"Confirm your choice"
     } else {
         b"Compare offline trials"
     })
-    Label(f, 49, 170, 1160, 1, false, MUTED, if submit {
+    Label(f, 49, 170, 1160, 1, false, MUTED, if t.redirect != 0 && t.post.size != 0 {
+        b"The site received a POST. This redirect asks to send the same fields again. Stopping cannot undo the first request."
+    } else if t.redirect != 0 && t.redirectedPost {
+        b"The site received a POST. This redirect will send a GET without the form body. Stopping cannot undo the POST."
+    } else if t.redirect != 0 {
+        b"The site requested a new address. Check the destination before contacting it."
+    } else if submit && r.advancing {
+        b"This sends a real POST. The response opens in the trial. Discarding the trial cannot undo the submission."
+    } else if submit && t.crossOrigin {
+        b"Check the recipient and every field. The form will leave the page's origin when you send it."
+    } else if submit && r.approvedPosts > 0 {
+        b"Earlier POSTs cannot be undone. Check the destination and every field before sending this form."
+    } else if submit {
         b"Nothing has been sent. Check the destination and every field before sending once."
+    } else if r.advancing {
+        b"The site will receive a real request. Its response opens in the trial while your live tab stays here."
+    } else if r.approvedPosts > 0 {
+        b"The trial has already sent a POST. Discarding the trial cannot undo the submission."
+    } else if t.pages > 0 && t.urlLen == 0 {
+        b"Apply this page and its storage to the live tab. Mèo will use the loaded page without requesting it again."
     } else if r.confirming {
         b"Check the actions below. You can still go back or discard all trials."
     } else if r.count > 1 && t.shown > 0 {
@@ -289,8 +346,22 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
     } else {
         b"Your live tab is unchanged. Inspect the actions and outcome before continuing."
     })
+    if t.redirect != 0 || t.pages > 0 || t.post.size > 0 {
+        Label(f, 49, 197, 132, 5, true, LILAC, if t.redirect != 0 {
+            b"Redirect from"
+        } else {
+            b"Trial page"
+        })
+        Label(f, 180, 197, 1018, 5, false, INK, if t.redirect != 0 {
+            t.via[..t.viaLen]
+        } else {
+            t.page[..t.pageLen]
+        })
+    }
     for i in 0..r.count {
-        choice(f, b, i)
+        if i == r.selected || (!r.advancing && t.redirect == 0) {
+            choice(f, b, i)
+        }
     }
     rounded(f, 414, 226, 802, 399, 12, PANEL)
     if submit {
@@ -309,12 +380,24 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         format(buf[..], "Trial {}     /     Source tab {}", t.id, r.source) ?? ""
     }
     Label(f, 440, 247, 620, 1, true, LILAC, id.bytes())
-    Label(f, 1060, 248, 138, 5, true, MUTED, b"OFFLINE")
+    var badge: [36]u8
+    let state = if t.pages > 0 || r.advancing {
+        format(badge[..], "PAGE {}", t.pages + 1) ?? ""
+    } else if t.redirect != 0 {
+        "PAUSED"
+    } else {
+        "OFFLINE"
+    }
+    Label(f, 1060, 248, 138, 5, true, MUTED, state.bytes())
     for i in r.firstStep..last {
         let step = &t.steps[i]
         let y = 285 + (i - r.firstStep) as i32 * 54
         let action = format(buf[..], "{}. {}   e{}", i + 1, agent.StepName(step), step.ref) ?? ""
-        Label(f, 440, y, 210, 5, true, INK, action.bytes())
+        Label(f, 440, y, 210, 5, true, if i < t.pageStart {
+            MUTED
+        } else {
+            INK
+        }, action.bytes())
         Label(f, 652, y, 540, 5, false, MUTED, step.target[..step.length])
         if step.op == protocol.OP_ACT_TYPE || step.op == protocol.OP_ACT_SELECT {
             Label(f, 460, y + 22, 700, 5, false, MINT, if step.size == 0 {
@@ -327,7 +410,11 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
     let divider = rowTop(t) - 44
     fillRect(f, 440, divider, 750, 1, LINE)
     if t.urlLen != 0 {
-        Label(f, 440, divider + 17, 740, 5, true, AMBER, if t.post.size != 0 {
+        Label(f, 440, divider + 17, 740, 5, true, AMBER, if t.post.size != 0 && t.crossOrigin {
+            b"Cross-origin POST    /    Check who will receive these fields"
+        } else if t.post.size != 0 && t.redirect != 0 {
+            b"Repeat POST    /    Resending may repeat the action"
+        } else if t.post.size != 0 {
             b"Unsent POST    /    Review the form before sending"
         } else if t.crossOrigin {
             b"Cross-origin GET    /    This destination has a different origin"
@@ -378,12 +465,16 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
     reviewButton(f, b, 48, 172, b"Discard all", false)
     if r.confirming {
         Label(f, 247, 668, 550, 5, false, AMBER, if t.urlLen != 0 {
-            b"The site may redirect and load other resources."
+            b"Page resources can load. Each redirect pauses for review."
         } else {
             b"This replaces the live page and applies its storage changes."
         })
-        reviewButton(f, b, 802, 202, if t.urlLen != 0 {
+        reviewButton(f, b, 802, 202, if r.advancing {
+            b"Load in trial"
+        } else if t.urlLen != 0 {
             b"Open URL"
+        } else if t.pages > 0 {
+            b"Use this page"
         } else {
             b"Apply changes"
         }, true)

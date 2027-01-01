@@ -135,7 +135,7 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
             return inspectContent(act, origin, resp_out, scratch[..])
         }
         let index = trialIndex(act.trial)
-        guard desk.review.enabled && index < desk.review.count && trialCells[index].owned && sourceReady() else {
+        guard desk.review.enabled && index < desk.review.count && desk.review.trials[index].urlLen == 0 && trialCells[index].owned && sourceReady() else {
             return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"unknown or completed trial\"}")
         }
         return inspectContent(act, &mut trialCells[index], resp_out, scratch[..])

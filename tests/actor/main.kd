@@ -6,16 +6,19 @@ import std.cell
 func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
     let offline = ["home", "try-signals", "discard", "rejected", "try-signals", "review", "choose-first", "continue", "confirm", "adopted", "reload", "home", "toggle-lens", "lens-on", "dismiss-lens", "lens-off", "field", "K", "u", "d", "a", "send", "signal", "find", "b", "u", "t", "t", "o", "n", "enter", "match", "escape", "new", "address", "a", "b", "o", "u", "t", ":", "g", "u", "i", "d", "e", "enter", "reader", "wheel", "guide", "save", "saved", "bookmark", "back", "returned", "forward", "reload", "restored", "address", "a", "b", "o", "u", "t", ":", "l", "a", "b", "enter", "mars", "destination", "previous", "preserved", "next", "close", "activity", "finished"]
     let online = ["home", "address", "w", "w", "w", ".", "i", "a", "n", "a", ".", "o", "r", "g", "/", "enter", "iana", "try-link", "continue", "confirm", "approved-link", "toggle-lens", "reader", "root-page", "wheel", "scrolled", "back", "back-home", "new", "address", "n", "e", "w", "s", ".", "y", "c", "o", "m", "b", "i", "n", "a", "t", "o", "r", ".", "c", "o", "m", "/", "enter", "news", "previous", "restored-site", "next", "close", "web-done", "address", "n", "e", "w", "s", ".", "y", "c", "o", "m", "b", "i", "n", "a", "t", "o", "r", ".", "c", "o", "m", "/", "i", "t", "e", "m", "?", "i", "d", "=", "1", "enter", "thread", "try-collapse", "continue", "confirm", "approved-collapse", "reload", "collapse", "live-collapse", "expand", "expanded", "replay-click", "replayed", "collapse", "collapsed", "close", "original-thread", "address", "w", "w", "w", ".", "s", "q", "l", "i", "t", "e", ".", "o", "r", "g", "/", "i", "n", "d", "e", "x", ".", "h", "t", "m", "l", "enter", "sqlite", "open-search", "has-focus", "j", "s", "o", "n", "typed", "close-search", "closed-search", "open-search", "has-focus", "submit-search", "apps-done"]
-    let review = ["try-english", "other-site", "continue", "confirm", "english", "address", "w", "w", "w", ".", "s", "q", "l", "i", "t", "e", ".", "o", "r", "g", "/", "i", "n", "d", "e", "x", ".", "h", "t", "m", "l", "enter", "try-docs", "continue", "last-steps", "continue", "confirm", "docs-result", "address", "h", "t", "m", "l", ".", "d", "u", "c", "k", "d", "u", "c", "k", "g", "o", ".", "c", "o", "m", "/", "h", "t", "m", "l", "/", "enter", "try-search", "continue", "unsent", "escape", "cancelled", "try-search", "continue", "check-search", "confirm", "search-result"]
+    let review = ["try-english", "other-site", "continue", "confirm", "moved", "continue", "confirm", "about-wiki", "next-page", "continue", "confirm", "keep-wiki", "continue", "confirm", "english", "address", "w", "w", "w", ".", "s", "q", "l", "i", "t", "e", ".", "o", "r", "g", "/", "i", "n", "d", "e", "x", ".", "h", "t", "m", "l", "enter", "try-docs", "continue", "last-steps", "continue", "confirm", "docs-result", "address", "h", "t", "m", "l", ".", "d", "u", "c", "k", "d", "u", "c", "k", "g", "o", ".", "c", "o", "m", "/", "h", "t", "m", "l", "/", "enter", "try-search", "continue", "unsent", "escape", "cancelled", "try-search", "continue", "check-search", "confirm", "search-result"]
+    let redirects = ["form-page", "try-remote", "continue", "cross-fields", "escape", "no-send", "try-remote", "continue", "confirm", "verify-remote", "continue", "confirm", "remote-results", "form-page", "try-redirect", "continue", "confirm", "redirected", "continue", "resend", "confirm", "body-dropped", "continue", "confirm", "after-redirect"]
     // The initial sequence byte selects the journey. The cell receives
     // no site data, credentials, network settings or agent responses.
     var ack: [1]u8
     let first = cell.ReadFrameStdio(ack[..], 1)
-    guard first.err == 0 && first.val == 1 && (ack[0] == 0 || ack[0] == 128 || ack[0] == 192) else {
+    guard first.err == 0 && first.val == 1 && (ack[0] == 0 || ack[0] == 128 || ack[0] == 192 || ack[0] == 224) else {
         return 1
     }
     let base = ack[0]
-    let steps = if base == 192 {
+    let steps = if base == 224 {
+        redirects[..]
+    } else if base == 192 {
         review[..]
     } else if base == 128 {
         online[..]

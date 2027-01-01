@@ -7,6 +7,7 @@ import (
     meo.compositor
     meo.protocol
     std.cell
+    std.text
     std.window
 )
 
@@ -18,11 +19,15 @@ var online: bool
 
 var reviewWeb: bool
 
+var redirectWeb: bool
+
+const postTarget = "https://httpbingo.org/redirect-to?url=/redirect-to%3Furl%3D/html&status_code=307"
+
 var complete: bool
 
 var releaseInput: bool
 
-var frames: [7]compositor.Framebuffer
+var frames: [8]compositor.Framebuffer
 
 var captured: usize
 
@@ -94,7 +99,47 @@ func trialRef(role: str, label: str) -> u32 uses /proc:exec {
     return trialLens.items[targetIn(&trialLens, role, label)].id
 }
 
-func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec {
+// The public services do not host this pair of forms. Record a local
+// document under a reserved test origin. Both recipients are live HTTPS
+// sites. This fixture is only linked into the test executable.
+func formPage(origin: &mut cell.CellHandle) uses /proc:exec {
+    let page = b"https://forms.test/"
+    let html = b"<title>Public search tests</title><form method=post action='https://www.sqlite.org/search'><input name=s value=d><input name=q value=json><button>SQLite</button></form><form method=post action='https://httpbingo.org/redirect-to?url=/redirect-to%3Furl%3D/html&amp;status_code=307'><input name=q value=json><button>Redirect</button></form>"
+    var payload: [1024]u8
+    protocol.PutI32Le(payload[..], 0, compositor.PageWidth(&desk))
+    protocol.PutI32Le(payload[..], 4, VIEW_H)
+    let base = protocol.PutField(payload[..], 12, page)
+    let shared = protocol.PutField(payload[..], base, b"")
+    let session = protocol.PutField(payload[..], shared, b"")
+    let end = text.Put(payload[..], session, html)
+    beginRecording(page, payload[..end], 4, true)
+    var answerBuf: [64]u8
+    let reply = ipcCall(origin, protocol.OP_LOAD_DOC, 4, payload[..end], answerBuf[..])
+    assert(reply.is_some() && reply.val.len == 0)
+    finishRecording(true)
+    desk.tabs[desk.active].edited = false
+    compositor.Visit(&mut desk, page)
+    assert(readLens(origin))
+}
+
+// Check every POST at the point of simulated confirmation, including
+// redirects. A changed site or unexpected request stops the test.
+func fixedSearch(t: &agent.Trial) -> bool {
+    let url = t.url[..t.urlLen].as_str()
+    if t.post.size < 2 || t.post.wire[0] != 0 {
+        return false
+    }
+    let body = t.post.wire[1..t.post.size].as_str()
+    if redirectWeb && t.page[..t.pageLen].as_str() == "https://forms.test/" {
+        if url == "https://www.sqlite.org/search" {
+            return t.redirect == 0 && body == "s=d&q=json"
+        }
+        return body == "q=json" && ((t.redirect == 0 && url == postTarget) || (t.redirect == 307 && url == "https://httpbingo.org/redirect-to?url=/html"))
+    }
+    return reviewWeb && url == "https://html.duckduckgo.com/html/" && t.redirect == 0 && body == "q=Kuda%20programming%20language&b="
+}
+
+func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec, /io/stdout:wo {
     var buf: [320]u8
     if name == "try-english" {
         var link: u32
@@ -109,6 +154,43 @@ func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec {
         let call = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", link) ?? ""
         let preview = requestTrial(origin, call)
         assert(str.contains(preview, "\"cross_origin\":true,\"method\":\"GET\",\"sent\":false,\"url\":\"https://en.wikipedia.org/\""))
+    } else if name == "about-wiki" {
+        let r = &desk.review
+        assert(r.status == "exploring" && r.nextId == 2 && r.decision == 1, "after first page {}", r.status)
+        assert(compositor.Current(&desk).as_str() == "https://www.wikipedia.org/")
+        let lookup = "{\"name\":\"find_elements\",\"arguments\":{\"trial_id\":2,\"role\":\"link\",\"name\":\"About Wikipedia\"}}"
+        var a: agent.ToolAction
+        var error: []u8 = b""
+        let policy = protocol.DefaultPolicy()
+        assert(agent.ParseToolCall(&policy, lookup.bytes(), &mut a, &mut error) == agent.MCP_OK)
+        let n = inspectContent(&a, &mut trialCells[0], answer[..], trialInfo[..])
+        assert(str.contains(answer[..n].as_str(), "About Wikipedia"))
+        let link = trialRef("link", "About Wikipedia")
+        let clickCall = format(buf[..], "{{\"name\":\"try_actions\",\"trial_id\":{},\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", r.nextId, link) ?? ""
+        let preview = requestTrial(origin, clickCall)
+        assert(str.contains(preview, "\"pages\":2") && str.contains(preview, "\"url\":\"https://en.wikipedia.org/wiki/Wikipedia:About\""), "unexpected about link {}", preview)
+    } else if name == "keep-wiki" || name == "verify-remote" {
+        let t = &desk.review.trials[0]
+        let result = &outcomes[0]
+        assert(desk.review.status == "exploring" && t.urlLen == 0 && trialCells[0].owned, "page unavailable {}", desk.review.status)
+        let description = result.bytes[4..result.size].as_str()
+        if name == "keep-wiki" {
+            assert(t.pages == 2 && t.count == 2 && t.id == 4 && t.page[..t.pageLen].as_str() == "https://en.wikipedia.org/wiki/Wikipedia:About")
+            assert(compositor.Current(&desk).as_str() == "https://www.wikipedia.org/" && str.contains(description, "Wikipedia"))
+        } else {
+            assert(t.pages == 1 && t.posts == 1 && t.page[..t.pageLen].as_str() == "https://www.sqlite.org/search")
+            assert(compositor.Current(&desk).as_str() == "https://forms.test/" && str.contains(description, "json1.html"), "expected SQLite results")
+        }
+        println("PASS {} pages={} steps={} accepted POSTs={} original tab unchanged", name, t.pages + 1, t.count, t.posts)
+    } else if name == "try-remote" || name == "try-redirect" {
+        let button = desk.lens.items[target("button", if name == "try-remote" {
+            "SQLite"
+        } else {
+            "Redirect"
+        })].id
+        let clickCall = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", button) ?? ""
+        let preview = requestTrial(origin, clickCall)
+        assert(str.contains(preview, "\"cross_origin\":true") && str.contains(preview, "\"method\":\"POST\",\"sent\":false"))
     } else if name == "try-docs" {
         let search = desk.lens.items[target("link", "Search")].id
         let show = format(buf[..], "{{\"name\":\"try_actions\",\"steps\":[{{\"name\":\"click\",\"ref\":\"e{}\"}}]}}", search) ?? ""
@@ -158,7 +240,12 @@ func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec {
             assert(str.contains(result, "[3 more]") && !str.contains(desk.reader[..desk.readerLen].as_str(), "[3 more]"))
         }
     }
-    let call = format(buf[..], "{{\"name\":\"propose_trial\",\"id\":{}}}", desk.review.nextId) ?? ""
+    let tool = if name == "try-english" || name == "about-wiki" || name == "try-remote" {
+        "advance_trial"
+    } else {
+        "propose_trial"
+    }
+    let call = format(buf[..], "{{\"name\":\"{}\",\"id\":{}}}", tool, desk.review.nextId) ?? ""
     assert(str.contains(requestTrial(origin, call), "\"status\":\"pending\""))
 }
 
@@ -168,8 +255,43 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     if name == "other-site" {
         assert(desk.review.pending && url == "https://www.wikipedia.org/")
         frame()
+    } else if name == "cross-fields" {
+        assert(compositor.ReadyToApply(&desk.review) && desk.review.trials[0].crossOrigin && desk.review.advancing)
+        assert(fixedSearch(&desk.review.trials[0]))
+        frame()
+    } else if name == "no-send" {
+        assert(desk.review.status == "rejected" && desk.review.count == 0 && desk.review.approvedPosts == 0 && url == "https://forms.test/")
+    } else if name == "remote-results" {
+        assert(desk.review.status == "applied" && url == "https://www.sqlite.org/search" && str.contains(page, "json1.html"))
+        frame()
+    } else if name == "redirected" {
+        let t = &desk.review.trials[0]
+        assert(desk.review.status == "redirect" && t.redirect == 307 && t.posts == 1 && !desk.review.confirming && fixedSearch(t), "expected 307, got {} {}", desk.review.status, t.redirect)
+        frame()
+    } else if name == "resend" {
+        assert(compositor.ReadyToApply(&desk.review) && fixedSearch(&desk.review.trials[0]))
+        frame()
+    } else if name == "body-dropped" {
+        let t = &desk.review.trials[0]
+        assert(t.redirect == 302 && t.redirects == 2 && t.posts == 2 && t.post.size == 0 && !desk.review.confirming, "expected 302, got {} {}", desk.review.status, t.redirect)
+        assert(url == "https://forms.test/" && t.url[..t.urlLen].as_str() == "https://httpbingo.org/html")
+        frame()
+    } else if name == "after-redirect" {
+        assert(desk.review.status == "applied" && url == "https://httpbingo.org/html" && str.contains(page, "Moby-Dick"))
+        let status = trialStatus(answer[..])
+        assert(str.contains(answer[..status].as_str(), "\"approved_posts\":2") && desk.review.count == 0)
+        frame()
+        complete = true
+    } else if name == "moved" {
+        let t = &desk.review.trials[0]
+        assert(desk.review.pending && !desk.review.confirming && desk.review.status == "redirect" && t.redirect == 301, "Wikipedia redirect status {}", desk.review.status)
+        assert(url == "https://www.wikipedia.org/" && t.url[..t.urlLen].as_str() == "https://en.wikipedia.org/wiki/Main_Page")
+        frame()
+    } else if name == "next-page" {
+        assert(desk.review.pending && desk.review.advancing && url == "https://www.wikipedia.org/")
+        frame()
     } else if name == "english" {
-        assert(desk.review.status == "applied" && url.starts_with("https://en.wikipedia.org/") && str.contains(page, "Wikipedia"))
+        assert(desk.review.status == "applied" && url == "https://en.wikipedia.org/wiki/Wikipedia:About" && str.contains(page, "Wikipedia"))
         frame()
     } else if name == "last-steps" {
         assert(desk.review.pending && desk.review.firstStep == 4 && !desk.review.confirming && !str.contains(page, "Search Documentation"))
@@ -331,7 +453,9 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
         releaseInput = false
         return compositor.WindowAction(&mut desk, ev)
     }
-    let base = if reviewWeb {
+    let base = if redirectWeb {
+        224usize
+    } else if reviewWeb {
         192usize
     } else if online {
         128usize
@@ -345,7 +469,11 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     assert(read.err == 0 && read.val > 0)
     step += 1
     let name = buf[..read.val].as_str()
-    if name == "try-signals" || name == "try-link" || name == "try-collapse" || name == "try-search" || name == "try-english" || name == "try-docs" {
+    if redirectWeb && name == "form-page" {
+        formPage(origin)
+        return compositor.REDRAW
+    }
+    if name.starts_with("try-") || name == "about-wiki" || name == "keep-wiki" || name == "verify-remote" {
         propose(origin, name)
         return compositor.REDRAW
     }
@@ -383,6 +511,9 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
     } else if name == "continue" {
         click(ev, 1100, 675)
     } else if name == "confirm" {
+        if desk.review.pending && desk.review.trials[desk.review.selected].post.size != 0 {
+            assert(fixedSearch(&desk.review.trials[desk.review.selected]), "unexpected POST in input test")
+        }
         click(ev, 885, 675)
     } else if name == "toggle-lens" {
         click(ev, 1050, 22)
@@ -424,6 +555,7 @@ func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8
 func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /window:rw, /proc:exec, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     online = os.argc() > 3 && os.argv(3) == "--desktop-web"
     reviewWeb = os.argc() > 4 && os.argv(3) == "--review" && os.argv(4) == "--desktop-web"
+    redirectWeb = reviewWeb && os.argv(6) == "forms.test"
     guard (os.argc() == 4 && os.argv(3) == "--review" || online || reviewWeb) && os.argv(1) == "--window" && os.argv(2) == "--headless" else {
         eprintln("usage: journey --window --headless --review")
         return 2
@@ -443,9 +575,12 @@ func main() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /wind
     let rc = browser()
     assert(rc == 0 && complete)
     let local = ["review.png", "signal.png", "guide.png", "mars.png"]
-    let reviewed = ["other-site.png", "english.png", "last-steps.png", "submission.png", "receipt.png"]
+    let reviewed = ["other-site.png", "moved.png", "next-page.png", "english.png", "last-steps.png", "submission.png", "receipt.png"]
+    let redirects = ["cross-fields.png", "remote-results.png", "redirected.png", "resend.png", "body-dropped.png", "after-redirect.png"]
     let sites = ["iana.png", "root.png", "news.png", "thread.png", "collapsed.png", "search.png", "results.png"]
-    let names = if reviewWeb {
+    let names = if redirectWeb {
+        redirects[..]
+    } else if reviewWeb {
         reviewed[..]
     } else if online {
         sites[..]

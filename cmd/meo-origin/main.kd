@@ -176,7 +176,9 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
                 continue
             }
             var n: usize
-            if script.vm.stores[0].changed || script.vm.stores[1].changed {
+            // A same-origin trial navigation needs a snapshot even if this
+            // page inherited both maps without writing to them.
+            if hdr.flags == 2 || script.vm.stores[0].changed || script.vm.stores[1].changed {
                 for i in 0..2 {
                     let store = &mut script.vm.stores[i]
                     n = protocol.PutField(tx[..], n, store.data[..store.used])

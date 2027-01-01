@@ -20,9 +20,12 @@ const (
     CORS_IMAGE: u8 = 14
     WEB_DATA: u8 = 15
     ANONYMOUS_GET: u8 = 16
+    REVIEW_GET: u8 = 17
+    REVIEW_POST: u8 = 18
     CORS_BYTES: usize = 262144
     PAIR_BYTES: usize = 4105
     FORM_BYTES: usize = 8192
+    REVIEW_FORM_BYTES: usize = 4 + 272 + 1 + FORM_BYTES
     FORM_REQUEST: usize = 10246
     FORM_BOUNDARY = "----MeoFormBoundary7ca802f1df"
     // Documents and scripts share the bulk transport. The largest

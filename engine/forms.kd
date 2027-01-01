@@ -75,9 +75,9 @@ func SubmitInput(st: &mut ScriptState, doc: &mut Document, target: i32, enter: b
     } else {
         action
     }
-    // A reviewed GET may name another site. The supervisor holds it
-    // offline. Subresources, managed forms and POST remain same-origin.
-    let size = if review && !post && !managed {
+    // A reviewed top-level form may name another site. Only the supervisor
+    // can release it after native approval. Managed and direct forms cannot.
+    let size = if review && !managed {
         protocol.ResolveRedirect(base, ref, url[..])
     } else {
         protocol.ResourceUrl(base, ref, url[..])

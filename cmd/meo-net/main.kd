@@ -92,7 +92,13 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             }
             let certOpt = protocol.ReadField(pay, next, &mut next)
             let form = protocol.ReadField(pay, next, &mut next)
-            if form.is_none() || form.val.len > protocol.FORM_BYTES + 1 {
+            transport.resource = hdr.flags >> 1u8
+            let maximum = if transport.resource == protocol.REVIEW_POST {
+                protocol.REVIEW_FORM_BYTES
+            } else {
+                protocol.FORM_BYTES + 1
+            }
+            if form.is_none() || form.val.len > maximum {
                 sendResp(protocol.OP_RESP_ERR, b"invalid form")
                 continue
             }
@@ -103,7 +109,6 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             }
             let cert = certOpt.val
             var resp: netbroker.FetchResponse
-            transport.resource = hdr.flags >> 1u8
             if protocol.corsResource(transport.resource) {
                 if cert.len != 0 || policy.allow_local {
                     sendResp(protocol.OP_RESP_ERR, b"credentialed or local CORS refused")
@@ -115,7 +120,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             }
             if protocol.scriptResource(transport.resource) {
                 policy.max_body_bytes = protocol.SCRIPT_BYTES
-            } else if transport.resource == 0 || transport.resource == protocol.PAGE_POST {
+            } else if transport.resource == 0 || transport.resource == protocol.PAGE_POST || protocol.ReviewedRequest(transport.resource) {
                 policy.max_body_bytes = protocol.DOCUMENT_BYTES
             }
             let maxBody = if protocol.scriptResource(transport.resource) {

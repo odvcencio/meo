@@ -98,6 +98,22 @@ test "decode gzip after HTTP framing and enforce the expanded budget" {
     }
 }
 
+test "only reviewed document exchanges can return a single pending redirect" {
+    let moved = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /confirm\r\n\r\n"
+    assert(accepts(protocol.REVIEW_POST, moved) && accepts(protocol.REVIEW_GET, moved))
+    assert(!accepts(protocol.PAGE_POST, moved) && !accepts(protocol.KDB_POST, moved) && !accepts(protocol.CORS_DATA, moved))
+    assert(!accepts(protocol.REVIEW_POST, b"HTTP/1.1 302 Found\r\nLocation: /a\r\nlocation: /b\r\n\r\n"))
+    assert(!accepts(protocol.REVIEW_POST, b"HTTP/1.1 301 Moved\r\nLocation: \r\n\r\n"))
+    assert(!accepts(protocol.REVIEW_GET, b"HTTP/1.1 305 Use Proxy\r\nLocation: /x\r\n\r\n"))
+    assert(!accepts(protocol.REVIEW_GET, b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\r\n"))
+    var next: [128]u8
+    var body: [32]u8
+    var n: usize
+    var size: usize
+    let result = DecodeResponse(b"https://a.test/start", moved, false, body.len, body[..], next[..], &mut n, &mut size)
+    assert(result.err == 0 && result.val == 307 && size == 0 && next[..n].as_str() == "https://a.test/confirm")
+}
+
 test "anonymous JSON requires one matching Origin response header and cannot redirect" {
     let source = b"https://app.example"
     let sample = b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: https://app.example\r\n\r\n{}"

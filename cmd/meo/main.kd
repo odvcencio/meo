@@ -69,7 +69,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --a11y | --dump | --text  Print controls, Markdown or both")
             println("  --mcp ADDR | --plan9 ADDR Serve the tab over HTTP or 9P, or both")
             println("  --agent                   Start MCP on stdio with browser input and public web resources")
-            println("  --review                  Restrict agents to inspection and offline trials. Apply only in the native window")
+            println("  --review                  Inspect trials and approve each page or form in the native window")
             println("  --web-resources           Enable anonymous HTTPS resources and API reads with CORS")
             println("  --mcp-stdio               Read one JSON-RPC request per line")
             println("  --allow-origin HOST       Limit navigation to named hosts (repeatable)")

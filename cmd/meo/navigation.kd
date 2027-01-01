@@ -9,6 +9,14 @@ import (
 )
 
 func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, get: bool) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    let shared = stored(base, 0)
+    let session = stored(base, desk.tabs[desk.active].id + 1u32)
+    return startPage(origin, html, base, broker, policy, get, false, shared, session)
+}
+
+// A trial can initialize a new renderer without touching the active tab's
+// recording, storage or history. Only its previous cell supplies storage.
+func startPage(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, get: bool, trial: bool, shared: []u8, session: []u8) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     if previewEnabled && !preparePreview(origin, broker) {
         return false
     }
@@ -22,8 +30,6 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
     protocol.PutI32Le(payload[..], 4, VIEW_H)
     protocol.PutU32Le(payload[..], 8, (clock.wall_ns() / 1000000000u64) as u32)
     let start = protocol.PutField(payload[..], 12, base)
-    let shared = stored(base, 0)
-    let session = stored(base, desk.tabs[desk.active].id + 1u32)
     let local = protocol.PutField(payload[..], start, shared)
     let startHtml = protocol.PutField(payload[..], local, session)
     let endHtml = text.Put(payload[..], startHtml, html)
@@ -33,9 +39,15 @@ func loadHtml(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mut
     } else {
         4u8
     }
-    beginRecording(base, payload[..endHtml], flags, get && shared.len == 0 && session.len == 0)
+    if !trial {
+        beginRecording(base, payload[..endHtml], flags, get && shared.len == 0 && session.len == 0)
+    }
     let reply = ipcCall(origin, protocol.OP_LOAD_DOC, flags, payload[..endHtml], request[..])
-    let ok = reply.is_some() && driveRequests(origin, base, broker, policy, reply.val) && pullStorage(origin, base)
+    let loaded = reply.is_some() && driveRequests(origin, base, broker, policy, reply.val)
+    if trial {
+        return loaded
+    }
+    let ok = loaded && pullStorage(origin, base)
     finishRecording(ok)
     desk.tabs[desk.active].edited = !ok
     return ok
@@ -448,8 +460,8 @@ func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, ori
     }, policy, origin, broker, url, urlLen)
 }
 
-// Reviewed forms arrive here as the frozen destination and body. No
-// rendering, event dispatch or field serialization precedes this POST.
+// Direct and managed submissions stay same-origin. A reviewed form goes
+// through reviewedExchange so a redirect requires a fresh decision.
 func submitForm(managed: bool, target: []u8, data: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
     let base = url[..* urlLen]
     let body = resourceBody[..protocol.DOCUMENT_BYTES]

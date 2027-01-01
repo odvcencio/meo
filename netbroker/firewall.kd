@@ -45,6 +45,28 @@ func ExtractHeader(headers: []u8, name: []u8) -> ?[]u8 {
     return none
 }
 
+// A reviewed redirect must have one unambiguous destination.
+func singleLocation(headers: []u8) -> bool {
+    var pos: usize
+    var found = false
+    while pos < headers.len {
+        let stop = pos + (text.Find(headers[pos..], b"\r\n") ?? (headers.len - pos))
+        let line = headers[pos..stop]
+        if line.len == 0 || line[0] == 32 || line[0] == 9 || text.FindByte(line, 10).is_some() || text.FindByte(line, 13).is_some() {
+            return false
+        }
+        let colon = text.FindByte(line, 58) ?? line.len
+        if protocol.eqAsciiCI(text.TrimAscii(line[..colon]), b"location") {
+            if found || colon != 8 || colon == line.len || text.TrimAscii(line[colon + 1..]).len == 0 {
+                return false
+            }
+            found = true
+        }
+        pos = stop + 2
+    }
+    return found
+}
+
 // Only a single ACAO value can authorize an anonymous JSON response.
 func permitsOrigin(raw: []u8, source: []u8) -> bool {
     let end = text.Find(raw, b"\r\n\r\n")

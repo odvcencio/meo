@@ -26,8 +26,8 @@ test "reviewed GET resolves relative links and checks public cross-origin destin
     assert(!ReviewDestination(&mut t, &p, base, b"//b.test/docs"))
 }
 
-test "POST review pins the original serialized bytes and only accepts same-origin actions" {
-    let policy = protocol.DefaultPolicy()
+test "POST review pins serialized bytes and checks both origins against public hosts" {
+    var policy = protocol.DefaultPolicy()
     let base = b"https://a.test/form"
     var buf: [512]u8
     buf[0] = protocol.PAGE_POST
@@ -42,7 +42,16 @@ test "POST review pins the original serialized bytes and only accepts same-origi
     buf[n - 1] = 0
     assert(text.Equal(t.post.wire[..t.post.size], body))
     assert(!AppendSteps(b"[{\"name\":\"click\",\"ref\":\"e1\"}]", &mut t))
-    let wrong = ["https://b.test/", "https://a.test:9000/", "/form#x"]
+    let allowed = ["https://b.test/", "https://a.test:9000/"]
+    for dest in allowed {
+        let start = protocol.PutField(buf[..], 1, dest.bytes())
+        let end = text.Put(buf[..], start, body)
+        assert(ReviewDestination(&mut t, &policy, base, buf[..end]) && t.crossOrigin)
+        assert(text.Equal(t.post.wire[..t.post.size], body))
+    }
+    policy.allow_origin_count = 1
+    policy.allow_origins[0] = "a.test"
+    let wrong = ["https://b.test/", "http://a.test/", "/form#x", "https://127.0.0.1/"]
     for dest in wrong {
         let start = protocol.PutField(buf[..], 1, dest.bytes())
         let end = text.Put(buf[..], start, body)
@@ -51,6 +60,39 @@ test "POST review pins the original serialized bytes and only accepts same-origi
     assert(!ReviewDestination(&mut t, &policy, base, buf[..3]))
     buf[0] = protocol.KDB_POST
     assert(!ReviewDestination(&mut t, &policy, base, buf[..n]))
+}
+
+test "redirects switch POST to GET or preserve the exact body behind a second approval" {
+    var policy = protocol.DefaultPolicy()
+    let body = b"\x00q=M%C3%A8o"
+    let codes = [301u16, 302u16, 303u16, 307u16, 308u16]
+    for code in codes {
+        var t: Trial
+        t.urlLen = text.Put(t.url[..], 0, b"https://a.test/send")
+        assert(ReviewBody(&mut t.post, body))
+        assert(ReviewRedirect(&mut t, &policy, code, b"https://b.test/r"))
+        assert(t.crossOrigin && t.opaque && t.redirect == code && t.redirects == 1)
+        assert(t.via[..t.viaLen].as_str() == "https://a.test/send")
+        if code == 307 || code == 308 {
+            assert(t.post.count == 1 && text.Equal(t.post.wire[..t.post.size], body))
+        } else {
+            assert(t.post.count == 0 && t.post.size == 0)
+        }
+        assert(ReviewRedirect(&mut t, &policy, 307, b"https://b.test/s") && !t.crossOrigin && t.opaque)
+        assert(!ReviewRedirect(&mut t, &policy, 304, b"https://b.test/"))
+        assert(!ReviewRedirect(&mut t, &policy, 302, b"http://a.test/"))
+        assert(!ReviewRedirect(&mut t, &policy, 302, b"https://localhost/"))
+        assert(t.redirects == 2)
+        t.redirects = policy.max_redirects
+        assert(!ReviewRedirect(&mut t, &policy, 302, b"https://a.test/"))
+        t.count = 2
+        t.steps[1].op = protocol.OP_ACT_TYPE
+        Arrive(&mut t)
+        assert(t.page[..t.pageLen].as_str() == "https://b.test/s" && t.pageStart == 2 && t.pages == 1 && t.urlLen == 0)
+        assert(!t.opaque && t.redirects == 0 && t.post.size == 0)
+        assert(!AppendSteps(b"[{\"name\":\"press_key\",\"key\":\"Enter\"}]", &mut t))
+        assert(AppendSteps(b"[{\"name\":\"click\",\"ref\":\"e2\"}]", &mut t) && t.count == 3)
+    }
 }
 
 test "POST field display rejects ambiguous encodings and incomplete fields" {

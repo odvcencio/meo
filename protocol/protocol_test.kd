@@ -2,6 +2,36 @@ pkg meo.protocol
 
 import std.text
 
+test "reviewed forms send the source origin with only the approved bytes" {
+    let url = b"https://dest.test:8443/search"
+    var parts: UrlParts
+    assert(ParseUrl(url, &mut parts))
+    var form: [256]u8
+    var req: [4608]u8
+    let origins = ["https://source.test:444", "null", "https://source.test/a", "https://bad.test\r\nX: y", "http://source.test"]
+    for i, origin in origins {
+        let start = PutField(form[..], 0, origin.bytes())
+        let end = text.Put(form[..], start, b"\x00q=M%C3%A8o")
+        let n = HttpRequest(url, &parts, REVIEW_POST, form[..end], req[..])
+        if i > 1 {
+            assert(n == 0)
+            continue
+        }
+        let raw = req[..n].as_str()
+        assert(raw.starts_with("POST /search HTTP/1.1\r\nHost: dest.test:8443\r\n"))
+        assert(str.contains(raw, if i == 0 {
+            "Origin: https://source.test:444\r\n"
+        } else {
+            "Origin: null\r\n"
+        }))
+        assert(str.contains(raw, "Content-Length: 10\r\n") && raw.ends_with("\r\n\r\nq=M%C3%A8o"))
+        assert(!str.contains(raw, "Cookie:") && !str.contains(raw, "Authorization:") && !str.contains(raw, "Referer:"))
+        assert(HttpRequest(url, &parts, REVIEW_GET, form[..end], req[..]) == 0)
+    }
+    let read = HttpRequest(url, &parts, REVIEW_GET, b"", req[..])
+    assert(req[..read].as_str().starts_with("GET /search ") && !str.contains(req[..read].as_str(), "Origin:"))
+}
+
 test "offline replies require the recorded kind, URL, order and complete payload" {
     var data: [128]u8
     let first = [SCRIPT, 47u8, 97u8]

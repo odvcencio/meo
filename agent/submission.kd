@@ -155,12 +155,56 @@ func ReviewDestination(t: &mut Trial, policy: &protocol.PolicyEnvelope, base: []
     guard from.err == 0 && dest.err == 0 && target.as_str().starts_with("https://") && ReviewText(target, 740) else {
         return false
     }
-    t.crossOrigin = !protocol.ClientOrigin(base[..from.val.path_off], target)
+    let source = base[..from.val.path_off]
+    t.crossOrigin = !protocol.ClientOrigin(source, target)
     if post {
-        if t.crossOrigin || text.FindByte(target, 35).is_some() || !ReviewBody(&mut t.post, packet[offset..]) {
+        if !protocol.corsOrigin(source) || !ReviewText(source, 990) || text.FindByte(target, 35).is_some() || !ReviewBody(&mut t.post, packet[offset..]) {
             return false
         }
     }
     t.urlLen = n
     return true
+}
+
+// The broker has resolved Location but has not contacted it. Revalidate
+// both endpoints here, then hold the next request for a new decision.
+func ReviewRedirect(t: &mut Trial, policy: &protocol.PolicyEnvelope, code: u16, next: []u8) -> bool {
+    guard protocol.RedirectStatus(code) && t.urlLen > 0 && t.redirects < policy.max_redirects && next.as_str().starts_with("https://") else {
+        return false
+    }
+    var target: Trial
+    let previous = t.url[..t.urlLen]
+    if !ReviewDestination(&mut target, policy, previous, next) || !text.Equal(next, target.url[..target.urlLen]) {
+        return false
+    }
+    t.redirectedPost = t.redirectedPost || t.post.size != 0
+    if code == 301 || code == 302 || code == 303 {
+        t.post = Submission.{  }
+    } else if t.post.size > 0 && text.FindByte(next, 35).is_some() {
+        return false
+    }
+    t.viaLen = text.Put(t.via[..], 0, previous)
+    t.urlLen = text.Put(t.url[..], 0, next)
+    t.opaque = t.opaque || target.crossOrigin
+    t.crossOrigin = target.crossOrigin
+    t.redirect = code
+    t.redirects += 1
+    return true
+}
+
+func Arrive(t: &mut Trial) {
+    t.pageLen = text.Put(t.page[..], 0, t.url[..t.urlLen])
+    t.pages += 1
+    t.pageStart = t.count
+    t.urlLen = 0
+    t.post = Submission.{  }
+    t.viaLen = 0
+    t.redirects = 0
+    t.redirect = 0
+    t.redirectedPost = false
+    t.crossOrigin = false
+    t.opaque = false
+    t.ticks = 0
+    t.shown = 0
+    t.more = false
 }

@@ -63,6 +63,8 @@ struct Review {
     enabled: bool,
     nativeWindow: bool,
     pending: bool,
+    advancing: bool,
+    approvedPosts: usize,
     confirming: bool,
     firstStep: usize,
     firstField: usize,

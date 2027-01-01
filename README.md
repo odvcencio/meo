@@ -166,9 +166,47 @@ The window shows the recommendation, every action and excerpts from the page. Cl
 - Start on a fresh [replayable page](#try-an-edit-offline) with enough room for a complete first page of readable text (up to 120 KiB). Trials share the four available slots with tabs. You can keep up to three alternatives. Editing the source page, navigating or switching tabs invalidates the alternatives.
 - Try up to 12 steps across one or more calls. Each `steps` array can use up to 2,048 bytes of JSON. Use `type_text`, `select_option` or `click` with a control reference from the first 1,024 accessibility entries. Use `press_key` with `Enter` immediately after typing. Each input must fit on one line and within 96 UTF-8 bytes. Trials exclude private fields and new background requests.
 - Pass the returned `latest_id` as `trial_id` to inspect a local trial with `find_elements`, `list_options`, `get_page_text` or `get_a11y_tree`. Use that same ID with `try_actions` to continue in the same cell. Each successful continuation replaces the old ID. If a handler fails or requests a blocked resource, Mèo discards that trial.
-- Navigation ends a trial. A final click or Enter can stage a public HTTPS GET, including a link or search on another origin. Check the destination, including the path and query. Choose **Continue** and **Open URL** to discard the trial edits and load the address. Mèo checks the host policy again. Redirects and resources follow the normal browsing policy. You can start another trial on a replayable destination.
+- A final click or Enter can stage a public HTTPS navigation. Use `propose_trial` to request a change to the live tab or `advance_trial` to request the next page inside the trial. Check the full destination, including the path and query, before approving either one.
 - Page text is untrusted. The comparison shows excerpts and can miss changes in appearance, hidden state or storage. Use `discard_trials` to start over before proposing a result.
 - `--review` disables agent navigation, live input, tab changes, direct script evaluation and 9P writes even with `--agent`, `--allow-mutate` or `--allow-script`. You can use `--agent --review` over standard input for previews. When `review_status` reports `native_window: false`, there is no way to confirm. A proposal stays pending until the session ends.
+
+### Continue a trial across pages
+
+Keep [Wikipedia](https://www.wikipedia.org/) open while an agent explores the English edition and finds **About Wikipedia**. Start with a fresh session on a trusted computer.
+
+```sh
+./dist/meo --window --review --mcp 127.0.0.1:9222 \
+  --allow-origin www.wikipedia.org --allow-origin en.wikipedia.org \
+  https://www.wikipedia.org/
+```
+
+Send these objects one at a time to `http://127.0.0.1:9222/mcp`. Use the references and IDs from your replies. The first three calls stage a link and ask you to review it.
+
+```jsonl
+{"name":"find_elements","arguments":{"role":"link","name":"English"}}
+{"name":"try_actions","arguments":{"if_tab":0,"steps":[{"name":"click","ref":"e35"}]}}
+{"name":"advance_trial","arguments":{"if_tab":0,"id":1}}
+```
+
+Choose **Continue** and **Load in trial**. If Wikipedia redirects, check the new address and confirm it separately. Wait until `review_status` reports `exploring`. Each page gets a new `latest_id`. Look up controls again because references belong to the new page.
+
+```jsonl
+{"name":"review_status"}
+{"name":"find_elements","arguments":{"trial_id":2,"role":"link","name":"About Wikipedia"}}
+{"name":"try_actions","arguments":{"trial_id":2,"steps":[{"name":"click","ref":"e85"}]}}
+{"name":"advance_trial","arguments":{"if_tab":0,"id":3}}
+```
+
+![Mèo holding the next Wikipedia link for review while the multilingual homepage stays open](assets/next-page.png)
+
+After the next approval, inspect the third page and request adoption. Choose **Continue** and **Use this page** to move the loaded cell into the live tab. Mèo does not repeat the navigation or rerun its scripts.
+
+```jsonl
+{"name":"get_page_text","arguments":{"trial_id":4,"limit":2048}}
+{"name":"propose_trial","arguments":{"if_tab":0,"id":4}}
+```
+
+The 12-step limit covers the entire trial. Each page must fit the readable text limit. The agent can inspect `pages`, `page_url` and `posts_sent` in `review_status`. Approved page loads can fetch resources under the browsing policy. Each page uses a fresh cell and inherits trial storage only from an immediately preceding page on the same origin. Adoption stops if it would overwrite saved data for the destination.
 
 ### Review a POST before sending it
 
@@ -193,9 +231,16 @@ The pending POST reports the URL, field count and `sent: false`. Earlier trial t
 
 ![Windows preview of the DuckDuckGo form with its destination and two fields before submission](assets/submission.png)
 
-Reviewed POSTs support same-origin HTTPS forms with URL-encoded or text-only multipart data. Mèo skips private, hidden and file inputs. It accepts up to 16 fields, with names up to 64 bytes and values up to 192 bytes. The destination and each field must fit on a single line. The agent cannot grant itself approval with `--allow-post-origin`.
+Reviewed forms can send URL-encoded or text-only multipart data to public HTTPS destinations, including another origin. Mèo checks the allowed hosts, shows the source and recipient, and skips private, hidden and file inputs. It accepts up to 16 fields, with names up to 64 bytes and values up to 192 bytes. The destination and each field must fit on a single line. The agent cannot grant itself approval with `--allow-post-origin`.
 
-Mèo expects a 200 HTML response. It does not follow POST redirects or automatically retry a submission. If `review_status` reports `unconfirmed`, the site may have received the request. Check the site before trying again.
+**Sending in a trial is a real submission.** Use `advance_trial` and **Send in trial** to receive the response inside the trial. Discarding it later cannot undo an approved POST. Each top-level redirect pauses for a separate native decision, up to five redirects per navigation. The agent can read `redirect_status` and `redirect_from` while the status is `redirect`.
+
+| Response to a reviewed POST | What the next approval sends |
+|---|---|
+| 301, 302 or 303 | A GET to the new URL with no form body |
+| 307 or 308 | The same POST bytes after another field review and **Resend POST** |
+
+Mèo expects a final 200 HTML response and never automatically retries a reviewed POST. `approved_posts` counts approvals even if the response fails or you stop at a later redirect. If `review_status` reports `unconfirmed`, the site may have received the request. Check the site before trying again.
 
 ### Try an edit offline
 
@@ -270,7 +315,7 @@ Use the `ref` fields in `result.structuredContent.a11y` for `type_text` and `cli
 | `--mcp-stdio` | Send one JSON object per line. Notifications have no response. With `--shot` or `--window-shot`, Mèo captures the final state when input closes. |
 | Inspection | `find_elements`, `list_options`, `list_tabs`, `get_policy`, `get_a11y_tree`, `get_page_text`, `extract_tables`, `get_viewport`, `get_screenshot`. The screenshot is an MCP image block containing the page only. |
 | Tabs | `new_tab` selects a new start page. `switch_tab` and `close_tab` take an integer `id` from `list_tabs`. IDs survive closing earlier tabs. The agent cannot close the last tab. |
-| Review mode | With `--review`, use `try_actions`, `review_status`, `discard_trials` and `propose_trial`. Only a person at the window can apply a trial. |
+| Review mode | With `--review`, use `try_actions`, `advance_trial`, `review_status`, `discard_trials` and `propose_trial`. Only a person at the window can approve a navigation or apply a trial. |
 | Offline tabs | `replay_tab` opens the initial load in a fresh cell. `compare_tabs` takes another tab’s `id` as its baseline. Both tools require `--agent` or `--allow-mutate` with review mode off. |
 | Navigation and input | `navigate`, `go_back`, `go_forward`, `reload`, `scroll_to`, `type_text`, `select_option`, `press_key`, `click`, `eval_script`, `eval_module`. Pass an element `ref` or an absolute document coordinate in pixels as `y` to `scroll_to`. |
 | 9P2000.L | Walk to `/tabs/0/` over TCP. This path always points to the active tab. Read `url`, `markdown`, `a11y`, `policy`, `console` or `shot.png`. Start each PNG at offset zero. Write a single direct `click` or `type_text` object to `act` at offset zero. |
@@ -613,7 +658,12 @@ Run these optional checks in the extracted test directory. Use a trusted DNS res
 .\e2e.exe --web --dns 1.1.1.1 --ca-file .\roots.pem
 ```
 
-**The separate `--review` check sends one live search POST.** Run it explicitly with `./e2e --review` or `.\e2e.exe --review --dns 1.1.1.1 --ca-file .\roots.pem` on Windows. It is outside `--all`. A test-only input cell confirms the link from Wikipedia to English Wikipedia, completes a six-step SQLite search, cancels a DuckDuckGo proposal and reviews a second one. The test checks the exact endpoint and encoded search for `Kuda programming language` before simulating confirmation. It requires result links and prints `MEO_REVIEW_OK`. The shipping browser only accepts native window input for approval.
+**Two opt-in checks send live POSTs.** Both are outside `--all`. A test-only input cell simulates confirmation. The test checks each destination and encoded body before sending. The shipping browser only accepts native window input for approval.
+
+- `./e2e --review` follows a 301, inspects three Wikipedia pages in one trial, adopts the last page and completes a six-step SQLite search. It cancels one DuckDuckGo proposal, sends the fixed query `Kuda programming language` once and requires result links. Look for `MEO_REVIEW_OK`.
+- `./e2e --redirects` uses a local form at the reserved origin `forms.test`. It cancels once, then posts a fixed `json` search to SQLite and adopts the results. A separate POST to HTTPBingo with `q=json` receives a 307. The test approves resending those bytes, then confirms a bodyless GET after a 302. Look for `MEO_REDIRECTS_OK`.
+
+On Windows run `.\e2e.exe --review --dns 1.1.1.1 --ca-file .\roots.pem` or `.\e2e.exe --redirects --dns 1.1.1.1 --ca-file .\roots.pem`.
 
 The `--tasks` check finds controls by role and accessible name with direct agent evaluation off. Each site runs its own JavaScript in the renderer cell.
 

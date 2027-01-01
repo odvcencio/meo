@@ -55,11 +55,30 @@ func HttpRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, mut req: []m
     return buildRequest(url, parts, kind, form, false, req)
 }
 
+func ReviewedRequest(kind: u8) -> bool {
+    return kind == REVIEW_GET || kind == REVIEW_POST
+}
+
+func RedirectStatus(code: u16) -> bool {
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+}
+
 func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: bool, mut req: []mut u8) -> usize {
     let cors = corsResource(kind)
     var offset: usize
     var origin: []u8
-    if cors {
+    if ReviewedRequest(kind) && !url.as_str().starts_with("https://") {
+        return 0
+    }
+    if kind == REVIEW_POST {
+        // A top-level form navigation carries the initiating origin. A
+        // redirect across origins removes that information on resubmission.
+        let source = ReadField(form, 0, &mut offset)
+        if source.is_none() || (!corsOrigin(source.val) && !text.Equal(source.val, b"null")) {
+            return 0
+        }
+        origin = source.val
+    } else if cors {
         let source = corsFields(form, &mut offset)
         if source.is_none() || (kind != CORS_DATA && kind != WEB_DATA && form[offset] != 0) || !eqAsciiCI(url[..parts.scheme_len], b"https") || ClientOrigin(source.val, url) || req.len < 4096 + form.len {
             return 0
@@ -69,11 +88,11 @@ func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: 
     if preflight && (!cors || !needsPreflight(form[offset])) {
         return 0
     }
-    let post = !preflight && (kind == KDB_POST || kind == PAGE_POST || (cors && (form[offset] & 3u8) != 0))
+    let post = !preflight && (kind == KDB_POST || kind == PAGE_POST || kind == REVIEW_POST || (cors && (form[offset] & 3u8) != 0))
     if cors {
         // corsFields checked the method and body above.
     } else if post {
-        if form.len == 0 || form.len > FORM_BYTES + 1 || form[0] > 1 || req.len < 4096 + form.len {
+        if offset >= form.len || form.len - offset > FORM_BYTES + 1 || form[offset] > 1 || req.len < 4096 + form.len {
             return 0
         }
     } else if form.len != 0 {
@@ -147,20 +166,24 @@ func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: 
         }
     } else if post {
         rp = text.Put(req, rp, b"\r\nOrigin: ")
-        rp = text.Put(req, rp, url[..parts.host_off + parts.host_len])
-        if (encrypted && parts.port != 443u16) || (!encrypted && parts.port != 80u16) {
-            rp = text.Put(req, rp, b":")
-            rp = formatUint(req, rp, parts.port as usize)
+        if kind == REVIEW_POST {
+            rp = text.Put(req, rp, origin)
+        } else {
+            rp = text.Put(req, rp, url[..parts.host_off + parts.host_len])
+            if (encrypted && parts.port != 443u16) || (!encrypted && parts.port != 80u16) {
+                rp = text.Put(req, rp, b":")
+                rp = formatUint(req, rp, parts.port as usize)
+            }
         }
         rp = text.Put(req, rp, b"\r\nContent-Type: ")
-        if form[0] == 1 {
+        if form[offset] == 1 {
             rp = text.Put(req, rp, b"multipart/form-data; boundary=")
             rp = text.Put(req, rp, FORM_BOUNDARY.bytes())
         } else {
             rp = text.Put(req, rp, b"application/x-www-form-urlencoded")
         }
         rp = text.Put(req, rp, b"\r\nContent-Length: ")
-        rp = formatUint(req, rp, form.len - 1)
+        rp = formatUint(req, rp, form.len - offset - 1)
     }
     rp = text.Put(req[..], rp, b"\r\nAccept-Encoding: gzip\r\nConnection: close\r\n")
     rp = text.Put(req[..], rp, b"\r\n")

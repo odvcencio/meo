@@ -41,12 +41,16 @@ func startPage(origin: &mut cell.CellHandle, html: []u8, base: []u8, broker: &mu
     }
     if trial {
         flags |= protocol.TRIAL_DOCUMENT
+        if activeTrialSlot >= 0 && (activeTrialSlot as usize) < trialRecordings.len {
+            beginTrialRecording(activeTrialSlot as usize, payload[..endHtml], flags)
+        }
     } else {
         beginRecording(base, payload[..endHtml], flags, get && shared.len == 0 && session.len == 0)
     }
     let reply = ipcCall(origin, protocol.OP_LOAD_DOC, flags, payload[..endHtml], request[..])
     let loaded = reply.is_some() && driveRequests(origin, base, broker, policy, reply.val)
     if trial {
+        finishTrialRecording(loaded)
         return loaded
     }
     let ok = loaded && pullStorage(origin, base)
@@ -80,7 +84,7 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
     while sizeIn != 0 && clock.mono_ns() - start <= 15000000000u64 {
         let kind = request[0]
         var cost = 1usize
-        if kind == protocol.JS_PAIR {
+        if kind == protocol.JS_PAIR || kind == protocol.ASSET_PAIR {
             cost = 2
         } else if kind == protocol.CORS_DATA {
             var at: usize
@@ -125,7 +129,7 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
             requests += cost
         }
         var url: [2048]u8
-        let n = if kind == protocol.JS_PAIR || kind == protocol.CORS_DATA {
+        let n = if kind == protocol.JS_PAIR || kind == protocol.ASSET_PAIR || kind == protocol.CORS_DATA {
             0usize
         } else {
             protocol.ResourceUrl(base, request[1..sizeIn], url[..])
@@ -154,11 +158,23 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
                 payload.len
             }
             if length > 0 {
-                size = webAsset(broker, policy, base, url[..length], kind, payload[..cap])
-                budget -= size
+                let hit = cacheLookup(base, kind, url[..length], payload[..cap])
+                if hit.is_some() {
+                    size = hit.val
+                    budget -= size
+                    agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kind, url[..length], 200u16, size, true, true, false)
+                } else {
+                    size = webAsset(broker, policy, base, url[..length], kind, payload[..cap])
+                    if size > 0 && (lastIpcFlags & 2u8) != 0u8 {
+                        cacheStore(base, kind, url[..length], payload[..size])
+                    }
+                    budget -= size
+                }
             }
         } else if kind == protocol.JS_PAIR {
             size = fetchPair(base, request[1..sizeIn], broker, policy, payload[..], &mut budget)
+        } else if kind == protocol.ASSET_PAIR {
+            size = fetchAssetPair(base, request[1..sizeIn], broker, policy, payload[..], &mut budget)
         } else if n != 0 && ((kind >= protocol.STYLE && kind <= protocol.JS_DATA) || kind == protocol.ANONYMOUS_GET || kind == protocol.KDB_DATA) {
             var final: [2048]u8
             var len: usize
@@ -167,10 +183,25 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
             } else {
                 262144usize
             }
-            let result = fetchViaNetBroker(broker, policy, url[..n], kind, b"", payload[..capacity], final[..], &mut len)
-            if result.is_some() && result.val.len <= budget && text.Equal(url[..n], final[..len]) {
-                size = result.val.len
+            let cap = if capacity < budget {
+                capacity
+            } else {
+                budget
+            }
+            let hit = cacheLookup(base, kind, url[..n], payload[..cap])
+            if hit.is_some() {
+                size = hit.val
                 budget -= size
+                agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kind, url[..n], 200u16, size, true, true, false)
+            } else {
+                let result = fetchViaNetBroker(broker, policy, url[..n], kind, b"", payload[..capacity], final[..], &mut len)
+                if result.is_some() && result.val.len <= budget && text.Equal(url[..n], final[..len]) {
+                    size = result.val.len
+                    budget -= size
+                    if (lastIpcFlags & 2u8) != 0u8 {
+                        cacheStore(base, kind, url[..n], payload[..size])
+                    }
+                }
             }
         }
         rememberReply(request[..sizeIn], 0u8, payload[..size])
@@ -258,7 +289,7 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
             return result
         }
     }
-    var req: [24576]u8
+    var req: [32768]u8
     let useIdentity = !anonymous && publicSize != 0 && protocol.ClientOrigin(identityOrigin.bytes(), url)
     let size = if useIdentity {
         publicSize
@@ -266,10 +297,6 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
         0usize
     }
     let cert = publicCert[..size]
-    let rp = fetchMessage(policy, url, cert, form, req[..])
-    if rp == 0 {
-        return none
-    }
     let kind = if anonymous {
         protocol.JS_DATA
     } else {
@@ -278,6 +305,26 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     var flags = kind << 1u8
     if policy.allow_local {
         flags |= 1u8
+    }
+    var hasAuth = false
+    var cLen: usize
+    var aLen: usize
+    lastFetchUsedVault = false
+    if vaultEnabled && !anonymous && !protocol.corsResource(kind) {
+        vaultGetCredentials(url, false, vaultCookieScratch[..], vaultAuthScratch[..], &mut cLen, &mut aLen)
+        if cLen > 0 || aLen > 0 {
+            lastFetchUsedVault = true
+            hasAuth = true
+            flags |= 128u8
+        }
+    }
+    let rp = fetchMessageAuth(policy, url, cert, form, vaultCookieScratch[0..cLen], vaultAuthScratch[0..aLen], hasAuth, req[..])
+    if lastFetchUsedVault {
+        wipeBytes(vaultCookieScratch[..])
+        wipeBytes(vaultAuthScratch[..])
+    }
+    if rp == 0 {
+        return none
     }
     let respBuf = if resource == protocol.SCRIPT {
         fetchReply[..]
@@ -289,13 +336,58 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     } else {
         ipcCall(netCell, protocol.OP_NET_FETCH, flags, req[0..rp], respBuf[..])
     }
+    if lastFetchUsedVault {
+        wipeBytes(req[0..rp])
+    }
     if respOpt.is_none() {
+        let m = if resource == protocol.PAGE_POST || resource == protocol.KDB_POST || resource == protocol.REVIEW_POST {
+            agent.NET_METHOD_POST
+        } else {
+            agent.NET_METHOD_GET
+        }
+        agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, m, kind, url, 0u16, 0, false, false, lastFetchUsedVault)
         return none
     }
-    return unpackFetch(policy, respOpt.val, body_out, final_url_out, final_url_len)
+    let replyStatus = if respOpt.val.len >= 2 {
+        protocol.GetU16Le(respOpt.val, 0)
+    } else {
+        0u16
+    }
+    vaultSetCookieLen = 0
+    let result = unpackFetchCookies(policy, respOpt.val, body_out, final_url_out, final_url_len, vaultSetCookieBuf[..], &mut vaultSetCookieLen)
+    let auditUrl = if *final_url_len > 0 {
+        final_url_out[0..* final_url_len].as_str().bytes()
+    } else {
+        url
+    }
+    let auditMethod = if resource == protocol.PAGE_POST || resource == protocol.KDB_POST || resource == protocol.REVIEW_POST {
+        agent.NET_METHOD_POST
+    } else {
+        agent.NET_METHOD_GET
+    }
+    agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, auditMethod, kind, auditUrl, replyStatus, if result.is_some() {
+        result.val.len
+    } else {
+        0usize
+    }, result.is_some(), false, lastFetchUsedVault)
+    if vaultEnabled && !anonymous && vaultSetCookieLen > 0 {
+        let cookieUrl = if *final_url_len > 0 {
+            final_url_out[0..* final_url_len].as_str().bytes()
+        } else {
+            url
+        }
+        vaultStoreSetCookies(cookieUrl, vaultSetCookieBuf[0..vaultSetCookieLen])
+        wipeBytes(vaultSetCookieBuf[0..vaultSetCookieLen])
+        vaultSetCookieLen = 0
+    }
+    return result
 }
 
 func fetchMessage(policy: &protocol.PolicyEnvelope, url: []u8, cert: []u8, form: []u8, mut req: []mut u8) -> usize {
+    return fetchMessageAuth(policy, url, cert, form, b"", b"", false, req)
+}
+
+func fetchMessageAuth(policy: &protocol.PolicyEnvelope, url: []u8, cert: []u8, form: []u8, cookie: []u8, auth: []u8, withAuth: bool, mut req: []mut u8) -> usize {
     var rp = protocol.PutField(req, 0, url)
     if rp == 0 {
         return 0
@@ -308,10 +400,27 @@ func fetchMessage(policy: &protocol.PolicyEnvelope, url: []u8, cert: []u8, form:
     if rp == 0 {
         return 0
     }
+    if withAuth {
+        rp = protocol.PutField(req, rp, cookie)
+        if rp == 0 {
+            return 0
+        }
+        rp = protocol.PutField(req, rp, auth)
+        if rp == 0 {
+            return 0
+        }
+    }
     return protocol.EncodeHosts(policy, req, rp)
 }
 
 func unpackFetch(policy: &protocol.PolicyEnvelope, resp: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize) -> ?[]u8 {
+    var unused: [0]u8
+    var unusedLen: usize
+    return unpackFetchCookies(policy, resp, body_out, final_url_out, final_url_len, unused[..], &mut unusedLen)
+}
+
+func unpackFetchCookies(policy: &protocol.PolicyEnvelope, resp: []u8, mut body_out: []mut u8, mut final_url_out: []mut u8, final_url_len: &mut usize, mut cookies_out: []mut u8, cookies_len: &mut usize) -> ?[]u8 {
+    *cookies_len = 0
     if resp.len < 6 {
         return none
     }
@@ -323,6 +432,12 @@ func unpackFetch(policy: &protocol.PolicyEnvelope, resp: []u8, mut body_out: []m
     }
     if finalUrl.val.len > final_url_out.len {
         return none
+    }
+    if cookies_out.len > 0 && next < resp.len {
+        let ckOpt = protocol.ReadField(resp, next, &mut next)
+        if ckOpt.is_some() && ckOpt.val.len <= cookies_out.len {
+            *cookies_len = text.Put(cookies_out, 0, ckOpt.val)
+        }
     }
     * final_url_len = text.Put(final_url_out, 0, finalUrl.val)
     let _c = text.Put(body_out, 0, bodyOpt.val)
@@ -380,7 +495,8 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
     var finalUrl: [2048]u8
     var finalLen: usize
     let html = fetchViaNetBroker(broker, policy, target, 0, b"", body[..], finalUrl[..], &mut finalLen)
-    if html.is_none() || !loadHtml(origin, html.val, finalUrl[..finalLen], broker, policy, true) {
+    let usedVault = lastFetchUsedVault
+    if html.is_none() || !loadHtml(origin, html.val, finalUrl[..finalLen], broker, policy, true && !usedVault) {
         return false
     }
     * urlLen = text.Put(url[..], 0, finalUrl[0..finalLen])
@@ -388,7 +504,7 @@ func loadTarget(target: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cel
     return fragment.is_none() || jumpTo(origin, finalUrl[fragment.val + 1..finalLen])
 }
 
-func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     desk.tabs[desk.active].edited = true
     var href: [protocol.FORM_REQUEST]u8
     // Keep agent Enter distinct from physical input when authorizing POST.
@@ -422,7 +538,7 @@ func interact(op: u8, payload: []u8, policy: &protocol.PolicyEnvelope, origin: &
     return n > 0 && navigate(target[0..n], policy, origin, broker, url, urlLen)
 }
 
-func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     if !policy.allow_mutate {
         return false
     }
@@ -445,7 +561,7 @@ func mutate(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &m
 
 // Only a direct activation can submit a form. Resolve the target again
 // against the supervisor's document URL and never replay a POST on redirect.
-func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     let managed = packet[0] == protocol.KDB_POST
     var next: usize
     let action = protocol.ReadField(packet, 1, &mut next)
@@ -464,7 +580,7 @@ func sendForm(packet: []u8, allowed: bool, policy: &protocol.PolicyEnvelope, ori
 
 // Direct and managed submissions stay same-origin. A reviewed form goes
 // through reviewedExchange so a redirect requires a fresh decision.
-func submitForm(managed: bool, target: []u8, data: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func submitForm(managed: bool, target: []u8, data: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     let base = url[..* urlLen]
     let body = resourceBody[..protocol.DOCUMENT_BYTES]
     var final: [2048]u8
@@ -488,6 +604,13 @@ func submitForm(managed: bool, target: []u8, data: []u8, policy: &protocol.Polic
     }
     if size == 0 || !loadHtml(origin, body[..size], target, broker, policy, false) {
         return false
+    }
+    if !managed && target.len != 0 {
+        var entry = agent.MakeReceipt(b"direct_post", b"applied", desk.tabs[desk.active].id, 0u32, 0u32, 0u32, 0u32, 0u32, 200u16, false, lastFetchUsedVault, b"POST", target, clock.wall_ns() / 1000000000u64)
+        agent.Sha256Bytes(data, &mut entry.body_sha256)
+        agent.Sha256Bytes(body[..size], &mut entry.after_sha256)
+        agent.AppendReceipt(&mut receiptLog, &entry)
+        saveReceipt()
     }
     * urlLen = text.Put(url[..], 0, target)
     compositor.Visit(&mut desk, url[..* urlLen])
@@ -588,6 +711,126 @@ func fetchPair(base: []u8, packet: []u8, broker: &mut cell.CellHandle, policy: &
             * budget -= n
         }
         pos = protocol.PutField(out, pos, data[..n])
+    }
+    return pos
+}
+
+var assetPairBuf0: [262144]u8
+
+var assetPairBuf1: [262144]u8
+
+func fetchAssetPair(base: []u8, packet: []u8, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, mut out: []mut u8, budget: &mut usize) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+    if packet.len < 10 {
+        return 0
+    }
+    let kinds = [packet[0], packet[1]]
+    if (kinds[0] != protocol.STYLE && kinds[0] != protocol.IMAGE) || (kinds[1] != protocol.STYLE && kinds[1] != protocol.IMAGE) {
+        return 0
+    }
+    var offset: usize = 2
+    var paths: [2][2048]u8
+    var lengths: [2]usize
+    for i in 0..2 {
+        let ref = protocol.ReadField(packet, offset, &mut offset)
+        if ref.is_none() {
+            return 0
+        }
+        let n = protocol.ResourceUrl(base, ref.val, paths[i][..])
+        if n != 0 && protocol.CheckNavigation(policy, paths[i][..n]).err == 0 {
+            lengths[i] = n
+        }
+    }
+    if offset != packet.len {
+        return 0
+    }
+    var gotLen: [2]usize
+    var cached: [2]bool
+    for i in 0..2 {
+        if lengths[i] > 0 {
+            let url = paths[i][..lengths[i]]
+            let hit = if i == 0 {
+                cacheLookup(base, kinds[0], url, assetPairBuf0[..])
+            } else {
+                cacheLookup(base, kinds[1], url, assetPairBuf1[..])
+            }
+            if hit.is_some() {
+                gotLen[i] = hit.val
+                cached[i] = true
+                agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kinds[i], url, 200u16, hit.val, true, true, false)
+            }
+        }
+    }
+    var pending = false
+    if !cached[0] && !cached[1] && lengths[0] > 0 && lengths[1] > 0 && publicSize == 0 && !vaultEnabled && parallelBroker() {
+        var message: [8192]u8
+        let mLen = fetchMessage(policy, paths[1][..lengths[1]], b"", b"", message[..])
+        let flags = (kinds[1] << 1u8) | (if policy.allow_local {
+            1u8
+        } else {
+            0u8
+        })
+        pending = mLen != 0 && sendIpc(&mut secondBroker, protocol.OP_NET_FETCH, flags, message[..mLen])
+    }
+    if !cached[0] && lengths[0] > 0 {
+        var final0: [2048]u8
+        var finalLen0: usize
+        let url0 = paths[0][..lengths[0]]
+        let res0 = fetchViaNetBroker(broker, policy, url0, kinds[0], b"", assetPairBuf0[..], final0[..], &mut finalLen0)
+        if res0.is_some() && text.Equal(final0[..finalLen0], url0) {
+            gotLen[0] = res0.val.len
+            if (lastIpcFlags & 2u8) != 0u8 {
+                cacheStore(base, kinds[0], url0, assetPairBuf0[..gotLen[0]])
+            }
+        }
+    }
+    if !cached[1] && lengths[1] > 0 {
+        var final1: [2048]u8
+        var finalLen1: usize
+        let url1 = paths[1][..lengths[1]]
+        if pending {
+            let resp = receiveIpc(&mut secondBroker, fetchReply[..262144 + 4096])
+            let stCode = if resp.is_some() && resp.val.len >= 2 {
+                protocol.GetU16Le(resp.val, 0)
+            } else {
+                0u16
+            }
+            let rFlags = lastIpcFlags
+            if resp.is_some() {
+                let res1 = unpackFetch(policy, resp.val, assetPairBuf1[..], final1[..], &mut finalLen1)
+                if res1.is_some() && text.Equal(final1[..finalLen1], url1) {
+                    gotLen[1] = res1.val.len
+                    agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kinds[1], url1, stCode, gotLen[1], true, false, false)
+                    if (rFlags & 2u8) != 0u8 {
+                        cacheStore(base, kinds[1], url1, assetPairBuf1[..gotLen[1]])
+                    }
+                } else {
+                    agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kinds[1], url1, stCode, 0, false, false, false)
+                }
+            } else {
+                agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kinds[1], url1, 0u16, 0, false, false, false)
+            }
+        } else {
+            let res1 = fetchViaNetBroker(broker, policy, url1, kinds[1], b"", assetPairBuf1[..], final1[..], &mut finalLen1)
+            if res1.is_some() && text.Equal(final1[..finalLen1], url1) {
+                gotLen[1] = res1.val.len
+                if (lastIpcFlags & 2u8) != 0u8 {
+                    cacheStore(base, kinds[1], url1, assetPairBuf1[..gotLen[1]])
+                }
+            }
+        }
+    }
+    var pos: usize
+    for i in 0..2 {
+        if gotLen[i] <= *budget {
+            *budget -= gotLen[i]
+        } else {
+            gotLen[i] = 0
+        }
+        if i == 0 {
+            pos = protocol.PutField(out, pos, assetPairBuf0[..gotLen[0]])
+        } else {
+            pos = protocol.PutField(out, pos, assetPairBuf1[..gotLen[1]])
+        }
     }
     return pos
 }

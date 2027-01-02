@@ -51,7 +51,7 @@ func fetchMode(vm: &Runtime, headers: Value, post: bool) -> i32 {
     return mode
 }
 
-func fetchOptions(vm: &Runtime, options: Value, cross: bool, job: &mut JsJob) -> bool {
+func fetchOptions(vm: &mut Runtime, options: Value, cross: bool, job: &mut JsJob) -> bool {
     var post = false
     var omit = false
     var headers: Value
@@ -69,6 +69,13 @@ func fetchOptions(vm: &Runtime, options: Value, cross: bool, job: &mut JsJob) ->
             let value = field.value
             if name == "headers" {
                 headers = value
+            } else if name == "signal" {
+                if value.kind != JAbortSig && value.kind != JUndefined && value.kind != JNull {
+                    return false
+                }
+                if value.kind == JAbortSig && truth(property(vm, value, b"aborted")) {
+                    return false
+                }
             } else if name == "body" && (value.kind == JNull || value.kind == JUndefined) {
                 // No payload.
             } else if value.kind != JString {

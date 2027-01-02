@@ -95,6 +95,213 @@ func parsePx(raw: []u8) -> i32 {
     }
 }
 
+func parseSignedPx(raw: []u8) -> ?i32 {
+    let s = text.TrimAscii(raw)
+    if s.len == 0 {
+        return none
+    }
+    var i: usize
+    var neg = false
+    if s[0] == 45u8 {
+        neg = true
+        i = 1
+    } else if s[0] == 43u8 {
+        i = 1
+    }
+    var val: i32
+    var got = false
+    while i < s.len {
+        let c = s[i]
+        if c >= 48u8 && c <= 57u8 {
+            val = val * 10i32 + ((c - 48u8) as i32)
+            if val > 2000i32 {
+                val = 2000i32
+            }
+            got = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if !got {
+        return none
+    }
+    return some(if neg {
+        -val
+    } else {
+        val
+    })
+}
+
+func splitTopLevelComma(s: []u8, pos: &mut usize) -> []u8 {
+    let start = *pos
+    var depth: i32
+    while *pos < s.len {
+        let c = s[*pos]
+        if c == 40u8 {
+            depth += 1
+        } else if c == 41u8 && depth > 0 {
+            depth -= 1
+        } else if c == 44u8 && depth == 0 {
+            let part = text.TrimAscii(s[start..*pos])
+            *pos += 1
+            return part
+        }
+        *pos += 1
+    }
+    return text.TrimAscii(s[start..s.len])
+}
+
+func parseGradientStop(raw: []u8) -> ?u32 {
+    var s = text.TrimAscii(raw)
+    if s.len == 0 {
+        return none
+    }
+    // Strip trailing percentage/length stop position outside parentheses.
+    var depth: i32
+    var cut = s.len
+    for i in 0..s.len {
+        let c = s[i]
+        if c == 40u8 {
+            depth += 1
+        } else if c == 41u8 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && (c == 32u8 || c == 9u8) && i > 0 {
+            cut = i
+            break
+        }
+    }
+    return ParseColor(s[0..cut])
+}
+
+func parseLinearGradient(val: []u8, c1Out: &mut u32, c2Out: &mut u32, horizOut: &mut bool) -> bool {
+    let s = text.TrimAscii(val)
+    if s.len < 18 || s[s.len - 1] != 41u8 || !protocol.eqAsciiCI(s[0..16], b"linear-gradient(") {
+        return false
+    }
+    let inner = s[16..s.len - 1]
+    var pos: usize
+    var first = splitTopLevelComma(inner, &mut pos)
+    var horiz = false
+    var reverse = false
+    if protocol.eqAsciiCI(first, b"to right") || protocol.eqAsciiCI(first, b"90deg") {
+        horiz = true
+        first = splitTopLevelComma(inner, &mut pos)
+    } else if protocol.eqAsciiCI(first, b"to left") || protocol.eqAsciiCI(first, b"270deg") {
+        horiz = true
+        reverse = true
+        first = splitTopLevelComma(inner, &mut pos)
+    } else if protocol.eqAsciiCI(first, b"to top") || protocol.eqAsciiCI(first, b"0deg") {
+        reverse = true
+        first = splitTopLevelComma(inner, &mut pos)
+    } else if protocol.eqAsciiCI(first, b"to bottom") || protocol.eqAsciiCI(first, b"180deg") {
+        first = splitTopLevelComma(inner, &mut pos)
+    }
+    let startCol = parseGradientStop(first)
+    if startCol.is_none() {
+        return false
+    }
+    var lastPart: []u8 = b""
+    while pos < inner.len {
+        let p = splitTopLevelComma(inner, &mut pos)
+        if p.len > 0 {
+            lastPart = p
+        }
+    }
+    let endCol = parseGradientStop(lastPart)
+    if endCol.is_none() {
+        return false
+    }
+    if reverse {
+        *c1Out = endCol.val
+        *c2Out = startCol.val
+    } else {
+        *c1Out = startCol.val
+        *c2Out = endCol.val
+    }
+    *horizOut = horiz
+    return true
+}
+
+func parseBoxShadow(node: &mut DomNode, raw: []u8) {
+    let s = text.TrimAscii(raw)
+    if protocol.eqAsciiCI(s, b"none") || s.len == 0 {
+        node.hasShadow = false
+        return
+    }
+    var toks: [6][]u8
+    var count: usize
+    var i: usize
+    while i < s.len && count < 6 {
+        while i < s.len && isWs(s[i]) {
+            i += 1
+        }
+        if i >= s.len {
+            break
+        }
+        let start = i
+        var depth: i32
+        while i < s.len && (depth > 0 || !isWs(s[i])) {
+            if s[i] == 40u8 {
+                depth += 1
+            } else if s[i] == 41u8 && depth > 0 {
+                depth -= 1
+            }
+            i += 1
+        }
+        toks[count] = s[start..i]
+        count += 1
+    }
+    var nums: [4]i32
+    var numCount: usize
+    var color: u32 = 0x000000u32
+    for t in 0..count {
+        if protocol.eqAsciiCI(toks[t], b"inset") {
+            return
+        }
+        let c = ParseColor(toks[t])
+        if c.is_some() {
+            color = c.val
+        } else if numCount < 4 {
+            let v = parseSignedPx(toks[t])
+            if v.is_some() {
+                nums[numCount] = v.val
+                numCount += 1
+            }
+        }
+    }
+    if numCount < 2 {
+        return
+    }
+    var ox = nums[0]
+    if ox < -32i32 {
+        ox = -32i32
+    } else if ox > 32i32 {
+        ox = 32i32
+    }
+    var oy = nums[1]
+    if oy < -32i32 {
+        oy = -32i32
+    } else if oy > 32i32 {
+        oy = 32i32
+    }
+    var blur = if numCount >= 3 {
+        nums[2]
+    } else {
+        0i32
+    }
+    if blur < 0i32 {
+        blur = 0i32
+    } else if blur > 24i32 {
+        blur = 24i32
+    }
+    node.hasShadow = true
+    node.shadowX = ox as i8
+    node.shadowY = oy as i8
+    node.shadowBlur = blur as u8
+    node.shadowColor = color
+}
+
 func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
     let node = &mut doc.nodes[idx as usize]
     let em = protocol.FontSize(node.font_scale)
@@ -144,6 +351,62 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         } else {
             0i32
         }
+    } else if protocol.eqAsciiCI(prop, b"border-radius") {
+        let r = parsePx(val)
+        node.borderRadius = if r > 32i32 {
+            32u8
+        } else if r < 0i32 {
+            0u8
+        } else {
+            r as u8
+        }
+    } else if protocol.eqAsciiCI(prop, b"opacity") {
+        var s = text.TrimAscii(val)
+        if s.len > 0 {
+            var whole: u32
+            var frac: u32
+            var scale: u32 = 1u32
+            var dot = false
+            var ok = false
+            for i in 0..s.len {
+                let c = s[i]
+                if c == 46u8 && !dot {
+                    dot = true
+                } else if c >= 48u8 && c <= 57u8 {
+                    ok = true
+                    let d = (c - 48u8) as u32
+                    if !dot {
+                        whole = whole * 10u32 + d
+                    } else if scale < 1000u32 {
+                        frac = frac * 10u32 + d
+                        scale *= 10u32
+                    }
+                } else {
+                    break
+                }
+            }
+            if ok {
+                if whole >= 1u32 {
+                    node.opacity = 255u8
+                } else {
+                    let v = (frac * 255u32 + scale / 2u32) / scale
+                    node.opacity = if v > 255u32 {
+                        255u8
+                    } else {
+                        v as u8
+                    }
+                }
+            }
+        }
+    } else if protocol.eqAsciiCI(prop, b"overflow") || protocol.eqAsciiCI(prop, b"overflow-x") || protocol.eqAsciiCI(prop, b"overflow-y") {
+        let s = text.TrimAscii(val)
+        if protocol.eqAsciiCI(s, b"hidden") || protocol.eqAsciiCI(s, b"clip") {
+            node.overflowHidden = true
+        } else if protocol.eqAsciiCI(s, b"visible") {
+            node.overflowHidden = false
+        }
+    } else if protocol.eqAsciiCI(prop, b"box-shadow") {
+        parseBoxShadow(node, val)
     } else if protocol.eqAsciiCI(prop, b"clip") {
         node.clipped = text.Equal(val, b"rect(0,0,0,0)") || text.Equal(val, b"rect(0 0 0 0)") || text.Equal(val, b"rect(0, 0, 0, 0)")
     } else if protocol.eqAsciiCI(prop, b"transform") {
@@ -199,13 +462,26 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         node.gridArea = areaName(doc, val)
     } else if protocol.eqAsciiCI(prop, b"grid-template-columns") || protocol.eqAsciiCI(prop, b"grid-template") || protocol.eqAsciiCI(prop, b"grid-template-areas") || protocol.eqAsciiCI(prop, b"column-gap") {
         setGrid(doc, idx, prop, val, em)
-    } else if protocol.eqAsciiCI(prop, b"background") || protocol.eqAsciiCI(prop, b"background-color") {
-        let c = ParseColor(val)
-        if c.is_some() {
-            doc.nodes[idx as usize].bg = c.val
+    } else if protocol.eqAsciiCI(prop, b"background") || protocol.eqAsciiCI(prop, b"background-color") || protocol.eqAsciiCI(prop, b"background-image") {
+        var c1: u32
+        var c2: u32
+        var horiz = false
+        if parseLinearGradient(val, &mut c1, &mut c2, &mut horiz) {
+            doc.nodes[idx as usize].bg = c1
             doc.nodes[idx as usize].has_bg = true
-        } else if protocol.eqAsciiCI(val, b"transparent") {
-            node.has_bg = false
+            doc.nodes[idx as usize].hasGrad = true
+            doc.nodes[idx as usize].gradEnd = c2
+            doc.nodes[idx as usize].gradHorizontal = horiz
+        } else {
+            let c = ParseColor(val)
+            if c.is_some() {
+                doc.nodes[idx as usize].bg = c.val
+                doc.nodes[idx as usize].has_bg = true
+                doc.nodes[idx as usize].hasGrad = false
+            } else if protocol.eqAsciiCI(val, b"transparent") {
+                node.has_bg = false
+                node.hasGrad = false
+            }
         }
     } else if protocol.eqAsciiCI(prop, b"color") {
         let c = ParseColor(val)
@@ -472,6 +748,17 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         node.rightEdge = false
         node.backgroundKey = 0
         node.skipFill = parent.skipFill
+        node.borderRadius = 0u8
+        node.opacity = 255u8
+        node.overflowHidden = false
+        node.hasShadow = false
+        node.shadowX = 0i8
+        node.shadowY = 0i8
+        node.shadowBlur = 0u8
+        node.shadowColor = 0u32
+        node.hasGrad = false
+        node.gradEnd = 0u32
+        node.gradHorizontal = false
         node.flex_row = true
         node.fg = parent.fg
         node.font_scale = parent.font_scale

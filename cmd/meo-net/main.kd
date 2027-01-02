@@ -18,11 +18,15 @@ var tx: [protocol.SCRIPT_BYTES + 4096]u8
 
 var rx: [protocol.SCRIPT_FRAME]u8
 
-func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
-    let n = protocol.EncodeMsg(op, 0u8, payload, out[..])
+func sendRespFlags(op: u8, flags: u8, payload: []u8) uses /io/stdout:wo {
+    let n = protocol.EncodeMsg(op, flags, payload, out[..])
     if n > 0 {
         let _w = cell.WriteFrameStdio(out[0..n], out.len)
     }
+}
+
+func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
+    sendRespFlags(op, 0u8, payload)
 }
 
 func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
@@ -57,6 +61,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
         }
         let pay = payOpt.val
         if hdr.op == protocol.OP_QUIT {
+            netbroker.ClosePool()
             sendResp(protocol.OP_RESP_OK, b"bye")
             break
         }
@@ -81,7 +86,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
         }
         if hdr.op == protocol.OP_NET_FETCH && pay.len <= 65536 {
             var policy = protocol.DefaultPolicy()
-            if (hdr.flags & 1u8) != 0u8 {
+            if (hdr.flags & 1u8) != 0u8 && (hdr.flags & 128u8) == 0u8 {
                 policy.allow_local = true
             }
             var next: usize
@@ -92,7 +97,9 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             }
             let certOpt = protocol.ReadField(pay, next, &mut next)
             let form = protocol.ReadField(pay, next, &mut next)
-            transport.resource = hdr.flags >> 1u8
+            let hasAuth = (hdr.flags & 128u8) != 0u8
+            let lowFlags = hdr.flags & 127u8
+            transport.resource = lowFlags >> 1u8
             let maximum = if transport.resource == protocol.REVIEW_POST {
                 protocol.REVIEW_FORM_BYTES
             } else {
@@ -103,9 +110,24 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
                 continue
             }
             transport.form = form.val
+            transport.cookie = b""
+            transport.auth = b""
+            if hasAuth {
+                let ckOpt = protocol.ReadField(pay, next, &mut next)
+                let auOpt = protocol.ReadField(pay, next, &mut next)
+                if ckOpt.is_none() || auOpt.is_none() || ckOpt.val.len > 4096 || auOpt.val.len > 1024 {
+                    sendResp(protocol.OP_RESP_ERR, b"invalid auth fields")
+                    continue
+                }
+                transport.cookie = ckOpt.val
+                transport.auth = auOpt.val
+            }
             if certOpt.is_none() || !protocol.DecodeHosts(&mut policy, pay[next..pay.len]) {
                 sendResp(protocol.OP_RESP_ERR, b"missing navigation policy")
                 continue
+            }
+            if (lowFlags & 1u8) != 0u8 {
+                policy.allow_local = true
             }
             let cert = certOpt.val
             var resp: netbroker.FetchResponse
@@ -138,7 +160,17 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             tp = 2
             tp = protocol.PutField(tx[..], tp, resp.final_url_buf[0..resp.final_url_len])
             tp = protocol.PutField(tx[..], tp, body[0..resp.body_len])
-            sendResp(protocol.OP_RESP_OK, tx[0..tp])
+            var rFlags: u8
+            if resp.set_cookie_len > 0 && tp + 4 + resp.set_cookie_len <= tx.len {
+                tp = protocol.PutField(tx[..], tp, resp.set_cookie_buf[0..resp.set_cookie_len])
+                rFlags |= 1u8
+            }
+            if resp.cacheable {
+                rFlags |= 2u8
+            }
+            sendRespFlags(protocol.OP_RESP_OK, rFlags, tx[0..tp])
+            transport.cookie = b""
+            transport.auth = b""
             continue
         }
         sendResp(protocol.OP_RESP_ERR, b"unknown op")

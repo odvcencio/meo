@@ -1,5 +1,7 @@
 pkg meo.engine
 
+import std.math
+
 // Paths are work-bounded independently of the image byte and pixel limits.
 // Each scan line records edge crossings in increasing x order, including
 // their direction for the nonzero winding rule.
@@ -85,7 +87,98 @@ func cubic(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
     return u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
 }
 
+func emitSeg(r: &mut PathRaster, stroke: bool, halfW: f64, color: u32, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    if stroke {
+        return strokeSegment(r, ax, ay, bx, by, halfW, color)
+    }
+    return pathEdge(r, ax, ay, bx, by)
+}
+
+// SVG 1.1 Appendix F.6.5 endpoint-to-center elliptical arc flattening (16 segments).
+func emitArc(r: &mut PathRaster, stroke: bool, halfW: f64, color: u32, x1: f64, y1: f64, rxIn: f64, ryIn: f64, rotDeg: f64, largeArc: bool, sweep: bool, x2: f64, y2: f64) -> bool {
+    if x1 == x2 && y1 == y2 {
+        return true
+    }
+    var rx = if rxIn < 0.0 {
+        -rxIn
+    } else {
+        rxIn
+    }
+    var ry = if ryIn < 0.0 {
+        -ryIn
+    } else {
+        ryIn
+    }
+    if rx <= 0.0001 || ry <= 0.0001 {
+        return emitSeg(r, stroke, halfW, color, x1, y1, x2, y2)
+    }
+    let pi = 3.14159265358979323846
+    let phi = rotDeg * pi / 180.0
+    let cosPhi = math.CosF64(phi)
+    let sinPhi = math.SinF64(phi)
+    let dx2 = (x1 - x2) * 0.5
+    let dy2 = (y1 - y2) * 0.5
+    let x1p = cosPhi * dx2 + sinPhi * dy2
+    let y1p = -sinPhi * dx2 + cosPhi * dy2
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0 {
+        let s = math.SqrtF64(lam)
+        rx *= s
+        ry *= s
+    }
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let denom = rx2 * y1p2 + ry2 * x1p2
+    var coef = 0.0
+    if denom > 0.0 {
+        var num = rx2 * ry2 - denom
+        if num < 0.0 {
+            num = 0.0
+        }
+        coef = math.SqrtF64(num / denom)
+    }
+    if largeArc == sweep {
+        coef = -coef
+    }
+    let cxp = coef * rx * y1p / ry
+    let cyp = -coef * ry * x1p / rx
+    let cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5
+    let cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = math.Atan2F64(uy, ux)
+    var dTheta = math.Atan2F64(ux * vy - uy * vx, ux * vx + uy * vy)
+    if !sweep && dTheta > 0.0 {
+        dTheta -= 2.0 * pi
+    } else if sweep && dTheta < 0.0 {
+        dTheta += 2.0 * pi
+    }
+    var lastX = x1
+    var lastY = y1
+    for step in 1..17 {
+        let ang = theta1 + dTheta * (step as f64 / 16.0)
+        let ca = math.CosF64(ang)
+        let sa = math.SinF64(ang)
+        let px = cosPhi * rx * ca - sinPhi * ry * sa + cx
+        let py = sinPhi * rx * ca + cosPhi * ry * sa + cy
+        if !emitSeg(r, stroke, halfW, color, lastX, lastY, px, py) {
+            return false
+        }
+        lastX = px
+        lastY = py
+    }
+    return true
+}
+
 func tracePath(r: &mut PathRaster, s: []u8) -> bool {
+    return tracePathMode(r, s, false, 0.0, 0u32)
+}
+
+func tracePathMode(r: &mut PathRaster, s: []u8, stroke: bool, halfW: f64, color: u32) -> bool {
     var pos: usize
     var op: u8
     var x: f64
@@ -110,7 +203,7 @@ func tracePath(r: &mut PathRaster, s: []u8) -> bool {
             return false
         }
         if cmd == 122 {
-            if !pathEdge(r, x, y, startX, startY) {
+            if !emitSeg(r, stroke, halfW, color, x, y, startX, startY) {
                 return false
             }
             x = startX
@@ -128,12 +221,13 @@ func tracePath(r: &mut PathRaster, s: []u8) -> bool {
             115u8 => 4usize,
             113u8 => 4usize,
             99u8 => 6usize,
+            97u8 => 7usize,
             _ => 0usize,
         }
         if n == 0 {
             return false
         }
-        var coords: [6]f64
+        var coords: [7]f64
         for i in 0..n {
             let v = coordinate(s, &mut pos)
             if v.is_none() {
@@ -141,10 +235,18 @@ func tracePath(r: &mut PathRaster, s: []u8) -> bool {
             }
             coords[i] = v.val
             if relative {
-                coords[i] += if i % 2 == 1 || cmd == 118 {
-                    y
+                if cmd == 97u8 {
+                    if i == 5 {
+                        coords[i] += x
+                    } else if i == 6 {
+                        coords[i] += y
+                    }
                 } else {
-                    x
+                    coords[i] += if i % 2 == 1 || cmd == 118 {
+                        y
+                    } else {
+                        x
+                    }
                 }
             }
         }
@@ -160,8 +262,12 @@ func tracePath(r: &mut PathRaster, s: []u8) -> bool {
         } else {
             coords[n - 1]
         }
-        if cmd == 109 {
-            if started && !pathEdge(r, x, y, startX, startY) {
+        if cmd == 97u8 {
+            if !emitArc(r, stroke, halfW, color, x, y, coords[0], coords[1], coords[2], coords[3] != 0.0, coords[4] != 0.0, dx, dy) {
+                return false
+            }
+        } else if cmd == 109 {
+            if started && !stroke && !emitSeg(r, stroke, halfW, color, x, y, startX, startY) {
                 return false
             }
             startX = dx
@@ -197,7 +303,7 @@ func tracePath(r: &mut PathRaster, s: []u8) -> bool {
                 let t = step as f64 / 8.0
                 let px = cubic(x, a, c, dx, t)
                 let py = cubic(y, b, d, dy, t)
-                if !pathEdge(r, lastX, lastY, px, py) {
+                if !emitSeg(r, stroke, halfW, color, lastX, lastY, px, py) {
                     return false
                 }
                 lastX = px
@@ -205,17 +311,96 @@ func tracePath(r: &mut PathRaster, s: []u8) -> bool {
             }
             reflectX = 2.0 * dx - c
             reflectY = 2.0 * dy - d
-        } else if !pathEdge(r, x, y, dx, dy) {
+        } else if !emitSeg(r, stroke, halfW, color, x, y, dx, dy) {
             return false
         }
         x = dx
         y = dy
-        if n < 4 || cmd == 113 {
+        if n < 4 || cmd == 113 || cmd == 97u8 {
             reflectX = x
             reflectY = y
         }
     }
-    return started && pathEdge(r, x, y, startX, startY)
+    return started && (stroke || emitSeg(r, stroke, halfW, color, x, y, startX, startY))
+}
+
+func strokeSegment(r: &mut PathRaster, ax: f64, ay: f64, bx: f64, by: f64, halfW: f64, color: u32) -> bool {
+    let dx = bx - ax
+    let dy = by - ay
+    let d2 = dx * dx + dy * dy
+    if d2 <= 0.0001 {
+        return true
+    }
+    let len = math.SqrtF64(d2)
+    let nx = -dy * halfW / len
+    let ny = dx * halfW / len
+    let qx0 = (ax + nx - r.left) * r.sx
+    let qy0 = (ay + ny - r.top) * r.sy
+    let qx1 = (bx + nx - r.left) * r.sx
+    let qy1 = (by + ny - r.top) * r.sy
+    let qx2 = (bx - nx - r.left) * r.sx
+    let qy2 = (by - ny - r.top) * r.sy
+    let qx3 = (ax - nx - r.left) * r.sx
+    let qy3 = (ay - ny - r.top) * r.sy
+    var minY = qy0
+    if qy1 < minY { minY = qy1 }
+    if qy2 < minY { minY = qy2 }
+    if qy3 < minY { minY = qy3 }
+    var maxY = qy0
+    if qy1 > maxY { maxY = qy1 }
+    if qy2 > maxY { maxY = qy2 }
+    if qy3 > maxY { maxY = qy3 }
+    var y0 = if minY < 0.0 { 0usize } else { minY as usize }
+    var y1 = if maxY < 0.0 { 0usize } else { maxY as usize + 1 }
+    if y1 > r.height { y1 = r.height }
+    if r.remaining < (y1 - y0) * 4 {
+        return false
+    }
+    let pxs = [qx0, qx1, qx2, qx3]
+    let pys = [qy0, qy1, qy2, qy3]
+    var y = y0
+    while y < y1 {
+        let scan = y as f64 + 0.5
+        var lo = r.width as f64
+        var hi = 0.0
+        var hits = 0
+        for e in 0..4 {
+            let e2 = (e + 1) % 4
+            let aY = pys[e]
+            let bY = pys[e2]
+            if (aY > scan) == (bY > scan) || aY == bY {
+                continue
+            }
+            let ix = pxs[e] + (scan - aY) * (pxs[e2] - pxs[e]) / (bY - aY)
+            if ix < lo { lo = ix }
+            if ix > hi { hi = ix }
+            hits += 1
+        }
+        if hits >= 2 {
+            var x0 = if lo < 0.0 { 0usize } else { lo as usize }
+            var x1 = if hi < 0.0 { 0usize } else { hi as usize + 1 }
+            if x1 > r.width { x1 = r.width }
+            var x = x0
+            while x < x1 {
+                canvas[y * r.width + x] = color | 0xff000000u32
+                x += 1
+            }
+        }
+        r.remaining -= 1
+        y += 1
+    }
+    return true
+}
+
+func strokePath(r: &mut PathRaster, s: []u8, color: u32, width: f64) -> bool {
+    var halfW = width * 0.5
+    if halfW < 0.5 {
+        halfW = 0.5
+    }
+    if halfW > 8.0 {
+        halfW = 8.0
+    }
+    return tracePathMode(r, s, true, halfW, color)
 }
 
 func fillPath(r: &mut PathRaster, data: []u8, color: u32, evenOdd: bool) -> bool {

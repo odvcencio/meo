@@ -6,6 +6,8 @@ struct Observer {
     target: i32,
     subtree: bool,
     text: bool,
+    attrs: bool,
+    children: bool,
 }
 
 func observerCall(vm: &mut Runtime, receiver: Value, method: str, args: []Value) -> Value {
@@ -20,7 +22,9 @@ func observerCall(vm: &mut Runtime, receiver: Value, method: str, args: []Value)
         }
         if method == "observe" && args.len == 2 && args[0].kind == JElement && objectLike(args[1]) {
             o.text = truth(property(vm, args[1], b"characterData"))
-            if !o.text && !truth(property(vm, args[1], b"childList")) {
+            o.attrs = truth(property(vm, args[1], b"attributes"))
+            o.children = truth(property(vm, args[1], b"childList"))
+            if !o.text && !o.attrs && !o.children {
                 return jsFail(vm)
             }
             o.target = args[0].n
@@ -30,6 +34,40 @@ func observerCall(vm: &mut Runtime, receiver: Value, method: str, args: []Value)
         return jsFail(vm)
     }
     return jsFail(vm)
+}
+
+func attrChange(vm: &mut Runtime, doc: &Document, elem: i32, attrName: []u8) {
+    for i in 0..vm.observers.len {
+        let watcher = vm.observers[i]
+        if !watcher.attrs || watcher.handle.kind == JUndefined || watcher.target < 0 {
+            continue
+        }
+        var ancestor = elem
+        while ancestor > 0 && watcher.subtree && ancestor != watcher.target {
+            ancestor = doc.nodes[ancestor as usize].parent
+        }
+        if ancestor != watcher.target {
+            continue
+        }
+        var list: Value
+        for j in 0..vm.jobCount {
+            let job = &vm.jobs[j]
+            if job.kind == Microtask && same(vm, job.key, watcher.handle) {
+                list = job.depends
+                break
+            }
+        }
+        if list.kind == JUndefined {
+            list = allocObject(vm, JArray, 0)
+            let fn = vm.objects[watcher.handle.n as usize].bound
+            let _job = queueJs(vm, JsJob.{ kind: Microtask, fn: fn, key: watcher.handle, depends: list })
+        }
+        let record = allocObject(vm, JObject, 0)
+        putMember(vm, record.n as usize, jsString(vm, b"type"), jsString(vm, b"attributes"))
+        putMember(vm, record.n as usize, jsString(vm, b"target"), element(elem))
+        putMember(vm, record.n as usize, jsString(vm, b"attributeName"), jsString(vm, attrName))
+        jsPush(vm, list, record)
+    }
 }
 
 func newObserver(vm: &mut Runtime, fn: Value) -> Value {
@@ -55,7 +93,7 @@ func newObserver(vm: &mut Runtime, fn: Value) -> Value {
 func childChange(vm: &mut Runtime, doc: &Document, parent: i32, child: i32, added: bool) {
     for i in 0..vm.observers.len {
         let watcher = vm.observers[i]
-        if watcher.text != (child < 0) || watcher.handle.kind == JUndefined || watcher.target < 0 {
+        if (child < 0 && !watcher.text) || (child >= 0 && !watcher.children) || watcher.handle.kind == JUndefined || watcher.target < 0 {
             continue
         }
         var ancestor = parent
@@ -101,4 +139,56 @@ func childChange(vm: &mut Runtime, doc: &Document, parent: i32, child: i32, adde
         }
         jsPush(vm, list, record)
     }
+}
+
+func newViewportObserver(vm: &mut Runtime, kind: u8, fn: Value) -> Value {
+    if fn.kind != JFunction && fn.kind != JBound {
+        return jsFail(vm)
+    }
+    let handle = allocObject(vm, kind, 0)
+    if vm.failed {
+        return Value.{  }
+    }
+    vm.keep = true
+    vm.objects[handle.n as usize].bound = fn
+    return handle
+}
+
+func viewportObserverCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    if method == "unobserve" || method == "disconnect" {
+        return Value.{  }
+    }
+    if method == "takeRecords" {
+        return allocObject(vm, JArray, 0)
+    }
+    if method == "observe" && args.len >= 1 && args[0].kind == JElement {
+        let elem = args[0].n
+        if elem < 0 || (elem as usize) >= doc.node_count {
+            return jsFail(vm)
+        }
+        let rect = clientRect(vm, doc, elem)
+        let entry = allocObject(vm, JObject, 0)
+        putMember(vm, entry.n as usize, jsString(vm, b"target"), args[0])
+        if receiver.kind == JResizeObs {
+            putMember(vm, entry.n as usize, jsString(vm, b"contentRect"), rect)
+        } else {
+            let nd = doc.nodes[elem as usize]
+            let top = nd.ly - vm.scrollY
+            let visible = connected(doc, elem) && nd.display != DISP_NONE && nd.lw > 0 && nd.lh > 0 && top + nd.lh > 0 && top < 640
+            putMember(vm, entry.n as usize, jsString(vm, b"isIntersecting"), boolean(visible))
+            putMember(vm, entry.n as usize, jsString(vm, b"intersectionRatio"), num(if visible {
+                1i32
+            } else {
+                0i32
+            }))
+            putMember(vm, entry.n as usize, jsString(vm, b"boundingClientRect"), rect)
+        }
+        let list = allocObject(vm, JArray, 0)
+        jsPush(vm, list, entry)
+        let fn = vm.objects[receiver.n as usize].bound
+        let _job = queueJs(vm, JsJob.{ kind: Microtask, fn: fn, key: receiver, depends: list })
+        return Value.{  }
+    }
+    return jsFail(vm)
 }

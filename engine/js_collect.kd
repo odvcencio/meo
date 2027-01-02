@@ -24,7 +24,7 @@ func markObject(g: &mut LiveGraph, i: usize) {
 }
 
 func refersToObject(v: Value) -> bool {
-    return objectLike(v) || v.kind == JObserver || v.kind == JMap || v.kind == JSet || v.kind == JPromise
+    return objectLike(v) || v.kind == JObserver || v.kind == JMap || v.kind == JSet || v.kind == JPromise || v.kind == JAbortCtrl || v.kind == JAbortSig || v.kind == JResizeObs || v.kind == JInterObs
 }
 
 func markValue(g: &mut LiveGraph, v: Value) {
@@ -71,6 +71,9 @@ func collectFrames(vm: &mut Runtime) {
     }
     for i in 0..vm.observers.len {
         markValue(g, vm.observers[i].handle)
+    }
+    for i in 0..vm.historyLen {
+        markValue(g, vm.historyStates[i])
     }
     for i in 0..vm.scopes.len {
         markObject(g, vm.scopes[i])
@@ -195,6 +198,9 @@ func collectFrames(vm: &mut Runtime) {
     vm.symbols = g.objects[vm.symbols] as usize
     for i in 0..vm.observers.len {
         relocate(g, &mut vm.observers[i].handle)
+    }
+    for i in 0..vm.historyLen {
+        relocate(g, &mut vm.historyStates[i])
     }
     vm.result = Value.{  }
     vm.allocated = count

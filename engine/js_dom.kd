@@ -562,6 +562,10 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
             return
         }
     }
+    if obj.kind == JAbortSig && key.kind == JString && rawValue(vm, key).as_str() == "onabort" {
+        putMember(vm, obj.n as usize, key, value)
+        return
+    }
     if obj.kind == JAttr {
         let field = jsText(vm, key).as_str()
         if field == "value" || field == "nodeValue" || field == "textContent" {
@@ -709,8 +713,14 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         var buf: [200]u8
         let n = datasetKey(name, buf[..])
         ok = n > 0 && changeAttr(doc, obj.n, buf[..n].as_str(), val, false)
+        if ok {
+            attrChange(vm, doc, obj.n, buf[..n])
+        }
     } else if obj.kind == JStyle {
         ok = assignStyle(doc, obj.n, name.bytes(), val)
+        if ok {
+            attrChange(vm, doc, obj.n, b"style")
+        }
     } else if (name == "data" || name == "nodeValue") && doc.nodes[obj.n as usize].kind == NODE_TEXT {
         ok = SetNodeText(doc, obj.n, val)
         if ok {
@@ -771,12 +781,19 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
             }
         }
         ok = changeAttr(doc, obj.n, name, b"", !truth(value))
+        if ok {
+            attrChange(vm, doc, obj.n, name.bytes())
+        }
     } else {
-        ok = changeScriptAttr(doc, obj.n, if name == "className" {
+        let attrName = if name == "className" {
             "class"
         } else {
             name
-        }, val, false, rawValue(vm, vm.origin))
+        }
+        ok = changeScriptAttr(doc, obj.n, attrName, val, false, rawValue(vm, vm.origin))
+        if ok {
+            attrChange(vm, doc, obj.n, attrName.bytes())
+        }
     }
     if !ok {
         vm.failed = true
@@ -832,6 +849,7 @@ func classCall(vm: &mut Runtime, doc: &mut Document, idx: i32, method: str, args
         if !changeAttr(doc, idx, "class", out[..n], false) {
             return jsFail(vm)
         }
+        attrChange(vm, doc, idx, b"class")
         return boolean(true)
     }
     if method != "toggle" {
@@ -842,8 +860,11 @@ func classCall(vm: &mut Runtime, doc: &mut Document, idx: i32, method: str, args
     } else {
         !has
     }
-    if has != want && !setClassToken(doc, idx, token, want) {
-        return jsFail(vm)
+    if has != want {
+        if !setClassToken(doc, idx, token, want) {
+            return jsFail(vm)
+        }
+        attrChange(vm, doc, idx, b"class")
     }
     return boolean(want)
 }
@@ -904,8 +925,11 @@ func changeClassList(vm: &mut Runtime, doc: &mut Document, idx: i32, classes: []
             }
         }
     }
-    if !text.Equal(classes, out[..n]) && !changeAttr(doc, idx, "class", out[..n], false) {
-        return jsFail(vm)
+    if !text.Equal(classes, out[..n]) {
+        if !changeAttr(doc, idx, "class", out[..n], false) {
+            return jsFail(vm)
+        }
+        attrChange(vm, doc, idx, b"class")
     }
     return Value.{  }
 }
@@ -1299,6 +1323,7 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
             return jsFail(vm)
         }
         attr.code = idx as usize
+        attrChange(vm, doc, idx, name)
         return previous
     }
     if method == "getAttribute" || method == "hasAttribute" || method == "getAttributeNode" {
@@ -1333,6 +1358,7 @@ func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, ar
         if !changeScriptAttr(doc, idx, key.as_str(), val, remove, rawValue(vm, vm.origin)) {
             return jsFail(vm)
         }
+        attrChange(vm, doc, idx, key)
         return Value.{  }
     }
     if method == "querySelector" || method == "querySelectorAll" || method == "getElementsByTagName" || method == "getElementsByClassName" || method == "closest" || method == "matches" {

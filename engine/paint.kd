@@ -25,7 +25,11 @@ func emitCmd(ps: &mut PaintState, cmd: protocol.DrawCmd) {
 }
 
 func emitText(ps: &mut PaintState, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: i32, scale: u8, bold: bool, underline: bool, color: u32, txt: []u8) {
-    if txt.len == 0 || y >= vh || y + h <= 0i32 || x >= vw {
+    emitTextClipped(ps, 0i32, 0i32, vw, vh, x, y, w, h, scale, bold, underline, color, txt)
+}
+
+func emitTextClipped(ps: &mut PaintState, cx0: i32, cy0: i32, cx1: i32, cy1: i32, x: i32, y: i32, w: i32, h: i32, scale: u8, bold: bool, underline: bool, color: u32, txt: []u8) {
+    if txt.len == 0 || y >= cy1 || y + h <= cy0 || x >= cx1 || x + w <= cx0 {
         return
     }
     var off: usize
@@ -48,27 +52,37 @@ func emitText(ps: &mut PaintState, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: 
         if ps.cmd_count >= ps.cmds.len || ps.pool_len + chunk > ps.pool.len {
             return
         }
+        let maxW = cx1 - (x + advance)
+        if maxW <= 0i32 {
+            return
+        }
         let pOff = ps.pool_len
         let _end = text.Put(ps.pool[..], pOff, txt[off..off + chunk])
         ps.pool_len += chunk
-        let cw = if w - advance > protocol.DL_MAX_DIM {
+        var cw = if w - advance > protocol.DL_MAX_DIM {
             protocol.DL_MAX_DIM
         } else if w < advance {
             0i32
         } else {
             w - advance
         }
-        let ch = if h > protocol.DL_MAX_DIM {
+        if cw > maxW {
+            cw = maxW
+        }
+        var ch = if h > protocol.DL_MAX_DIM {
             protocol.DL_MAX_DIM
         } else if h < 0i32 {
             0i32
         } else {
             h
         }
+        if y + ch > cy1 {
+            ch = cy1 - y
+        }
         emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_TEXT_RUN, scale: scale, bold: bold, underline: underline, x: x + advance, y: y, w: cw, h: ch, color: color, text_off: pOff as u32, text_len: chunk as u32 })
         if off + chunk < txt.len {
             advance += protocol.Measure(txt[off..off + chunk], scale, bold)
-            if advance >= w || x + advance >= vw {
+            if advance >= w || x + advance >= cx1 {
                 return
             }
         }
@@ -77,6 +91,10 @@ func emitText(ps: &mut PaintState, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: 
 }
 
 func emitClippedRect(ps: &mut PaintState, kind: u8, vw: i32, vh: i32, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    emitClippedRectBox(ps, kind, 0i32, 0i32, vw, vh, x, y, w, h, color)
+}
+
+func emitClippedRectBox(ps: &mut PaintState, kind: u8, cx0: i32, cy0: i32, cx1: i32, cy1: i32, x: i32, y: i32, w: i32, h: i32, color: u32) {
     if w <= 0i32 || h <= 0i32 {
         return
     }
@@ -84,17 +102,17 @@ func emitClippedRect(ps: &mut PaintState, kind: u8, vw: i32, vh: i32, x: i32, y:
     var y0 = y
     var x1 = x + w
     var y1 = y + h
-    if x0 < 0i32 {
-        x0 = 0i32
+    if x0 < cx0 {
+        x0 = cx0
     }
-    if y0 < 0i32 {
-        y0 = 0i32
+    if y0 < cy0 {
+        y0 = cy0
     }
-    if x1 > vw {
-        x1 = vw
+    if x1 > cx1 {
+        x1 = cx1
     }
-    if y1 > vh {
-        y1 = vh
+    if y1 > cy1 {
+        y1 = cy1
     }
     if x1 <= x0 || y1 <= y0 {
         return
@@ -102,31 +120,150 @@ func emitClippedRect(ps: &mut PaintState, kind: u8, vw: i32, vh: i32, x: i32, y:
     emitCmd(ps, protocol.DrawCmd.{ kind: kind, scale: 0u8, bold: false, underline: false, x: x0, y: y0, w: x1 - x0, h: y1 - y0, color: color, text_off: 0u32, text_len: 0u32 })
 }
 
+func blendColor(fg: u32, bg: u32, alpha: u8) -> u32 {
+    if alpha >= 255u8 {
+        return fg
+    }
+    let a = alpha as u32
+    let inv = 255u32 - a
+    let r = (((fg >> 16u32) & 255u32) * a + ((bg >> 16u32) & 255u32) * inv + 127u32) / 255u32
+    let g = (((fg >> 8u32) & 255u32) * a + ((bg >> 8u32) & 255u32) * inv + 127u32) / 255u32
+    let b = ((fg & 255u32) * a + (bg & 255u32) * inv + 127u32) / 255u32
+    return (r << 16u32) | (g << 8u32) | b
+}
+
+func emitRoundedRectBox(ps: &mut PaintState, cx0: i32, cy0: i32, cx1: i32, cy1: i32, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+    var r = radius
+    if r > 32i32 {
+        r = 32i32
+    }
+    if r * 2i32 > w {
+        r = w / 2i32
+    }
+    if r * 2i32 > h {
+        r = h / 2i32
+    }
+    if r <= 0i32 || ps.cmd_count + (r as usize) * 2 + 4 > ps.cmds.len {
+        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x, y, w, h, color)
+        return
+    }
+    emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x, y + r, w, h - 2i32 * r, color)
+    var i: i32
+    while i < r {
+        var d: i32
+        while d < r && (r - d) * (r - d) + (r - i) * (r - i) > r * r {
+            d += 1i32
+        }
+        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x + d, y + i, w - 2i32 * d, 1i32, color)
+        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x + d, y + h - 1i32 - i, w - 2i32 * d, 1i32, color)
+        i += 1i32
+    }
+}
+
+func emitGradientRect(ps: &mut PaintState, cx0: i32, cy0: i32, cx1: i32, cy1: i32, x: i32, y: i32, w: i32, h: i32, c1: u32, c2: u32, horiz: bool, alpha: u8, parentBg: u32) {
+    let span = if horiz {
+        w
+    } else {
+        h
+    }
+    var bands = if span >= 64i32 {
+        16i32
+    } else if span >= 16i32 {
+        8i32
+    } else {
+        4i32
+    }
+    if bands > span {
+        bands = span
+    }
+    if bands <= 0i32 || ps.cmd_count + (bands as usize) + 2 > ps.cmds.len {
+        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x, y, w, h, blendColor(c1, parentBg, alpha))
+        return
+    }
+    for i in 0..bands {
+        let t = if bands > 1i32 {
+            ((i * 255i32) / (bands - 1i32)) as u8
+        } else {
+            0u8
+        }
+        let col = blendColor(blendColor(c2, c1, t), parentBg, alpha)
+        let s0 = (i * span) / bands
+        let s1 = ((i + 1i32) * span) / bands
+        if horiz {
+            emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x + s0, y, s1 - s0, h, col)
+        } else {
+            emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x, y + s0, w, s1 - s0, col)
+        }
+    }
+}
+
+func emitShadow(ps: &mut PaintState, cx0: i32, cy0: i32, cx1: i32, cy1: i32, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, blur: i32, color: u32, parentBg: u32, effAlpha: u8) {
+    if blur >= 4i32 && ps.cmd_count + 4 <= ps.cmds.len {
+        let spreads = [blur / 2i32, blur / 4i32, 0i32]
+        let weights = [24u32, 48u32, 84u32]
+        for s in 0..3 {
+            let pad = spreads[s]
+            let a = (((effAlpha as u32) * weights[s]) / 255u32) as u8
+            emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x + sx - pad, y + sy - pad, w + pad * 2i32, h + pad * 2i32, blendColor(color, parentBg, a))
+        }
+    } else {
+        let a = (((effAlpha as u32) * 72u32) / 255u32) as u8
+        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, x + sx, y + sy, w, h, blendColor(color, parentBg, a))
+    }
+}
+
 func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) {
+    paintWalkClipped(doc, idx, vw, vh, 0i32, 0i32, vw, vh, ps, 255u8, doc.nodes[0].bg)
+}
+
+func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32, ps: &mut PaintState, parentAlpha: u8, parentBg: u32) {
     var nd = doc.nodes[idx as usize]
     nd.ly -= ps.scroll
     if nd.display == DISP_NONE {
         return
     }
+    let nodeAlpha: u32 = if nd.kind != NODE_ELEM || (nd.opacity == 0u8 && idx == 0) {
+        255u32
+    } else {
+        nd.opacity as u32
+    }
+    let effAlpha = (((parentAlpha as u32) * nodeAlpha + 127u32) / 255u32) as u8
+    if effAlpha == 0u8 {
+        return
+    }
+    let localBg = if nd.has_bg {
+        blendColor(nd.bg, parentBg, effAlpha)
+    } else {
+        parentBg
+    }
     if nd.kind == NODE_ELEM {
         let tag = NodeTag(doc, idx)
+        if nd.hasShadow && nd.lw > 0i32 && nd.lh > 0i32 {
+            emitShadow(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.shadowX as i32, nd.shadowY as i32, nd.shadowBlur as i32, nd.shadowColor, parentBg, effAlpha)
+        }
         if nd.has_bg && nd.lw > 0i32 && nd.lh > 0i32 {
-            emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, nd.bg)
+            if nd.hasGrad {
+                emitGradientRect(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.bg, nd.gradEnd, nd.gradHorizontal, effAlpha, parentBg)
+            } else if nd.borderRadius > 0u8 {
+                emitRoundedRectBox(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.borderRadius as i32, localBg)
+            } else {
+                emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, localBg)
+            }
         }
         if (nd.has_border || nd.focused) && nd.lw > 0i32 && nd.lh > 0i32 {
-            let bc = if nd.focused {
+            let rawBc = if nd.focused {
                 0x0038bdf8u32
             } else {
                 nd.border_color
             }
-            emitClippedRect(ps, protocol.CMD_STROKE_RECT, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, bc)
+            emitClippedRectBox(ps, protocol.CMD_STROKE_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, blendColor(rawBc, localBg, effAlpha))
         }
         if nd.codeEditor {
             paintCode(doc, idx, vw, vh, ps)
             return
         }
         let image = text.Equal(tag, b"img")
-        let inView = nd.lx < vw && nd.lx + nd.lw > 0 && nd.ly < vh && nd.ly + nd.lh > 0
+        let inView = nd.lx < cx1 && nd.lx + nd.lw > cx0 && nd.ly < cy1 && nd.ly + nd.lh > cy0
         let backdrop = nd.imageKey > 0 && nd.imageKey == nd.backgroundKey && nd.lw > 0 && nd.lw <= 1024 && nd.lh > 0 && nd.lh <= 1024
         if inView && (image || backdrop) {
             let size = ((nd.samples & 65535u32) * (nd.samples >> 16u32) * 4) as usize
@@ -224,9 +361,30 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
             emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.padTop, width, nd.lh, 1u8, false, false, color, shown)
             return
         }
+        var ccx0 = cx0
+        var ccy0 = cy0
+        var ccx1 = cx1
+        var ccy1 = cy1
+        if nd.overflowHidden && nd.lw > 0i32 && nd.lh > 0i32 {
+            if nd.lx > ccx0 {
+                ccx0 = nd.lx
+            }
+            if nd.ly > ccy0 {
+                ccy0 = nd.ly
+            }
+            if nd.lx + nd.lw < ccx1 {
+                ccx1 = nd.lx + nd.lw
+            }
+            if nd.ly + nd.lh < ccy1 {
+                ccy1 = nd.ly + nd.lh
+            }
+            if ccx1 <= ccx0 || ccy1 <= ccy0 {
+                return
+            }
+        }
         var c = nd.first_child
         while c >= 0i32 {
-            paintWalk(doc, c, vw, vh, ps)
+            paintWalkClipped(doc, c, vw, vh, ccx0, ccy0, ccx1, ccy1, ps, effAlpha, localBg)
             c = doc.nodes[c as usize].next_sibling
         }
         return
@@ -239,7 +397,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
         var underline = false
         var preserve = false
         if parentIdx >= 0i32 {
-            fg = doc.nodes[parentIdx as usize].fg
+            fg = blendColor(doc.nodes[parentIdx as usize].fg, localBg, effAlpha)
             sc = if doc.nodes[parentIdx as usize].font_scale > 0u8 {
                 doc.nodes[parentIdx as usize].font_scale
             } else {
@@ -252,7 +410,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
         let t = NodeText(doc, idx)
         var pos: usize
         var y = nd.ly
-        while pos < t.len && y < vh {
+        while pos < t.len && y < cy1 {
             let indent = if pos == 0 {
                 nd.indent
             } else {
@@ -275,7 +433,7 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
                     }
                 }
             }
-            emitText(ps, vw, vh, nd.lx + left, y, nd.lw - left, height, sc, bold, underline, fg, t[pos..end])
+            emitTextClipped(ps, cx0, cy0, cx1, cy1, nd.lx + left, y, nd.lw - left, height, sc, bold, underline, fg, t[pos..end])
             y += height
             pos = line.next
         }

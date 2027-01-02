@@ -84,6 +84,8 @@ func sendIpc(h: &mut cell.CellHandle, op: u8, flags: u8, payload: []u8) -> bool 
     return tn > 0 && cell.WriteFrame(h.stdin_w, tx[..tn], limit).err == 0
 }
 
+var lastIpcFlags: u8
+
 func receiveIpc(h: &mut cell.CellHandle, mut out: []mut u8) -> ?[]u8 uses /proc:exec {
     let limit = if out.len > MAX_IPC {
         protocol.SCRIPT_FRAME
@@ -100,6 +102,7 @@ func receiveIpc(h: &mut cell.CellHandle, mut out: []mut u8) -> ?[]u8 uses /proc:
     if payOpt.is_none() || hdr.op != protocol.OP_RESP_OK {
         return none
     }
+    lastIpcFlags = hdr.flags
     let pl = payOpt.val
     if pl.len > out.len {
         return none

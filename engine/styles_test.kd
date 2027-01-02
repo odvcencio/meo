@@ -269,3 +269,45 @@ test "grids place named areas across fixed, flexible and spanning tracks" {
     let _small = Layout(&mut doc, 480)
     assert(doc.nodes[article].lx == 160 && doc.nodes[article].lw == 320)
 }
+
+test "CSS border-radius and opacity parse, blend and emit rounded scanlines" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<html><body style='background:#000000'><div id='card' style='width:80px;height:40px;background:#ffffff;border-radius:8px;opacity:0.5'></div></body></html>")
+    ApplyStylesAt(&mut doc, 640)
+    let _h = Layout(&mut doc, 640)
+    let card = FindById(&doc, b"card") as usize
+    assert(doc.nodes[card].borderRadius == 8u8)
+    assert(doc.nodes[card].opacity >= 127u8 && doc.nodes[card].opacity <= 129u8)
+    var ps: PaintState
+    var dl: [65536]u8
+    let dn = Paint(&doc, 640, 480, &mut ps, dl[..])
+    assert(dn > 12 && ps.cmd_count > 4)
+}
+
+test "CSS overflow hidden clips children and box-shadow/linear-gradient paint" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<html><body style='background:#000000'><div id='box' style='width:100px;height:40px;overflow:hidden;box-shadow:4px 4px 8px #000000;background:linear-gradient(to right, #ff0000, #0000ff)'><div id='child' style='width:200px;height:80px;background:#00ff00'></div></div></body></html>")
+    ApplyStylesAt(&mut doc, 640)
+    let _h = Layout(&mut doc, 640)
+    let box = FindById(&doc, b"box") as usize
+    assert(doc.nodes[box].overflowHidden)
+    assert(doc.nodes[box].hasShadow && doc.nodes[box].shadowX == 4 && doc.nodes[box].shadowY == 4 && doc.nodes[box].shadowBlur == 8)
+    assert(doc.nodes[box].hasGrad && doc.nodes[box].gradHorizontal && doc.nodes[box].bg == 0xff0000u32 && doc.nodes[box].gradEnd == 0x0000ffu32)
+    var ps: PaintState
+    var dl: [65536]u8
+    let dn = Paint(&doc, 640, 480, &mut ps, dl[..])
+    assert(dn > 12)
+    var foundGreenClipped = false
+    var gradBands: usize
+    for i in 0..ps.cmd_count {
+        let cmd = ps.cmds[i]
+        if cmd.kind == protocol.CMD_FILL_RECT && cmd.color == 0x00ff00u32 {
+            assert(cmd.w <= 100 && cmd.h <= 40)
+            foundGreenClipped = true
+        }
+        if cmd.kind == protocol.CMD_FILL_RECT && cmd.y == doc.nodes[box].ly && cmd.h == 40 && cmd.w < 100 && cmd.w > 0 {
+            gradBands += 1
+        }
+    }
+    assert(foundGreenClipped && gradBands >= 8)
+}

@@ -396,10 +396,25 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
     }
     if obj.kind == JNative && rawValue(vm, obj).as_str() == "history" {
         if name == "length" {
-            return num(1)
+            return num(if vm.historyLen > 0 {
+                vm.historyLen as i32
+            } else {
+                1i32
+            })
         }
         if name == "state" {
+            if vm.historyLen > 0 {
+                return vm.historyStates[vm.historyIdx]
+            }
             return Value.{ kind: JNull }
+        }
+    }
+    if obj.kind == JAbortCtrl && name == "signal" {
+        return vm.objects[obj.n as usize].bound
+    }
+    if obj.kind == JAbortSig {
+        if name == "aborted" || name == "reason" || name == "onabort" {
+            return readMember(vm, obj.n as usize, jsString(vm, name.bytes()))
         }
     }
     if obj.kind == JParams && name == "size" {

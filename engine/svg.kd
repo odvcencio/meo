@@ -88,12 +88,33 @@ func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize)
     } else {
         parity
     }
-    if text.Equal(tag, b"path") && !node.skipFill {
+    if text.Equal(tag, b"path") {
         let path = GetAttr(&vectorDoc, idx, b"d") ?? b""
-        if !fillPath(r, path, node.fg, evenOdd) {
-            return false
+        if !node.skipFill {
+            if !fillPath(r, path, node.fg, evenOdd) {
+                return false
+            }
+            * drawn += 1
         }
-        * drawn += 1
+        let strokeAttr = GetAttr(&vectorDoc, idx, b"stroke")
+        if strokeAttr.is_some() && !text.Equal(strokeAttr.val, b"none") {
+            let sc = ParseColor(strokeAttr.val)
+            if sc.is_some() {
+                var sw = 1.5
+                let swAttr = GetAttr(&vectorDoc, idx, b"stroke-width")
+                if swAttr.is_some() {
+                    var swPos: usize
+                    let parsed = coordinate(swAttr.val, &mut swPos)
+                    if parsed.is_some() && parsed.val > 0.0 {
+                        sw = parsed.val
+                    }
+                }
+                if !strokePath(r, path, sc.val, sw) {
+                    return false
+                }
+                * drawn += 1
+            }
+        }
     }
     var c = node.first_child
     while c >= 0 {

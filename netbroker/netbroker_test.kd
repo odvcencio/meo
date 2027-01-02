@@ -145,3 +145,63 @@ test "a JSON preflight needs an allowed header and a successful nonredirect resp
     assert(!preflightAllowed(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET\r\n\r\n"))
     assert(!preflightAllowed(b"HTTP/1.1 200 OK\r\n\r\nAccess-Control-Allow-Headers: Content-Type"))
 }
+
+test "ExtractSetCookies captures multiple headers and ignores body lines" {
+    let hdrs = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Secure; HttpOnly\r\nContent-Type: text/html\r\nset-cookie: b=2; Path=/api\r\n"
+    var buf: [512]u8
+    var count: usize
+    let n = ExtractSetCookies(hdrs, buf[..], &mut count)
+    assert(count == 2 && n > 0)
+    var pos: usize
+    let c1 = protocol.ReadField(buf[0..n], pos, &mut pos)
+    let c2 = protocol.ReadField(buf[0..n], pos, &mut pos)
+    assert(c1.is_some() && text.Equal(c1.val, b"a=1; Secure; HttpOnly"))
+    assert(c2.is_some() && text.Equal(c2.val, b"b=2; Path=/api"))
+    assert(pos == n)
+}
+
+test "HttpRequestWithAuth attaches Cookie/Authorization strictly on non-CORS HTTPS and rejects CRLF" {
+    var parts: protocol.UrlParts
+    let url = b"https://app.example/dashboard"
+    assert(protocol.ParseUrl(url, &mut parts))
+    var req: [8192]u8
+    let n = protocol.HttpRequestWithAuth(url, &parts, 0u8, b"", b"sid=secret", b"Bearer tok", req[..])
+    assert(n > 0)
+    let raw = req[0..n].as_str()
+    assert(str.contains(raw, "\r\nCookie: sid=secret\r\n"))
+    assert(str.contains(raw, "\r\nAuthorization: Bearer tok\r\n"))
+    // CRLF header injection silently dropped.
+    let nBad = protocol.HttpRequestWithAuth(url, &parts, 0u8, b"", b"sid=a\r\nEvil: 1", b"Bearer b\nX: 2", req[..])
+    let bad = req[0..nBad].as_str()
+    assert(!str.contains(bad, "Evil:") && !str.contains(bad, "Cookie:") && !str.contains(bad, "Authorization:"))
+    // Plain HTTP suppresses Authorization.
+    let httpUrl = b"http://app.example/"
+    assert(protocol.ParseUrl(httpUrl, &mut parts))
+    let nHttp = protocol.HttpRequestWithAuth(httpUrl, &parts, 0u8, b"", b"sid=1", b"Bearer tok", req[..])
+    let httpRaw = req[0..nHttp].as_str()
+    assert(str.contains(httpRaw, "\r\nCookie: sid=1\r\n") && !str.contains(httpRaw, "Authorization:"))
+    // Anonymous GET suppresses both.
+    let nAnon = protocol.HttpRequestWithAuth(url, &parts, protocol.ANONYMOUS_GET, b"", b"sid=1", b"Bearer tok", req[..])
+    let anonRaw = req[0..nAnon].as_str()
+    assert(!str.contains(anonRaw, "Cookie:") && !str.contains(anonRaw, "Authorization:"))
+}
+
+test "IsCacheableResponse enforces static GET, no auth, no Set-Cookie and Cache-Control" {
+    assert(IsCacheableResponse(protocol.STYLE, 200u16, b"Content-Type: text/css\r\nCache-Control: max-age=3600\r\n", false, false))
+    assert(IsCacheableResponse(protocol.CORS_SCRIPT, 200u16, b"Content-Type: text/javascript\r\n", false, false))
+    assert(!IsCacheableResponse(protocol.STYLE, 200u16, b"Cache-Control: no-store\r\n", false, false))
+    assert(!IsCacheableResponse(protocol.STYLE, 200u16, b"Cache-Control: private\r\n", false, false))
+    assert(!IsCacheableResponse(protocol.STYLE, 200u16, b"Cache-Control: no-cache\r\n", false, false))
+    assert(!IsCacheableResponse(protocol.STYLE, 200u16, b"", true, false))
+    assert(!IsCacheableResponse(protocol.STYLE, 200u16, b"", false, true))
+    assert(!IsCacheableResponse(protocol.PAGE_POST, 200u16, b"", false, false))
+    assert(!IsCacheableResponse(protocol.STYLE, 404u16, b"", false, false))
+    var parts: protocol.UrlParts
+    let url = b"https://cdn.example/app.css"
+    assert(protocol.ParseUrl(url, &mut parts))
+    var req: [8192]u8
+    let ka = protocol.buildRequestWithAuth(url, &parts, protocol.STYLE, b"", false, b"", b"", true, req[..])
+    assert(str.contains(req[0..ka].as_str(), "Connection: keep-alive\r\n"))
+    let cl = protocol.buildRequestWithAuth(url, &parts, protocol.STYLE, b"", false, b"", b"", false, req[..])
+    assert(str.contains(req[0..cl].as_str(), "Connection: close\r\n"))
+}

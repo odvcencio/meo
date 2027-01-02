@@ -22,6 +22,9 @@ struct PageLoad {
     backgroundCursor: usize,
     pending: u8,
     node: i32,
+    pairKind1: u8,
+    pairKind2: u8,
+    pairNode2: i32,
 }
 
 func resourceKind(doc: &Document, node: i32, viewport: i32) -> u8 {
@@ -53,6 +56,24 @@ func resourceKind(doc: &Document, node: i32, viewport: i32) -> u8 {
     return 0
 }
 
+func installStaticAsset(doc: &mut Document, kind: u8, node: i32, bg: bool, data: []u8) {
+    if data.len == 0 {
+        return
+    }
+    if kind == protocol.STYLE && data.len <= 262144 && data.len <= doc.sheets.len - doc.sheetBytes {
+        doc.styleVersion = 0
+        doc.nodes[node as usize].sheetStart = doc.sheetBytes
+        doc.nodes[node as usize].sheetSize = data.len
+        doc.sheetBytes = text.Put(doc.sheets[..], doc.sheetBytes, data)
+    } else if kind == protocol.IMAGE {
+        let decoded = DecodePng(doc, node, data) || DecodeJpeg(doc, node, data) || DecodeWebP(doc, node, data) || DecodeSvg(doc, node, data)
+        if decoded && bg {
+            let nd = &mut doc.nodes[node as usize]
+            nd.imageKey = nd.backgroundKey
+        }
+    }
+}
+
 func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data: []u8) {
     if load.pending == protocol.JS_PAIR {
         var pos: usize
@@ -63,6 +84,16 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         jsReply(st, doc, first ?? b"")
         st.vm.waiting = partner
         jsReply(st, doc, second ?? b"")
+    } else if load.pending == protocol.ASSET_PAIR {
+        var pos: usize
+        let first = protocol.ReadField(data, 0, &mut pos)
+        let second = protocol.ReadField(data, pos, &mut pos)
+        if first.is_some() {
+            installStaticAsset(doc, load.pairKind1, load.node, false, first.val)
+        }
+        if second.is_some() {
+            installStaticAsset(doc, load.pairKind2, load.pairNode2, false, second.val)
+        }
     } else if load.pending == protocol.ANONYMOUS_GET || load.pending == protocol.CORS_DATA || load.pending == protocol.JS_DATA || load.pending == protocol.TIMER || load.pending == protocol.KDB_DATA || load.pending == protocol.KDB_POST {
         jsReply(st, doc, data)
     } else if load.pending == protocol.JSON_DATA {
@@ -85,17 +116,8 @@ func install(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
         }
     } else if data.len == 0 {
         return
-    } else if load.pending == protocol.STYLE && data.len <= 262144 && data.len <= doc.sheets.len - doc.sheetBytes {
-        doc.styleVersion = 0
-        doc.nodes[load.node as usize].sheetStart = doc.sheetBytes
-        doc.nodes[load.node as usize].sheetSize = data.len
-        doc.sheetBytes = text.Put(doc.sheets[..], doc.sheetBytes, data)
-    } else if load.pending == protocol.IMAGE {
-        let decoded = DecodePng(doc, load.node, data) || DecodeJpeg(doc, load.node, data) || DecodeWebP(doc, load.node, data) || DecodeSvg(doc, load.node, data)
-        if decoded && load.backgroundCursor > 0 {
-            let nd = &mut doc.nodes[load.node as usize]
-            nd.imageKey = nd.backgroundKey
-        }
+    } else if load.pending == protocol.STYLE || load.pending == protocol.IMAGE {
+        installStaticAsset(doc, load.pending, load.node, load.backgroundCursor > 0, data)
     } else if load.pending == protocol.SCRIPT {
         let ref = GetAttr(doc, load.node, b"src") ?? b""
         var url: [2048]u8
@@ -237,6 +259,68 @@ func Advance(load: &mut PageLoad, doc: &mut Document, st: &mut ScriptState, data
             let file = ref[..pathEnd].as_str()
             if file.ends_with(".gif") || file.ends_with(".avif") {
                 continue
+            }
+        }
+        if (kind == protocol.STYLE || kind == protocol.IMAGE) && load.baseLen > 0 && out.len >= protocol.PAIR_BYTES {
+            var resolved1: [2048]u8
+            if protocol.ResourceUrl(load.base[..load.baseLen], ref, resolved1[..]) > 0 {
+                var j = load.cursor
+                while j < doc.node_count {
+                    if doc.nodes[j].kind != NODE_ELEM {
+                        j += 1
+                        continue
+                    }
+                    let node2 = j as i32
+                    if text.Equal(NodeTag(doc, node2), b"script") {
+                        break
+                    }
+                    let kind2 = resourceKind(doc, node2, load.viewport)
+                    if kind2 == 0 || !connected(doc, node2) {
+                        j += 1
+                        continue
+                    }
+                    if kind2 != protocol.STYLE && kind2 != protocol.IMAGE {
+                        break
+                    }
+                    let key2 = if kind2 == protocol.STYLE {
+                        b"href"
+                    } else {
+                        b"src"
+                    }
+                    let path2 = GetAttr(doc, node2, key2)
+                    if path2.is_none() {
+                        break
+                    }
+                    let ref2 = text.TrimAscii(path2.val)
+                    if ref2.len == 0 || ref2.len > 2048 || ref2.as_str().starts_with("data:") {
+                        break
+                    }
+                    if kind2 == protocol.IMAGE {
+                        let pathEnd2 = text.FindByte(ref2, 63) ?? ref2.len
+                        let file2 = ref2[..pathEnd2].as_str()
+                        if file2.ends_with(".gif") || file2.ends_with(".avif") {
+                            break
+                        }
+                    }
+                    var resolved2: [2048]u8
+                    if protocol.ResourceUrl(load.base[..load.baseLen], ref2, resolved2[..]) == 0 {
+                        break
+                    }
+                    if 3 + 4 + ref.len + 4 + ref2.len <= out.len {
+                        load.cursor = j + 1
+                        load.node = node
+                        load.pairNode2 = node2
+                        load.pairKind1 = kind
+                        load.pairKind2 = kind2
+                        load.pending = protocol.ASSET_PAIR
+                        out[0] = protocol.ASSET_PAIR
+                        out[1] = kind
+                        out[2] = kind2
+                        let p1 = protocol.PutField(out, 3, ref)
+                        return protocol.PutField(out, p1, ref2)
+                    }
+                    break
+                }
             }
         }
         load.node = node

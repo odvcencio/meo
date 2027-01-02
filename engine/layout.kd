@@ -629,7 +629,7 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         usedH = lineHeight(nd.font_scale)
     }
     var boxH = usedH + nd.padTop + nd.padBottom
-    if nd.req_h > boxH {
+    if nd.req_h > 0 && (nd.overflowHidden || nd.req_h > boxH) {
         boxH = nd.req_h
     }
     doc.nodes[idx as usize].lx = boxX

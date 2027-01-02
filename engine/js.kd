@@ -54,6 +54,10 @@ const (
     JComputed: u8 = 41
     JDateFmt: u8 = 42
     JAttr: u8 = 43
+    JAbortCtrl: u8 = 44
+    JAbortSig: u8 = 45
+    JResizeObs: u8 = 46
+    JInterObs: u8 = 47
     JBad: u8 = 255
 )
 
@@ -177,6 +181,10 @@ struct Runtime {
     inTurn: bool,
     smallExpandos: [4096]usize,
     expandos: []mut usize,
+    historyUrls: [16]Value,
+    historyStates: [16]Value,
+    historyLen: usize,
+    historyIdx: usize,
     listeners: [384]Listener,
     listenerCount: usize,
     smallInline: [8192]usize,
@@ -644,7 +652,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"navigator") {
         return Value.{ kind: JNavigator }
     }
-    let globals = ["btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "getComputedStyle", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Intl", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "NodeFilter", "cancelAnimationFrame", "requestAnimationFrame", "URL", "URLSearchParams", "Array", "location", "history", "parseInt", "parseFloat", "isFinite", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
+    let globals = ["ResizeObserver", "IntersectionObserver", "AbortController", "AbortSignal", "btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "getComputedStyle", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Intl", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "NodeFilter", "cancelAnimationFrame", "requestAnimationFrame", "URL", "URLSearchParams", "Array", "location", "history", "parseInt", "parseFloat", "isFinite", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

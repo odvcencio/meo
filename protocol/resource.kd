@@ -24,6 +24,7 @@ const (
     REVIEW_POST: u8 = 18
     FORM_INVALID: u8 = 19
     SITE_POST: u8 = 20
+    ASSET_PAIR: u8 = 21
     TRIAL_DOCUMENT: u8 = 32
     FORM_FIELDS: usize = 32
     CORS_BYTES: usize = 262144

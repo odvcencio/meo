@@ -287,3 +287,92 @@ test "interval callbacks advance logical time and cancel themselves" {
     let log = st.console_buf[..st.console_len].as_str()
     assert(jsRequest(&mut st, &mut doc, out[..]) == 0 && log == "20\n40\n60\n", "{}", log)
 }
+
+test "history pushState, replaceState, popstate and same-origin enforcement work" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    st.vm.origin = jsString(&mut st.vm, b"https://app.example/start")
+    ParseHtml(&mut doc, b"<div>app</div>")
+    let code = """
+    let pops = 0;
+    let lastState = null;
+    window.addEventListener('popstate', e => { pops++; lastState = e.state; });
+    history.pushState({page: 2}, '', '/page2');
+    console.log(history.length, location.pathname, history.state.page);
+    history.replaceState({page: 3}, '', '/page3?a=1');
+    console.log(history.length, location.pathname, history.state.page);
+    history.back();
+    console.log(location.pathname, pops, lastState === null);
+    history.forward();
+    console.log(location.pathname, pops, lastState.page);
+    history.pushState({h: 1}, '', '#sec');
+    console.log(location.hash, history.length);
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "2 /page2 2\n2 /page3 3\n/start 1 true\n/page3 2 3\n#sec 3\n", "{}", log)
+    // Cross-origin pushState must be rejected.
+    assert(!runClassic(&mut st, &mut doc, b"history.pushState({}, '', 'https://evil.example/steal')"))
+}
+
+test "MutationObserver reports attribute changes and AbortController cancels fetch" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    st.vm.origin = jsString(&mut st.vm, b"https://app.example/")
+    ParseHtml(&mut doc, b"<div id='box'>hi</div>")
+    let code = """
+    let seen = '';
+    const box = document.getElementById('box');
+    const mo = new MutationObserver(recs => {
+      for (const r of recs) seen += r.type + ':' + r.attributeName + ';';
+    });
+    mo.observe(box, {attributes: true});
+    box.className = 'active';
+    box.classList.add('hi');
+    box.setAttribute('data-x', '1');
+    const ac = new AbortController();
+    let abortedSeen = false;
+    let onAbortSeen = false;
+    ac.signal.onabort = () => { onAbortSeen = true; };
+    ac.signal.addEventListener('abort', () => { abortedSeen = true; });
+    ac.abort('cancelled');
+    console.log(ac.signal.aborted, ac.signal.reason, abortedSeen, onAbortSeen, AbortSignal.abort('done').aborted);
+    let rejected = false;
+    fetch('/api', {signal: ac.signal}).catch(() => { rejected = true; });
+    queueMicrotask(() => console.log(seen, rejected));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(str.contains(log, "true cancelled true true true"), "{}", log)
+    assert(str.contains(log, "attributes:class;") && str.contains(log, "attributes:data-x;") && str.contains(log, "true"), "{}", log)
+}
+
+test "ResizeObserver and IntersectionObserver deliver element geometry" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    st.vm.viewport = 640
+    ParseHtml(&mut doc, b"<div id='card' style='width:120px;height:60px'>ok</div>")
+    ApplyStylesAt(&mut doc, 640)
+    let _h = Layout(&mut doc, 640)
+    let code = """
+    const el = document.getElementById('card');
+    let rw = 0, rh = 0, seen = false, ratio = 0;
+    const ro = new ResizeObserver(entries => {
+      rw = entries[0].contentRect.width;
+      rh = entries[0].contentRect.height;
+    });
+    ro.observe(el);
+    const io = new IntersectionObserver(entries => {
+      seen = entries[0].isIntersecting;
+      ratio = entries[0].intersectionRatio;
+    });
+    io.observe(el);
+    queueMicrotask(() => console.log(rw, rh, seen, ratio));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "120 60 true 1\n", "{}", log)
+}

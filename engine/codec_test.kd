@@ -108,3 +108,16 @@ test "intra prediction, coefficients and filtering match a VP8 reference frame" 
     }
     assert(protocol.Crc32(planes[..n]) == 0xce164253u32)
 }
+
+test "SVG decoder supports elliptical arc command and stroke attribute" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<img id='a'>")
+    let svg = b"<svg width='40' height='40' viewBox='0 0 40 40'><path d='M5 20 A15 15 0 0 1 35 20 Z' fill='#38bdf8'/><path d='M5 5 L35 35' fill='none' stroke='#ff0000' stroke-width='3'/></svg>"
+    assert(DecodeSvg(&mut doc, 1, svg))
+    assert(doc.nodes[1].imageWidth == 40 && doc.nodes[1].imageHeight == 40)
+    // Verify arc fill (cyan) and diagonal stroke (red) both painted pixels.
+    let fillPx = (10 * 40 + 20) * 4
+    let strokePx = (20 * 40 + 20) * 4
+    assert(doc.rgba[fillPx + 3] > 0 && doc.rgba[strokePx + 3] > 0)
+    assert(doc.rgba[strokePx] > 200 && doc.rgba[strokePx + 2] < 50)
+}

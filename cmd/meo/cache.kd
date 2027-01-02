@@ -1,0 +1,127 @@
+pkg main
+
+import (
+    meo.protocol
+    std.text
+)
+
+// Origin-partitioned in-memory static subresource cache (4 MiB arena, 32 slots).
+// Strictly bypassed for offline replays, vault-authenticated pages, client certs,
+// POSTs, and responses carrying Set-Cookie or Cache-Control: no-store/private/no-cache.
+const (
+    CACHE_SLOTS: usize = 32
+    CACHE_TTL_NS: u64 = 60000000000u64
+)
+
+struct CacheEntry {
+    used: bool,
+    kind: u8,
+    origin: [272]u8,
+    origin_len: usize,
+    url: [512]u8,
+    url_len: usize,
+    off: usize,
+    len: usize,
+    stored_ns: u64,
+}
+
+var cacheEntries: [32]CacheEntry
+
+var cacheArena: [4194304]u8
+
+var cacheUsed: usize
+
+func cacheEligible(kind: u8) -> bool {
+    return kind == protocol.STYLE || kind == protocol.IMAGE || kind == protocol.SCRIPT || kind == protocol.CORS_STYLE || kind == protocol.CORS_IMAGE || kind == protocol.CORS_SCRIPT
+}
+
+func cacheOriginKey(page: []u8, mut out: []mut u8) -> usize {
+    return protocol.StorageKey(page, out)
+}
+
+func cacheLookup(page: []u8, kind: u8, url: []u8, mut dst: []mut u8) -> ?usize uses /clock:ro, /proc:exec {
+    if !cacheEligible(kind) || desk.tabs[desk.active].offline || publicSize != 0 || url.len == 0 || url.len > 512 {
+        return none
+    }
+    if vaultEnabled && vaultHasCredentials(url, false) {
+        return none
+    }
+    var orig: [272]u8
+    let oLen = cacheOriginKey(page, orig[..])
+    if oLen == 0 {
+        return none
+    }
+    let now = clock.mono_ns()
+    for i in 0..CACHE_SLOTS {
+        let e = &mut cacheEntries[i]
+        if !e.used || e.kind != kind || e.origin_len != oLen || e.url_len != url.len {
+            continue
+        }
+        if now >= e.stored_ns && now - e.stored_ns > CACHE_TTL_NS {
+            e.used = false
+            continue
+        }
+        if text.Equal(e.origin[0..e.origin_len], orig[0..oLen]) && text.Equal(e.url[0..e.url_len], url) {
+            if e.len > dst.len || e.off + e.len > cacheArena.len {
+                return none
+            }
+            let _c = text.Put(dst, 0, cacheArena[e.off..e.off + e.len])
+            return some(e.len)
+        }
+    }
+    return none
+}
+
+func cacheReset() {
+    for i in 0..CACHE_SLOTS {
+        cacheEntries[i].used = false
+    }
+    cacheUsed = 0
+}
+
+func cacheStore(page: []u8, kind: u8, url: []u8, data: []u8) uses /clock:ro, /proc:exec {
+    if !cacheEligible(kind) || data.len == 0 || data.len > 1048576 || desk.tabs[desk.active].offline || publicSize != 0 || url.len == 0 || url.len > 512 {
+        return
+    }
+    if lastFetchUsedVault || (vaultEnabled && vaultHasCredentials(url, false)) {
+        return
+    }
+    var orig: [272]u8
+    let oLen = cacheOriginKey(page, orig[..])
+    if oLen == 0 {
+        return
+    }
+    if cacheUsed + data.len > cacheArena.len {
+        cacheReset()
+    }
+    var slot: usize = CACHE_SLOTS
+    var oldest: usize
+    var oldestNs: u64 = 0xffffffffffffffffu64
+    for i in 0..CACHE_SLOTS {
+        let e = &cacheEntries[i]
+        if e.used && e.kind == kind && e.origin_len == oLen && e.url_len == url.len && text.Equal(e.origin[0..e.origin_len], orig[0..oLen]) && text.Equal(e.url[0..e.url_len], url) {
+            slot = i
+            break
+        }
+        if !e.used && slot == CACHE_SLOTS {
+            slot = i
+        }
+        if e.used && e.stored_ns < oldestNs {
+            oldestNs = e.stored_ns
+            oldest = i
+        }
+    }
+    if slot == CACHE_SLOTS {
+        slot = oldest
+    }
+    let off = cacheUsed
+    cacheUsed = text.Put(cacheArena[..], off, data)
+    let e = &mut cacheEntries[slot]
+    e.used = true
+    e.kind = kind
+    e.origin_len = text.Put(e.origin[..], 0, orig[0..oLen])
+    e.url_len = text.Put(e.url[..], 0, url)
+    e.off = off
+    e.len = data.len
+    e.stored_ns = clock.mono_ns()
+}

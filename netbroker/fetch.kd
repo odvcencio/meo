@@ -14,6 +14,143 @@ struct FetchResponse {
     final_url_buf: [2048]u8,
     final_url_len: usize,
     body_len: usize,
+    set_cookie_count: usize,
+    set_cookie_buf: [4096]u8,
+    set_cookie_len: usize,
+    cacheable: bool,
+}
+
+func IsCacheableResponse(kind: u8, status: u16, headers: []u8, hasAuth: bool, hasSetCookie: bool) -> bool {
+    if status != 200u16 || hasAuth || hasSetCookie {
+        return false
+    }
+    let staticAsset = kind == protocol.STYLE || kind == protocol.IMAGE || kind == protocol.SCRIPT || kind == protocol.CORS_STYLE || kind == protocol.CORS_IMAGE || kind == protocol.CORS_SCRIPT
+    if !staticAsset {
+        return false
+    }
+    let cc = ExtractHeader(headers, b"cache-control") ?? b""
+    if cc.len > 0 && (headerContainsCI(cc, b"no-store") || headerContainsCI(cc, b"private") || headerContainsCI(cc, b"no-cache")) {
+        return false
+    }
+    return true
+}
+
+struct ConnSlot {
+    used: bool,
+    encrypted: bool,
+    local: bool,
+    port: u16,
+    host: [256]u8,
+    host_len: usize,
+    fd: i32,
+    conn: tls.Conn,
+    last_ns: u64,
+}
+
+var connPool: [4]ConnSlot
+
+const POOL_TTL_NS: u64 = 10000000000u64
+
+func ClosePool() uses /net:rw {
+    for i in 0..connPool.len {
+        if connPool[i].used {
+            tls.Clear(&mut connPool[i].conn)
+            net.close(connPool[i].fd)
+            connPool[i].used = false
+            connPool[i].fd = -1
+        }
+    }
+}
+
+func poolTake(host: []u8, port: u16, encrypted: bool, local: bool, now_ns: u64) -> ?usize uses /net:rw {
+    for i in 0..connPool.len {
+        let s = &mut connPool[i]
+        if !s.used {
+            continue
+        }
+        if now_ns >= s.last_ns && now_ns - s.last_ns > POOL_TTL_NS {
+            tls.Clear(&mut s.conn)
+            net.close(s.fd)
+            s.used = false
+            s.fd = -1
+            continue
+        }
+        if s.encrypted == encrypted && s.local == local && s.port == port && s.host_len == host.len && protocol.eqAsciiCI(s.host[0..s.host_len], host) {
+            s.used = false
+            return some(i)
+        }
+    }
+    return none
+}
+
+func poolPut(host: []u8, port: u16, encrypted: bool, local: bool, fd: i32, conn: &tls.Conn, now_ns: u64) uses /net:rw {
+    if host.len == 0 || host.len > 256 || fd < 0 {
+        net.close(fd)
+        return
+    }
+    var slot: usize = connPool.len
+    var oldest: usize
+    var oldestNs: u64 = 0xffffffffffffffffu64
+    for i in 0..connPool.len {
+        if !connPool[i].used {
+            slot = i
+            break
+        }
+        if connPool[i].last_ns < oldestNs {
+            oldestNs = connPool[i].last_ns
+            oldest = i
+        }
+    }
+    if slot == connPool.len {
+        tls.Clear(&mut connPool[oldest].conn)
+        net.close(connPool[oldest].fd)
+        slot = oldest
+    }
+    let s = &mut connPool[slot]
+    s.used = true
+    s.encrypted = encrypted
+    s.local = local
+    s.port = port
+    s.host_len = text.Put(s.host[..], 0, host)
+    s.fd = fd
+    s.conn = *conn
+    s.last_ns = now_ns
+}
+
+func ExtractSetCookies(headers: []u8, mut out: []mut u8, count_out: &mut usize) -> usize {
+    *count_out = 0
+    var pos: usize
+    var outPos: usize
+    while pos < headers.len && *count_out < 8 {
+        var end = pos
+        while end < headers.len && headers[end] != 10u8 {
+            end += 1
+        }
+        var line = headers[pos..end]
+        if line.len > 0 && line[line.len - 1] == 13u8 {
+            line = line[0..line.len - 1]
+        }
+        pos = end + 1
+        var colon: usize = line.len
+        for i in 0..line.len {
+            if line[i] == 58u8 {
+                colon = i
+                break
+            }
+        }
+        if colon == 10 && protocol.eqAsciiCI(line[0..colon], b"set-cookie") {
+            var vs = colon + 1
+            while vs < line.len && (line[vs] == 32u8 || line[vs] == 9u8) {
+                vs += 1
+            }
+            let val = line[vs..line.len]
+            if val.len > 0 && val.len <= 1024 && outPos + 4 + val.len <= out.len {
+                outPos = protocol.PutField(out, outPos, val)
+                * count_out += 1
+            }
+        }
+    }
+    return outPos
 }
 
 func parseStatusCode(raw: []u8) -> u16 {
@@ -128,23 +265,34 @@ func headerContainsCI(hdrVal: []u8, needle: []u8) -> bool {
 var wire: [protocol.SCRIPT_WIRE]u8
 
 func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+    var unusedCookies: [0]u8
+    var unusedCount: usize
+    var unusedCacheable = false
+    return FetchHttpOnceWithCookies(config, local, url, cert, max_body, body_out, next_url_out, next_url_len, body_len, unusedCookies[..], &mut unusedCount, &mut unusedCacheable)?
+}
+
+func FetchHttpOnceWithCookies(config: &Transport, local: bool, url: []u8, cert: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize, mut cookies_out: []mut u8, cookie_count: &mut usize, cacheable_out: &mut bool) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+    *cookie_count = 0
+    *cacheable_out = false
     if protocol.corsResource(config.resource) {
         var offset: usize
         guard !local && cert.len == 0 && protocol.corsFields(config.form, &mut offset).is_some() else {
             fail protocol.PolicyErr.OriginDenied
         }
         if protocol.needsPreflight(config.form[offset]) {
-            let _allowed = exchange(config, false, url, b"", true, max_body, body_out, next_url_out, next_url_len, body_len)?
+            let _allowed = exchange(config, false, url, b"", true, max_body, body_out, next_url_out, next_url_len, body_len, cookies_out, cookie_count, cacheable_out)?
         }
     }
-    return exchange(config, local, url, cert, false, max_body, body_out, next_url_out, next_url_len, body_len)?
+    return exchange(config, local, url, cert, false, max_body, body_out, next_url_out, next_url_len, body_len, cookies_out, cookie_count, cacheable_out)?
 }
 
 // The preflight opens its own anonymous connection. The actual response
 // must independently pass the same origin check, including on HTTP errors.
-func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize, mut cookies_out: []mut u8, cookie_count: &mut usize, cacheable_out: &mut bool) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
     *next_url_len = 0
-    * body_len = 0
+    *body_len = 0
+    *cookie_count = 0
+    *cacheable_out = false
     var parts: protocol.UrlParts
     if !protocol.ParseUrl(url, &mut parts) {
         fail protocol.PolicyErr.BadUrl
@@ -158,35 +306,12 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
     if host.len > 253 {
         fail protocol.PolicyErr.BadUrl
     }
-    let fd = dialHost(config, host, parts.port, local)
-    if fd < 0 {
-        fail protocol.PolicyErr.BadUrl
-    }
-    defer net.close(fd)
-    var conn: tls.Conn
-    defer tls.Clear(&mut conn)
-    if cert.len > 0 {
-        if !encrypted || !clientHandshake(&mut conn, fd, host, config.roots, cert) {
-            fail protocol.PolicyErr.BadUrl
-        }
-    } else if encrypted && !handshake(&mut conn, fd, host, config.roots) {
-        fail protocol.PolicyErr.BadUrl
-    }
-    var req: [4096 + protocol.REVIEW_FORM_BYTES]u8
-    let rp = protocol.buildRequest(url, &parts, config.resource, config.form, preflight, req[..])
+    let isPost = !preflight && (config.resource == protocol.KDB_POST || config.resource == protocol.PAGE_POST || config.resource == protocol.REVIEW_POST || (protocol.corsResource(config.resource) && config.form.len > 0))
+    let keepAlive = cert.len == 0 && !preflight && !isPost && !protocol.ReviewedRequest(config.resource)
+    var req: [8192 + protocol.REVIEW_FORM_BYTES]u8
+    let rp = protocol.buildRequestWithAuth(url, &parts, config.resource, config.form, preflight, config.cookie, config.auth, keepAlive, req[..])
     if rp == 0 {
         fail protocol.PolicyErr.BadUrl
-    }
-    if encrypted && tls.Write(&mut conn, fd, req[..rp]).err != 0 {
-        fail protocol.PolicyErr.BadUrl
-    }
-    var sent: usize
-    while !encrypted && sent < rp {
-        let w = net.write_timeout(fd, req[sent..rp], 5000)
-        if w.err != 0 || w.val == 0 {
-            fail protocol.PolicyErr.BadUrl
-        }
-        sent += w.val
     }
     let raw = if protocol.scriptResource(config.resource) {
         wire[..]
@@ -195,58 +320,140 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
     } else {
         wire[..524288]
     }
+    var fd: i32 = -1
+    var conn: tls.Conn
+    var reused = false
+    var keptInPool = false
+    defer {
+        if !keptInPool {
+            tls.Clear(&mut conn)
+            if fd >= 0 {
+                net.close(fd)
+            }
+        }
+    }
     var total: usize
     var sawEof = false
     var expected: usize
     var headerDone = false
-    while total < raw.len {
-        if !headerDone && total >= 65536 {
-            fail protocol.PolicyErr.BadUrl
-        }
-        var count: usize
-        if encrypted {
-            let r = tls.Read(&mut conn, fd, raw[total..raw.len])
-            if r.err != 0 {
-                break
+    for attempt in 0..2 {
+        total = 0
+        sawEof = false
+        expected = 0
+        headerDone = false
+        reused = false
+        if attempt == 0 && keepAlive {
+            let hit = poolTake(host, parts.port, encrypted, local, clock.mono_ns())
+            if hit.is_some() {
+                let idx = hit.val
+                fd = connPool[idx].fd
+                conn = connPool[idx].conn
+                connPool[idx].fd = -1
+                connPool[idx].conn = tls.Conn.{  }
+                reused = true
             }
-            count = r.val
-        } else {
-            let r = net.read_timeout(fd, raw[total..raw.len], 5000)
-            if r.err != 0 {
+        }
+        if !reused {
+            fd = dialHost(config, host, parts.port, local)
+            if fd < 0 {
                 fail protocol.PolicyErr.BadUrl
             }
-            count = r.val
-        }
-        if count == 0 {
-            sawEof = true
-            break
-        }
-        total += count
-        if !headerDone {
-            let end = text.Find(raw[..total], b"\r\n\r\n")
-            if end.is_some() {
-                headerDone = true
-                let headers = raw[..end.val]
-                let code = parseStatusCode(headers)
-                if preflight {
-                    break
+            if cert.len > 0 {
+                if !encrypted || !clientHandshake(&mut conn, fd, host, config.roots, cert) {
+                    fail protocol.PolicyErr.BadUrl
                 }
-                if code >= 300u16 && code < 400u16 && ExtractHeader(headers, b"location").is_some() {
-                    break
-                }
-                let length = ExtractHeader(headers, b"content-length")
-                if length.is_some() && ExtractHeader(headers, b"transfer-encoding").is_none() {
-                    let size = parseDecUsize(length.val)
-                    if size.is_none() || size.val > raw.len - end.val - 4 {
-                        fail protocol.PolicyErr.BadUrl
-                    }
-                    expected = end.val + 4 + size.val
-                }
+            } else if encrypted && !handshake(&mut conn, fd, host, config.roots) {
+                fail protocol.PolicyErr.BadUrl
             }
         }
-        if expected > 0 && total >= expected {
-            break
+        var writeOk = true
+        if encrypted {
+            if tls.Write(&mut conn, fd, req[..rp]).err != 0 {
+                writeOk = false
+            }
+        } else {
+            var sent: usize
+            while sent < rp {
+                let w = net.write_timeout(fd, req[sent..rp], 5000)
+                if w.err != 0 || w.val == 0 {
+                    writeOk = false
+                    break
+                }
+                sent += w.val
+            }
         }
+        if !writeOk {
+            if reused {
+                tls.Clear(&mut conn)
+                conn = tls.Conn.{  }
+                net.close(fd)
+                fd = -1
+                reused = false
+                continue
+            }
+            fail protocol.PolicyErr.BadUrl
+        }
+        while total < raw.len {
+            if !headerDone && total >= 65536 {
+                fail protocol.PolicyErr.BadUrl
+            }
+            var count: usize
+            if encrypted {
+                let r = tls.Read(&mut conn, fd, raw[total..raw.len])
+                if r.err != 0 {
+                    break
+                }
+                count = r.val
+            } else {
+                let r = net.read_timeout(fd, raw[total..raw.len], 5000)
+                if r.err != 0 {
+                    if reused && total == 0 {
+                        break
+                    }
+                    fail protocol.PolicyErr.BadUrl
+                }
+                count = r.val
+            }
+            if count == 0 {
+                sawEof = true
+                break
+            }
+            total += count
+            if !headerDone {
+                let end = text.Find(raw[..total], b"\r\n\r\n")
+                if end.is_some() {
+                    headerDone = true
+                    let headers = raw[..end.val]
+                    let code = parseStatusCode(headers)
+                    if preflight {
+                        break
+                    }
+                    if code >= 300u16 && code < 400u16 && ExtractHeader(headers, b"location").is_some() {
+                        break
+                    }
+                    let length = ExtractHeader(headers, b"content-length")
+                    if length.is_some() && ExtractHeader(headers, b"transfer-encoding").is_none() {
+                        let size = parseDecUsize(length.val)
+                        if size.is_none() || size.val > raw.len - end.val - 4 {
+                            fail protocol.PolicyErr.BadUrl
+                        }
+                        expected = end.val + 4 + size.val
+                    }
+                }
+            }
+            if expected > 0 && total >= expected {
+                break
+            }
+        }
+        if reused && total == 0 {
+            tls.Clear(&mut conn)
+            conn = tls.Conn.{  }
+            net.close(fd)
+            fd = -1
+            reused = false
+            continue
+        }
+        break
     }
     if protocol.corsResource(config.resource) {
         var offset: usize
@@ -263,6 +470,29 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
     }
     guard accepts(config.resource, raw[..total]) else {
         fail protocol.PolicyErr.BadUrl
+    }
+    if cookies_out.len > 0 && !protocol.corsResource(config.resource) && config.resource != protocol.ANONYMOUS_GET {
+        let hdrEndOpt = text.Find(raw[..total], b"\r\n\r\n")
+        if hdrEndOpt.is_some() {
+            let _clen = ExtractSetCookies(raw[..hdrEndOpt.val], cookies_out, cookie_count)
+        }
+    }
+    *cacheable_out = false
+    let hdrEndCache = text.Find(raw[..total], b"\r\n\r\n")
+    if hdrEndCache.is_some() {
+        let hdrs = raw[..hdrEndCache.val]
+        let code = parseStatusCode(hdrs)
+        *cacheable_out = IsCacheableResponse(config.resource, code, hdrs, cert.len > 0 || config.cookie.len > 0 || config.auth.len > 0, *cookie_count > 0)
+    }
+    if keepAlive && !sawEof && expected > 0 && total == expected {
+        let hdrEndOpt = text.Find(raw[..total], b"\r\n\r\n")
+        if hdrEndOpt.is_some() {
+            let connHdr = ExtractHeader(raw[..hdrEndOpt.val], b"connection") ?? b""
+            if !headerContainsCI(connHdr, b"close") {
+                poolPut(host, parts.port, encrypted, local, fd, &conn, clock.mono_ns())
+                keptInPool = true
+            }
+        }
     }
     return DecodeResponse(url, raw[..total], sawEof, max_body, body_out, next_url_out, next_url_len, body_len)?
 }
@@ -436,15 +666,33 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
     if reviewed && (cert.len != 0 || policy.allow_local || !start_url.as_str().starts_with("https://")) {
         fail protocol.PolicyErr.OriginDenied
     }
+    resp.set_cookie_count = 0
+    resp.set_cookie_len = 0
+    resp.cacheable = false
+    var active = *config
     var cur: [2048]u8
     var curLen = text.Put(cur[..], 0, start_url)
     var hops: usize
+    var startParts: protocol.UrlParts
+    let haveStart = protocol.ParseUrl(start_url, &mut startParts)
     while true {
         let _parts = CheckFetchUrl(policy, cur[0..curLen])?
         var nextBuf: [2048]u8
         var nextLen: usize
         var bodyLen: usize
-        let status = FetchHttpOnce(config, policy.allow_local, cur[0..curLen], cert, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen)?
+        var cCount: usize
+        var hopCacheable = false
+        let status = FetchHttpOnceWithCookies(&active, policy.allow_local, cur[0..curLen], cert, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen, resp.set_cookie_buf[..], &mut cCount, &mut hopCacheable)?
+        resp.set_cookie_count = cCount
+        if cCount > 0 {
+            var cPos: usize
+            for _i in 0..cCount {
+                let _f = protocol.ReadField(resp.set_cookie_buf[..], cPos, &mut cPos)
+            }
+            resp.set_cookie_len = cPos
+        } else {
+            resp.set_cookie_len = 0
+        }
         if protocol.RedirectStatus(status) {
             if cert.len > 0 {
                 fail protocol.PolicyErr.OriginDenied
@@ -464,6 +712,11 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
                 resp.body_len = 0
                 return
             }
+            // Strip vault credentials strictly on any cross-origin redirect.
+            if !haveStart || !protocol.ClientOrigin(start_url[0..startParts.path_off], nextBuf[..nextLen]) {
+                active.cookie = b""
+                active.auth = b""
+            }
             curLen = text.Put(cur[..], 0, nextBuf[0..nextLen])
             hops += 1
             continue
@@ -471,6 +724,7 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
         resp.status = status
         resp.final_url_len = text.Put(resp.final_url_buf[..], 0, cur[0..curLen])
         resp.body_len = bodyLen
+        resp.cacheable = hopCacheable && hops == 0
         return
     }
 }

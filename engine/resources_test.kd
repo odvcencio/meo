@@ -67,3 +67,30 @@ test "PNG decodes a gray alpha sample and rejects corrupt chunks" {
     assert(!DecodePng(&mut doc, 1, bad[..size]) && !DecodePng(&mut doc, 1, bytes[..size - 2]))
     assert(doc.usedPixels == 4)
 }
+
+test "consecutive same-origin static assets pair without crossing scripts" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<link rel='stylesheet' href='a.css'><link rel='stylesheet' href='b.css'><script src='app.js'></script><img src='icon.svg'><p id='p'>Pair</p>")
+    var st: ScriptState
+    InitScript(&mut st)
+    var load: PageLoad
+    BeginLoad(&mut load, b"https://example.org/")
+    var out: [protocol.PAIR_BYTES]u8
+    let first = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
+    assert(first > 3 && out[0] == protocol.ASSET_PAIR && out[1] == protocol.STYLE && out[2] == protocol.STYLE)
+    var pos: usize = 3
+    let r1 = protocol.ReadField(out[..first], pos, &mut pos)
+    let r2 = protocol.ReadField(out[..first], pos, &mut pos)
+    assert(r1.is_some() && r1.val.as_str() == "a.css" && r2.is_some() && r2.val.as_str() == "b.css" && pos == first)
+    var packed: [128]u8
+    var pn = protocol.PutField(packed[..], 0, b"p{color:#112233;background:#abcdef}")
+    pn = protocol.PutField(packed[..], pn, b"p{color:#445566}")
+    let second = Advance(&mut load, &mut doc, &mut st, packed[..pn], false, out[..])
+    assert(second == 7 && out[0] == protocol.SCRIPT && out[1..second].as_str() == "app.js")
+    let third = Advance(&mut load, &mut doc, &mut st, b"", false, out[..])
+    assert(third == 9 && out[0] == protocol.IMAGE && out[1..third].as_str() == "icon.svg")
+    assert(Advance(&mut load, &mut doc, &mut st, b"", false, out[..]) == 0)
+    ApplyStyles(&mut doc)
+    let node = doc.nodes[FindById(&doc, b"p") as usize]
+    assert(node.fg == 0x445566u32 && node.bg == 0xabcdefu32)
+}

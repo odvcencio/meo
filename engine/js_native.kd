@@ -1,6 +1,7 @@
 pkg meo.engine
 
 import (
+    meo.protocol
     std.text
     std.math
 )
@@ -380,11 +381,149 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             JInts
         }, first)
     }
+    if global && method == "AbortController" {
+        let ctrl = allocObject(vm, JAbortCtrl, 0)
+        let sig = allocObject(vm, JAbortSig, 0)
+        let list = allocObject(vm, JArray, 0)
+        putMember(vm, sig.n as usize, jsString(vm, b"aborted"), boolean(false))
+        putMember(vm, sig.n as usize, jsString(vm, b"listeners"), list)
+        vm.objects[ctrl.n as usize].bound = sig
+        vm.keep = true
+        return ctrl
+    }
+    if receiver.kind == JAbortCtrl && method == "abort" {
+        let sig = vm.objects[receiver.n as usize].bound
+        if sig.kind != JAbortSig {
+            return Value.{  }
+        }
+        if !truth(readMember(vm, sig.n as usize, jsString(vm, b"aborted"))) {
+            let reason = if args.len > 0 {
+                args[0]
+            } else {
+                jsString(vm, b"AbortError")
+            }
+            putMember(vm, sig.n as usize, jsString(vm, b"aborted"), boolean(true))
+            putMember(vm, sig.n as usize, jsString(vm, b"reason"), reason)
+            let onabort = readMember(vm, sig.n as usize, jsString(vm, b"onabort"))
+            if onabort.kind == JFunction || onabort.kind == JBound {
+                var empty: [0]Value
+                let _r = invokeJs(st, doc, onabort, empty[..], sig)
+            }
+            let list = readMember(vm, sig.n as usize, jsString(vm, b"listeners"))
+            if list.kind == JArray {
+                let count = sequenceLength(vm, list)
+                for i in 0..count {
+                    let cb = readMember(vm, list.n as usize, num(i as i32))
+                    if cb.kind == JFunction || cb.kind == JBound {
+                        var empty: [0]Value
+                        let _r = invokeJs(st, doc, cb, empty[..], sig)
+                    }
+                }
+            }
+        }
+        return Value.{  }
+    }
+    if receiver.kind == JAbortSig && method == "addEventListener" && args.len >= 2 {
+        if args[0].kind == JString && rawValue(vm, args[0]).as_str() == "abort" {
+            let list = readMember(vm, receiver.n as usize, jsString(vm, b"listeners"))
+            if list.kind == JArray {
+                jsPush(vm, list, args[1])
+            }
+        }
+        return Value.{  }
+    }
+    if receiver.kind == JNative && rawValue(vm, receiver).as_str() == "AbortSignal" && method == "abort" {
+        let sig = allocObject(vm, JAbortSig, 0)
+        let list = allocObject(vm, JArray, 0)
+        let reason = if args.len > 0 {
+            args[0]
+        } else {
+            jsString(vm, b"AbortError")
+        }
+        putMember(vm, sig.n as usize, jsString(vm, b"aborted"), boolean(true))
+        putMember(vm, sig.n as usize, jsString(vm, b"reason"), reason)
+        putMember(vm, sig.n as usize, jsString(vm, b"listeners"), list)
+        vm.keep = true
+        return sig
+    }
+    if receiver.kind == JNative && rawValue(vm, receiver).as_str() == "history" {
+        if vm.historyLen == 0 {
+            vm.historyUrls[0] = vm.origin
+            vm.historyStates[0] = Value.{ kind: JNull }
+            vm.historyLen = 1
+            vm.historyIdx = 0
+        }
+        if method == "pushState" || method == "replaceState" {
+            let newState = if args.len > 0 {
+                args[0]
+            } else {
+                Value.{ kind: JNull }
+            }
+            var newUrl = vm.origin
+            if args.len >= 3 && args[2].kind == JString && args[2].size > 0 {
+                let base = rawValue(vm, vm.origin)
+                let ref = rawValue(vm, args[2])
+                var urlBuf: [2048]u8
+                var n: usize
+                if ref.len > 0 && ref[0] == 35u8 {
+                    var p1: protocol.UrlParts
+                    if protocol.ParseUrl(base, &mut p1) {
+                        n = protocol.ResolveRedirect(base, ref, urlBuf[..])
+                    }
+                } else {
+                    n = protocol.ResourceUrl(base, ref, urlBuf[..])
+                }
+                if n == 0 {
+                    return jsFail(vm)
+                }
+                newUrl = jsString(vm, urlBuf[0..n])
+            }
+            if method == "pushState" {
+                if vm.historyIdx + 1 < vm.historyUrls.len {
+                    vm.historyIdx += 1
+                    vm.historyLen = vm.historyIdx + 1
+                }
+            }
+            vm.historyUrls[vm.historyIdx] = newUrl
+            vm.historyStates[vm.historyIdx] = newState
+            vm.origin = newUrl
+            vm.keep = true
+            return Value.{  }
+        }
+        if method == "back" || method == "forward" || method == "go" {
+            var delta: i32 = if method == "back" {
+                -1i32
+            } else if method == "forward" {
+                1i32
+            } else if args.len > 0 && args[0].kind == JNumber {
+                args[0].n
+            } else {
+                0i32
+            }
+            let target = (vm.historyIdx as i32) + delta
+            if target >= 0i32 && (target as usize) < vm.historyLen && (target as usize) != vm.historyIdx {
+                vm.historyIdx = target as usize
+                vm.origin = vm.historyUrls[vm.historyIdx]
+                let _pop = fireEvent(st, doc, 0, "popstate")
+            }
+            return Value.{  }
+        }
+    }
     if global && method == "MutationObserver" {
         return newObserver(vm, first)
     }
+    if global && (method == "ResizeObserver" || method == "IntersectionObserver") {
+        return newViewportObserver(vm, if method == "ResizeObserver" {
+            JResizeObs
+        } else {
+            JInterObs
+        }, first)
+    }
     if receiver.kind == JObserver {
         return observerCall(vm, receiver, method, args)
+    }
+    if receiver.kind == JResizeObs || receiver.kind == JInterObs {
+        return viewportObserverCall(st, doc, receiver, method, args)
     }
     if global && method == "Proxy" && args.len == 2 {
         return jsProxy(vm, first, args[1])
@@ -1200,11 +1339,16 @@ func fireEvent(st: &mut ScriptState, doc: &mut Document, target: i32, name: str)
                     10i32
                 } else if name == "invalid" {
                     11i32
+                } else if name == "popstate" {
+                    12i32
                 } else {
                     0i32
                 }
                 if eventProps.kind == JUndefined {
                     eventProps = allocObject(vm, JObject, 0)
+                    if name == "popstate" && vm.historyLen > 0 {
+                        putMember(vm, eventProps.n as usize, jsString(vm, b"state"), vm.historyStates[vm.historyIdx])
+                    }
                 }
                 let args = [Value.{ kind: JEvent, n: event, size: eventProps.n as usize }]
                 let _result = invokeJs(st, doc, h.callback, args[..], element(node))

@@ -35,13 +35,39 @@ struct PolicyEnvelope {
     confirm_external_post: bool,
     max_redirects: usize,
     max_body_bytes: usize,
+    max_actions: u32,
+    max_mutations: u32,
     allow_origin_count: usize,
     allow_origins: [16]str,
 }
 
 func DefaultPolicy() -> PolicyEnvelope {
     var empty: [16]str
-    return PolicyEnvelope.{ allow_mutate: false, allow_script: false, allow_local: false, confirm_external_post: true, max_redirects: MAX_REDIRECTS, max_body_bytes: MAX_BODY_BYTES, allow_origin_count: 0, allow_origins: empty }
+    return PolicyEnvelope.{ allow_mutate: false, allow_script: false, allow_local: false, confirm_external_post: true, max_redirects: MAX_REDIRECTS, max_body_bytes: MAX_BODY_BYTES, max_actions: 0u32, max_mutations: 0u32, allow_origin_count: 0, allow_origins: empty }
+}
+
+func ActionBudgetAllows(used: u32, limit: u32) -> bool {
+    return limit == 0u32 || used < limit
+}
+
+func MutationBudgetAllows(used: u32, limit: u32, is_mutate: bool) -> bool {
+    return !is_mutate || limit == 0u32 || used < limit
+}
+
+verify "action budget denies once limit reached"(used: u32, limit: u32) {
+    verify.invariant(limit == 0u32 || used < limit || !ActionBudgetAllows(used, limit), "action budget must deny when used >= limit")
+}
+
+verify "zero action limit is unlimited"(used: u32) {
+    verify.invariant(ActionBudgetAllows(used, 0u32), "zero action limit must remain unlimited")
+}
+
+verify "read-only actions never fail mutation budget"(used: u32, limit: u32) {
+    verify.invariant(MutationBudgetAllows(used, limit, false), "read-only actions must never fail mutation budget")
+}
+
+verify "mutating actions denied once mutation limit reached"(used: u32, limit: u32) {
+    verify.invariant(limit == 0u32 || used < limit || !MutationBudgetAllows(used, limit, true), "mutating actions must be denied when used >= limit")
 }
 
 func asciiLower(c: u8) -> u8 {
@@ -462,6 +488,10 @@ func FormatPolicyJson(p: &PolicyEnvelope, mut out: []mut u8) -> usize {
     } else {
         b"false"
     })
+    pos = text.Put(out, pos, b",\"max_actions\":")
+    pos = appendU32Ascii(out, pos, p.max_actions)
+    pos = text.Put(out, pos, b",\"max_mutations\":")
+    pos = appendU32Ascii(out, pos, p.max_mutations)
     pos = text.Put(out, pos, b",\"allow_origins\":[")
     for i in 0..p.allow_origin_count {
         if i > 0 {

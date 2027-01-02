@@ -52,6 +52,8 @@ const (
     OP_VAULT_SET_BEARER: u8 = 36u8
     OP_VAULT_AUTH_HDR: u8 = 37u8
     OP_VAULT_INIT: u8 = 38u8
+    OP_VAULT_PUBKEY: u8 = 39u8
+    OP_VAULT_SIGN: u8 = 40u8
     OP_FRAGMENT: u8 = 25u8
     OP_RESP_OK: u8 = 128u8
     OP_RESP_ERR: u8 = 129u8

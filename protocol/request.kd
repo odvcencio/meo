@@ -278,9 +278,9 @@ func buildRequestWithAuth(url: []u8, parts: &UrlParts, kind: u8, form: []u8, pre
         rp = text.Put(req[..], rp, sendAuth)
     }
     rp = text.Put(req[..], rp, if keepAlive && !post && !preflight && !ReviewedRequest(kind) {
-        b"\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n"
+        b"\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n"
     } else {
-        b"\r\nAccept-Encoding: gzip\r\nConnection: close\r\n"
+        b"\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n"
     })
     rp = text.Put(req[..], rp, b"\r\n")
     if post {

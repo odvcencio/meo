@@ -411,4 +411,13 @@ test "formal security gates enforce redirect, review and CORS invariants" {
     assert(WebMapNextSize(100, 20, 40).is_some())
     assert(WebMapNextSize(100, 101, 0).is_none())
     assert(WebMapNextSize(STORE_BYTES, 0, 1).is_none())
+    assert(ActionBudgetAllows(0, 0) && ActionBudgetAllows(999, 0))
+    assert(ActionBudgetAllows(2, 3) && !ActionBudgetAllows(3, 3) && !ActionBudgetAllows(4, 3))
+    assert(MutationBudgetAllows(10, 2, false) && MutationBudgetAllows(1, 2, true) && !MutationBudgetAllows(2, 2, true))
+    var bp = DefaultPolicy()
+    bp.max_actions = 10u32
+    bp.max_mutations = 3u32
+    var pbuf: [512]u8
+    let pn = FormatPolicyJson(&bp, pbuf[..])
+    assert(str.contains(pbuf[..pn].as_str(), "\"max_actions\":10,\"max_mutations\":3"))
 }

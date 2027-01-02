@@ -44,6 +44,8 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     var shotPath: str = ""
     var windowShot: str = ""
     var verifyReceiptPath: str = ""
+    var pubkeyPinHex: str = ""
+    var replayTracePath: str = ""
     var dumpA11y = false
     var dumpMd = false
     var textMode = false
@@ -70,7 +72,12 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --window-shot FILE        Capture the complete window offscreen")
             println("  --profile FILE            Persist localStorage across launches")
             println("  --receipt FILE            Persist hash-chained decision receipts as JSON")
-            println("  --verify-receipt FILE     Offline-verify a hash-chained receipt JSON file")
+            println("  --verify-receipt FILE     Offline-verify a hash-chained/ML-DSA-65-signed receipt JSON file")
+            println("  --pubkey-sha256 HEX       Require matching ML-DSA-65 public key SHA-256 on --verify-receipt")
+            println("  --trace-out FILE          Persist sanitized deterministic session trace JSON")
+            println("  --replay-trace FILE       Replay a recorded trace JSON under the active policy")
+            println("  --max-actions N           Limit total MCP tool actions (0 = unlimited)")
+            println("  --max-mutations N         Limit mutating MCP tool actions (0 = unlimited)")
             println("  --vault                   Enable blind cookie capture & injection via meo-vault")
             println("  --vault-dir DIR           Persist vault encryption key in DIR (AEAD-seals --profile)")
             println("  --vault-bearer ORIGIN F   Load HTTPS bearer token from file F into meo-vault")
@@ -159,6 +166,31 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         } else if a == "--verify-receipt" && i + 1 < os.argc() {
             i += 1
             verifyReceiptPath = os.argv(i)
+        } else if a == "--pubkey-sha256" && i + 1 < os.argc() {
+            i += 1
+            pubkeyPinHex = os.argv(i)
+        } else if a == "--trace-out" && i + 1 < os.argc() {
+            i += 1
+            tracePath = os.argv(i)
+        } else if a == "--replay-trace" && i + 1 < os.argc() {
+            i += 1
+            replayTracePath = os.argv(i)
+        } else if a == "--max-actions" && i + 1 < os.argc() {
+            i += 1
+            let v = parseU32Arg(os.argv(i))
+            if v.is_none() {
+                eprintln("meo: invalid --max-actions value")
+                return 2
+            }
+            policy.max_actions = v.val
+        } else if a == "--max-mutations" && i + 1 < os.argc() {
+            i += 1
+            let v = parseU32Arg(os.argv(i))
+            if v.is_none() {
+                eprintln("meo: invalid --max-mutations value")
+                return 2
+            }
+            policy.max_mutations = v.val
         } else if a == "--profile" && i + 1 < os.argc() {
             i += 1
             profile = os.argv(i)
@@ -253,15 +285,29 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             eprintln("MEO_RECEIPT_INVALID (unreadable)")
             return 1
         }
-        var count: usize
-        var head: [32]u8
-        if !agent.VerifyReceiptJson(receiptJsonBuf[0..r.val], &mut count, &mut head) {
+        var pinBuf: [32]u8
+        var pinSlice: []u8 = b""
+        if pubkeyPinHex.len > 0 {
+            if pubkeyPinHex.len != 64 || hex.Decode(pubkeyPinHex.bytes(), pinBuf[..]).err != 0 {
+                eprintln("MEO_RECEIPT_INVALID (bad --pubkey-sha256)")
+                return 1
+            }
+            pinSlice = pinBuf[0..32]
+        }
+        var info: agent.ReceiptVerifyInfo
+        if !agent.VerifyReceiptJsonEx(receiptJsonBuf[0..r.val], pinSlice, &mut info) {
             eprintln("MEO_RECEIPT_INVALID")
             return 1
         }
         var hx: [64]u8
-        let _he = hex.Encode(head[..], hx[..])
-        println("MEO_RECEIPT_OK count={} head={}", count, hx[..].as_str())
+        let _he = hex.Encode(info.head[..], hx[..])
+        if info.signed {
+            var pkHx: [64]u8
+            let _pe = hex.Encode(info.pubkey_sha256[..], pkHx[..])
+            println("MEO_RECEIPT_OK count={} head={} signed=true alg=ML-DSA-65 pubkey_sha256={}", info.count, hx[..].as_str(), pkHx[..].as_str())
+        } else {
+            println("MEO_RECEIPT_OK count={} head={} signed=false", info.count, hx[..].as_str())
+        }
         return 0
     }
     if desk.review.enabled {
@@ -421,6 +467,12 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         }, tuiOut[..])
         print("{}", tuiOut[0..tn].as_str())
     }
+    if replayTracePath.len > 0 {
+        let rc = replayTraceFile(replayTracePath, &policy, &mut originRes.val, &mut netRes.val, &mut curUrl, &mut curUrlLen)
+        let _q1 = ipcCall(&mut originRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])
+        let _q2 = ipcCall(&mut netRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])
+        return rc
+    }
     if stdio {
         let rc = serveStdio(&policy, &mut originRes.val, &mut netRes.val, &mut curUrl, &mut curUrlLen)
         if rc != 0 {
@@ -457,7 +509,144 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         return 1
     }
     saveReceipt()
+    saveTrace()
     let _q1 = ipcCall(&mut originRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])
     let _q2 = ipcCall(&mut netRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])
+    return 0
+}
+
+func parseU32Arg(s: str) -> ?u32 {
+    if s.len == 0 || s.len > 10 {
+        return none
+    }
+    var v: u64
+    for ch in s.bytes() {
+        if ch < 48u8 || ch > 57u8 {
+            return none
+        }
+        v = v * 10u64 + ((ch - 48u8) as u64)
+        if v > 0xffffffffu64 {
+            return none
+        }
+    }
+    return some(v as u32)
+}
+
+func allZero32(h: []u8) -> bool {
+    for i in 0..32 {
+        if h[i] != 0u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func appendRefJson(mut out: []mut u8, at: usize, refId: u32) -> usize {
+    var p = text.Put(out, at, b"\"e")
+    p = protocol.appendU32Ascii(out, p, refId)
+    return text.Put(out, p, b"\"")
+}
+
+var replayLoadedTrace: agent.TraceLog
+
+func replayTraceFile(path: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, curUrl: &mut [2048]u8, curUrlLen: &mut usize) -> i32 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /io/stdout:wo, /gpu:rw, /window:rw, /fs:rw, /proc:exec {
+    let r = files.ReadFileAll(path, traceJsonBuf[..])
+    if r.err != 0 || r.val == 0 {
+        eprintln("MEO_TRACE_REPLAY_MISMATCH step=0 tool=unreadable")
+        return 1
+    }
+    if !agent.ParseTraceJson(traceJsonBuf[0..r.val], &mut replayLoadedTrace) {
+        eprintln("MEO_TRACE_REPLAY_MISMATCH step=0 tool=invalid_json")
+        return 1
+    }
+    let outBuf = rpcOutput[..]
+    var reqBuf: [2048]u8
+    let mdBuf = shotLensBuf[..]
+    var matched: usize
+    for i in 0..replayLoadedTrace.count {
+        let s = &replayLoadedTrace.steps[i]
+        let tname = s.tool[0..s.tool_len].as_str()
+        if s.redacted {
+            eprintln("MEO_TRACE_REPLAY_MISMATCH step={} tool={}", s.seq, tname)
+            return 1
+        }
+        var p = text.Put(reqBuf[..], 0, b"{\"name\":\"")
+        p = protocol.AppendJsonEscaped(reqBuf[..], p, s.tool[0..s.tool_len])
+        p = text.Put(reqBuf[..], p, b"\",\"arguments\":{")
+        if tname == "navigate" {
+            p = text.Put(reqBuf[..], p, b"\"url\":\"")
+            p = protocol.AppendJsonEscaped(reqBuf[..], p, s.arg[0..s.arg_len])
+            p = text.Put(reqBuf[..], p, b"\"")
+        } else if tname == "type_text" {
+            p = text.Put(reqBuf[..], p, b"\"ref\":")
+            p = appendRefJson(reqBuf[..], p, s.ref_id)
+            p = text.Put(reqBuf[..], p, b",\"text\":\"")
+            p = protocol.AppendJsonEscaped(reqBuf[..], p, s.arg[0..s.arg_len])
+            p = text.Put(reqBuf[..], p, b"\"")
+        } else if tname == "click" {
+            p = text.Put(reqBuf[..], p, b"\"ref\":")
+            p = appendRefJson(reqBuf[..], p, s.ref_id)
+        } else if tname == "select_option" {
+            let byVal = (s.number & 1i32) != 0i32
+            p = text.Put(reqBuf[..], p, b"\"ref\":")
+            p = appendRefJson(reqBuf[..], p, s.ref_id)
+            p = text.Put(reqBuf[..], p, if byVal {
+                b",\"value\":\""
+            } else {
+                b",\"label\":\""
+            })
+            p = protocol.AppendJsonEscaped(reqBuf[..], p, s.arg[0..s.arg_len])
+            p = text.Put(reqBuf[..], p, b"\"")
+            if (s.number & 2i32) != 0i32 {
+                p = text.Put(reqBuf[..], p, b",\"selected\":false")
+            }
+        } else if tname == "press_key" {
+            p = text.Put(reqBuf[..], p, b"\"key\":\"")
+            p = protocol.AppendJsonEscaped(reqBuf[..], p, s.arg[0..s.arg_len])
+            p = text.Put(reqBuf[..], p, b"\"")
+        } else if tname == "scroll_to" {
+            if s.ref_id != 0u32 {
+                p = text.Put(reqBuf[..], p, b"\"ref\":")
+                p = appendRefJson(reqBuf[..], p, s.ref_id)
+            } else {
+                p = text.Put(reqBuf[..], p, b"\"y\":")
+                p = protocol.appendU32Ascii(reqBuf[..], p, s.number as u32)
+            }
+        } else if tname == "switch_tab" || tname == "close_tab" {
+            p = text.Put(reqBuf[..], p, b"\"id\":")
+            p = protocol.appendU32Ascii(reqBuf[..], p, s.number as u32)
+        }
+        p = text.Put(reqBuf[..], p, b"}}")
+        var req = agent.Request.{ method: agent.RPC_TOOL, id: b"1", params: reqBuf[0..p], legacy: true, notification: false }
+        var dirty = false
+        let rn = handleTool(&req, policy, origin, broker, curUrl, curUrlLen, outBuf[..], &mut dirty)
+        let ok = rn <= outBuf.len && str.starts_with(outBuf[0..rn].as_str(), "{\"ok\":true")
+        if ok != s.ok {
+            eprintln("MEO_TRACE_REPLAY_MISMATCH step={} tool={}", s.seq, tname)
+            return 1
+        }
+        if ok && !allZero32(s.page_sha256[..]) {
+            let md = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 0u8, b"", mdBuf[..])
+            if md.is_none() {
+                eprintln("MEO_TRACE_REPLAY_MISMATCH step={} tool={}", s.seq, tname)
+                return 1
+            }
+            var gotHash: [32]u8
+            agent.Sha256Bytes(md.val, &mut gotHash)
+            var eq = true
+            for k in 0..32 {
+                if gotHash[k] != s.page_sha256[k] {
+                    eq = false
+                    break
+                }
+            }
+            if !eq {
+                eprintln("MEO_TRACE_REPLAY_MISMATCH step={} tool={}", s.seq, tname)
+                return 1
+            }
+        }
+        matched += 1
+    }
+    println("MEO_TRACE_REPLAY_OK steps={} matched={}", replayLoadedTrace.count, matched)
     return 0
 }

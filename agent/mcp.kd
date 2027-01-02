@@ -66,6 +66,7 @@ const (
     ACT_FORK_TRIAL: u8 = 36
     ACT_GET_RECEIPT: u8 = 37
     ACT_GET_METADATA: u8 = 38
+    ACT_GET_TRACE: u8 = 39
 )
 
 func selectionMode(args: []u8, byValue: bool) -> ?u8 {
@@ -218,6 +219,10 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     }
     if name == "get_receipt" {
         act.kind = ACT_GET_RECEIPT
+        return MCP_OK
+    }
+    if name == "get_trace" {
+        act.kind = ACT_GET_TRACE
         return MCP_OK
     }
     if name == "get_console" {
@@ -609,6 +614,7 @@ func ToolsListJson() -> []u8 {
   {"name":"replay_tab","description":"Open a disposable offline replay of the active tab's initial page load. Requires replayable=true. Later edits are excluded. Close the new tab to discard it.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"fork_trial","description":"Clone an existing local trial (including multi-page trials) into a new independent branch so alternatives can be explored from that state.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"get_receipt","description":"Return the cryptographically hash-chained decision receipt log with SHA-256 chain verification status.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
+  {"name":"get_trace","description":"Return the sanitized deterministic session trace log (URLs stripped, sensitive inputs redacted).","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
   {"name":"get_net_log","description":"Read the sanitized network audit log (no cookies, auth headers, or bodies).","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"since_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":64},"all_tabs":{"type":"boolean"}}}},
   {"name":"get_console","description":"Read console output from the active tab or a local trial cell.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"wait_for","description":"Wait up to timeout_ms (max 5000) for page text, a matching element, or a review_status change.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"text":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},"review_status":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0,"maximum":5000}}}},

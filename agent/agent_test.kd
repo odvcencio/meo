@@ -2,6 +2,9 @@ pkg meo.agent
 
 import (
     meo.protocol
+    std.base64
+    std.crypto
+    std.mldsa
     std.plan9
     std.text
 )
@@ -419,6 +422,78 @@ test "new MCP tools parse net log, console, wait_for, page tools, fork_trial, re
     assert(ParseToolCall(&p, b"{\"name\":\"wait_for\",\"arguments\":{\"timeout_ms\":9999}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
     assert(ParseToolCall(&p, b"{\"name\":\"fork_trial\",\"arguments\":{\"id\":2}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_FORK_TRIAL && act.number == 2)
     assert(ParseToolCall(&p, b"{\"name\":\"get_receipt\"}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_RECEIPT)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_trace\"}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_TRACE)
+    assert(LookupQid(Q_ROOT, b"trace") == Q_TRACE)
     assert(ParseToolCall(&p, b"{\"name\":\"get_screenshot\",\"arguments\":{\"trial_id\":3,\"annotate\":true}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_SCREENSHOT && act.trial == 3 && act.advance)
     assert(ParseToolCall(&p, b"{\"name\":\"compare_tabs\",\"arguments\":{\"trial_id\":2,\"other_trial_id\":1}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_COMPARE && act.trial == 2 && act.number == 1 && act.advance)
+}
+
+test "ML-DSA-65 signed receipt verification, pinning, partial-field and tamper rejection" {
+    var log: ReceiptLog
+    InitReceiptLog(&mut log, b"{\"allow_mutate\":false}", 1700000000u64)
+    let e = MakeReceipt(b"review_apply", b"applied", 0u32, 1u32, 0u32, 2u32, 1u32, 0u32, 200u16, false, true, b"POST", b"https://app.example/submit", 1700000010u64)
+    AppendReceipt(&mut log, &e)
+    var seed: [32]u8
+    for i in 0..32 {
+        seed[i] = (i + 19) as u8
+    }
+    var rsig: ReceiptSignature
+    var sk: [4032]u8
+    assert(mldsa.MlDsa65KeyGenInternal(seed[..], rsig.public_key[..], sk[..]))
+    var msg: [59]u8
+    assert(BuildReceiptSignMsg(log.count as u32, log.head_hash[..], msg[..]) == 59)
+    assert(mldsa.MlDsa65SignDeterministic(sk[..], msg[..], b"meo-receipt-v1", rsig.signature[..]))
+    rsig.present = true
+    var out: [16384]u8
+    let n = FormatSignedReceiptJson(&log, &rsig, out[..])
+    assert(n > 0)
+    var info: ReceiptVerifyInfo
+    assert(VerifyReceiptJsonEx(out[0..n], b"", &mut info))
+    assert(info.signed && info.count == 2)
+    var pin: [32]u8
+    Sha256Bytes(rsig.public_key[..], &mut pin)
+    assert(VerifyReceiptJsonEx(out[0..n], pin[..], &mut info))
+    // Wrong pin rejected.
+    pin[0] ^= 1u8
+    assert(!VerifyReceiptJsonEx(out[0..n], pin[..], &mut info))
+    // Tampered signature byte rejected.
+    var bad: [16384]u8
+    let _cp = text.Put(bad[..], 0, out[0..n])
+    let sigPos = text.Find(bad[0..n], b"\"signature\":\"")
+    assert(sigPos.is_some())
+    let flipAt = sigPos.val + 20
+    bad[flipAt] = if bad[flipAt] == 65u8 {
+        66u8
+    } else {
+        65u8
+    }
+    assert(!VerifyReceiptJsonEx(bad[0..n], b"", &mut info))
+    // Unsigned receipt rejected when pin is required.
+    let un = FormatReceiptJson(&log, out[..])
+    pin[0] ^= 1u8
+    assert(!VerifyReceiptJsonEx(out[0..un], pin[..], &mut info))
+    // Partial signature fields rejected.
+    let partial = b"{\"ok\":true,\"verified\":true,\"count\":1,\"signature_alg\":\"ML-DSA-65\",\"entries\":[]}"
+    assert(!VerifyReceiptJsonEx(partial, b"", &mut info))
+}
+
+test "trace log sanitizes URLs, redacts sensitive inputs, and round-trips strictly" {
+    var log: TraceLog
+    var h: [32]u8
+    h[0] = 0xabu8
+    h[31] = 0xcdu8
+    RecordTraceStep(&mut log, 1700000001u64, 0u32, b"navigate", 0u32, b"https://app.example/login?tok=secret#frag", 0i32, false, true, b"https://user:pw@app.example/login?tok=secret#frag", h[..])
+    RecordTraceStep(&mut log, 1700000002u64, 0u32, b"type_text", 42u32, b"super-secret-password", 0i32, true, false, b"https://app.example/login", h[..])
+    var buf: [4096]u8
+    let n = FormatTraceJson(&log, buf[..])
+    let s = buf[0..n].as_str()
+    assert(!str.contains(s, "super-secret-password") && !str.contains(s, "user:pw") && !str.contains(s, "tok=secret"))
+    var parsed: TraceLog
+    assert(ParseTraceJson(buf[0..n], &mut parsed) && parsed.count == 2)
+    assert(parsed.steps[0].url[0..parsed.steps[0].url_len].as_str() == "https://app.example/login")
+    assert(parsed.steps[1].redacted && parsed.steps[1].arg_len == 0 && parsed.steps[1].ref_id == 42u32)
+    assert(parsed.steps[0].page_sha256[0] == 0xabu8 && parsed.steps[0].page_sha256[31] == 0xcdu8)
+    // Reject trace where redacted=true still carries an arg.
+    let bad = b"{\"ok\":true,\"count\":1,\"steps\":[{\"seq\":1,\"ts\":1,\"tab\":0,\"tool\":\"type_text\",\"ref\":1,\"arg\":\"leak\",\"number\":0,\"redacted\":true,\"ok\":false,\"url\":\"\",\"page_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}"
+    assert(!ParseTraceJson(bad, &mut parsed))
 }

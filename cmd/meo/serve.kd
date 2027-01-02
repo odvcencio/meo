@@ -101,19 +101,47 @@ func receive(c: &mut Client, wait: i32, isHttp: bool) -> bool uses /net:rw, /clo
     return true
 }
 
+func writeAllFd(fd: i32, data: []u8) -> bool uses /net:rw {
+    var sent: usize
+    while sent < data.len {
+        let w = net.write_timeout(fd, data[sent..data.len], 200)
+        if w.err != 0 || w.val == 0 {
+            return false
+        }
+        sent += w.val
+    }
+    return true
+}
+
 func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, shm: &cell.ShmRegion, hasShm: bool, fb: &mut compositor.Framebuffer, mut scratch: []mut u8) -> bool uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /proc:exec, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
-    var mcp: Client
+    var mcpListener: i32 = -1
+    var mcpClients: [4]Client
+    for i in 0..mcpClients.len {
+        mcpClients[i].listener = -1
+        mcpClients[i].fd = -1
+    }
+    var sseFds: [4]i32
+    var sseLastRev: [4]usize
+    for i in 0..sseFds.len {
+        sseFds[i] = -1
+    }
     var p9: Client
-    mcp.fd = -1
     p9.fd = -1
-    mcp.listener = -1
     p9.listener = -1
     defer {
-        disconnect(&mut mcp)
-        disconnect(&mut p9)
-        if mcp.listener >= 0 {
-            net.close(mcp.listener)
+        for i in 0..mcpClients.len {
+            disconnect(&mut mcpClients[i])
         }
+        for i in 0..sseFds.len {
+            if sseFds[i] >= 0 {
+                net.close(sseFds[i])
+                sseFds[i] = -1
+            }
+        }
+        if mcpListener >= 0 {
+            net.close(mcpListener)
+        }
+        disconnect(&mut p9)
         if p9.listener >= 0 {
             net.close(p9.listener)
         }
@@ -124,9 +152,9 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
             eprintln("meo: cannot listen at {}", mcpAddr)
             return false
         }
-        mcp.listener = listener.val
+        mcpListener = listener.val
         if mcpAddr == "127.0.0.1:0" {
-            let port = net.local_port(mcp.listener)
+            let port = net.local_port(mcpListener)
             if port.err != 0 {
                 return false
             }
@@ -186,27 +214,106 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
                 dirty = dirty || changed
             }
         }
-        if mcp.listener >= 0 && receive(&mut mcp, wait, true) {
-            let raw = mcp.bytes[0..mcp.have]
-            let msg = http.ParseWire(raw)
-            if msg.state < 0 || msg.chunked || (msg.state == 0 && mcp.have == mcp.bytes.len) {
-                let _bad = http.WriteJSON(mcp.fd, 400, b"{\"error\":\"invalid request\"}")
-                disconnect(&mut mcp)
-            } else if msg.state == 1 {
-                if msg.method != http.METHOD_POST {
-                    let _bad = http.WriteJSON(mcp.fd, 405, b"{\"error\":\"POST required\"}")
-                } else if text.Equal(raw[msg.path..msg.end], b"/shutdown") {
-                    let _ok = http.WriteJSON(mcp.fd, 200, b"{\"ok\":true,\"shutdown\":true}")
-                    break
+        var shouldExit = false
+        if mcpListener >= 0 {
+            var activeMcp: usize
+            var freeMcp: usize = mcpClients.len
+            for i in 0..mcpClients.len {
+                if mcpClients[i].fd >= 0 {
+                    activeMcp += 1
+                } else if freeMcp == mcpClients.len {
+                    freeMcp = i
+                }
+            }
+            if freeMcp < mcpClients.len {
+                let accWait = if activeMcp == 0 {
+                    wait
                 } else {
-                    let n = dispatch(raw[msg.body..msg.used], policy, origin, broker, url, urlLen, response, &mut dirty)
-                    if n > 0 {
-                        let _w = http.WriteJSON(mcp.fd, 200, response[0..n])
+                    0i32
+                }
+                let conn = net.accept_timeout(mcpListener, accWait)
+                if conn.err == 0 {
+                    mcpClients[freeMcp].fd = conn.val
+                    mcpClients[freeMcp].have = 0
+                    mcpClients[freeMcp].since = clock.mono_ns()
+                }
+            }
+            for i in 0..mcpClients.len {
+                if mcpClients[i].fd < 0 {
+                    continue
+                }
+                let mc = &mut mcpClients[i]
+                if mc.have == mc.bytes.len || clock.mono_ns() - mc.since > 5000000000u64 {
+                    disconnect(mc)
+                    continue
+                }
+                let got = net.read_timeout(mc.fd, mc.bytes[mc.have..mc.bytes.len], 1i32)
+                if got.err != 0 && got.err != http.ERR_TIMEDOUT {
+                    disconnect(mc)
+                    continue
+                }
+                if got.err == 0 {
+                    if got.val == 0 {
+                        disconnect(mc)
+                        continue
+                    }
+                    mc.have += got.val
+                }
+                if mc.have == 0 {
+                    continue
+                }
+                let raw = mc.bytes[0..mc.have]
+                let msg = http.ParseWire(raw)
+                if msg.state < 0 || msg.chunked || (msg.state == 0 && mc.have == mc.bytes.len) {
+                    let _bad = http.WriteJSON(mc.fd, 400, b"{\"error\":\"invalid request\"}")
+                    disconnect(mc)
+                } else if msg.state == 1 {
+                    if msg.method == http.METHOD_GET && text.Equal(raw[msg.path..msg.end], b"/events") {
+                        var freeSse: usize = sseFds.len
+                        for s in 0..sseFds.len {
+                            if sseFds[s] < 0 {
+                                freeSse = s
+                                break
+                            }
+                        }
+                        if freeSse >= sseFds.len {
+                            let _busy = http.WriteJSON(mc.fd, 503, b"{\"error\":\"too many event streams\"}")
+                            disconnect(mc)
+                        } else {
+                            var sseBuf: [256]u8
+                            var sp = text.Put(sseBuf[..], 0, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\ndata: {\"type\":\"ready\",\"revision\":")
+                            sp = protocol.appendU32Ascii(sseBuf[..], sp, desk.revision as u32)
+                            sp = text.Put(sseBuf[..], sp, b"}\n\n")
+                            if writeAllFd(mc.fd, sseBuf[0..sp]) {
+                                sseFds[freeSse] = mc.fd
+                                sseLastRev[freeSse] = desk.revision
+                                mc.fd = -1
+                                mc.have = 0
+                            } else {
+                                disconnect(mc)
+                            }
+                        }
+                    } else if msg.method != http.METHOD_POST {
+                        let _bad = http.WriteJSON(mc.fd, 405, b"{\"error\":\"POST required\"}")
+                        disconnect(mc)
+                    } else if text.Equal(raw[msg.path..msg.end], b"/shutdown") {
+                        let _ok = http.WriteJSON(mc.fd, 200, b"{\"ok\":true,\"shutdown\":true}")
+                        disconnect(mc)
+                        shouldExit = true
+                        break
                     } else {
-                        let _empty = http.WriteNoContent(mcp.fd)
+                        let n = dispatch(raw[msg.body..msg.used], policy, origin, broker, url, urlLen, response, &mut dirty)
+                        if n > 0 {
+                            let _w = http.WriteJSON(mc.fd, 200, response[0..n])
+                        } else {
+                            let _empty = http.WriteNoContent(mc.fd)
+                        }
+                        disconnect(mc)
                     }
                 }
-                disconnect(&mut mcp)
+            }
+            if shouldExit {
+                break
             }
         }
         if !saveProfile() {
@@ -241,6 +348,46 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
             let buffered = p9.have >= 4 && (protocol.GetU32Le(p9.bytes[..], 0) as usize) <= p9.have
             if buffered || receive(&mut p9, wait, false) {
                 pumpPlan9(&mut p9, &mut sess, origin, broker, policy, url, urlLen, fb, png, &mut pngLen, scratch, &mut dirty)
+            }
+        }
+        if desk.eventCount > 0 {
+            for s in 0..sseFds.len {
+                if sseFds[s] >= 0 && desk.revision > sseLastRev[s] {
+                    var delta = desk.revision - sseLastRev[s]
+                    if delta > desk.eventCount {
+                        delta = desk.eventCount
+                    }
+                    var k = delta
+                    var okWrite = true
+                    while k > 0 {
+                        let evItem = &desk.events[k - 1]
+                        let seq = desk.revision - k + 1
+                        var evBuf: [512]u8
+                        var ep = text.Put(evBuf[..], 0, b"data: {\"seq\":")
+                        ep = protocol.appendU32Ascii(evBuf[..], ep, seq as u32)
+                        ep = text.Put(evBuf[..], ep, b",\"source\":\"")
+                        ep = protocol.AppendJsonEscaped(evBuf[..], ep, evItem.source.bytes())
+                        ep = text.Put(evBuf[..], ep, b"\",\"label\":\"")
+                        ep = protocol.AppendJsonEscaped(evBuf[..], ep, evItem.label.bytes())
+                        ep = text.Put(evBuf[..], ep, b"\",\"tab\":")
+                        ep = protocol.appendU32Ascii(evBuf[..], ep, evItem.tab)
+                        ep = text.Put(evBuf[..], ep, if evItem.ok {
+                            b",\"ok\":true}\n\n"
+                        } else {
+                            b",\"ok\":false}\n\n"
+                        })
+                        if !writeAllFd(sseFds[s], evBuf[0..ep]) {
+                            net.close(sseFds[s])
+                            sseFds[s] = -1
+                            okWrite = false
+                            break
+                        }
+                        k -= 1
+                    }
+                    if okWrite {
+                        sseLastRev[s] = desk.revision
+                    }
+                }
             }
         }
         if windowMode {
@@ -278,7 +425,10 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
             let n = formatEventsJson(scratch)
             data = scratch[0..n]
         } else if q == agent.Q_RECEIPT {
-            let n = agent.FormatReceiptJson(&receiptLog, scratch)
+            let n = formatCurrentReceipt(scratch)
+            data = scratch[0..n]
+        } else if q == agent.Q_TRACE {
+            let n = agent.FormatTraceJson(&traceLog, scratch)
             data = scratch[0..n]
         } else if agent.IsDynamicTrialQid(q) {
             let tid = agent.DynamicId(q)

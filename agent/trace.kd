@@ -1,0 +1,265 @@
+// meo.agent — portable deterministic session trace recording and strict parser.
+// Zero host capabilities; URLs are sanitized and sensitive inputs can be redacted.
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+const MAX_TRACE_STEPS: usize = 128
+
+struct TraceStep {
+    seq: u32,
+    ts: u64,
+    tab: u32,
+    tool: [32]u8,
+    tool_len: usize,
+    ref_id: u32,
+    arg: [256]u8,
+    arg_len: usize,
+    number: i32,
+    redacted: bool,
+    ok: bool,
+    url: [256]u8,
+    url_len: usize,
+    page_sha256: [32]u8,
+}
+
+struct TraceLog {
+    steps: [128]TraceStep,
+    count: usize,
+    next_seq: u32,
+}
+
+func sanitizeTraceUrl(raw: []u8, mut out: []mut u8) -> usize {
+    let n = sanitizeAuditUrl(raw, out)
+    for i in 0..n {
+        if out[i] == 63u8 {
+            return i
+        }
+    }
+    return n
+}
+
+func RecordTraceStep(log: &mut TraceLog, ts: u64, tab: u32, tool: []u8, ref_id: u32, arg: []u8, number: i32, redacted: bool, ok: bool, url: []u8, page_sha256: []u8) {
+    if log.count >= MAX_TRACE_STEPS {
+        return
+    }
+    var s: TraceStep
+    log.next_seq += 1u32
+    s.seq = log.next_seq
+    s.ts = ts
+    s.tab = tab
+    let tCap = if tool.len < s.tool.len {
+        tool.len
+    } else {
+        s.tool.len
+    }
+    s.tool_len = text.Put(s.tool[..], 0, tool[..tCap])
+    s.ref_id = ref_id
+    s.number = number
+    s.redacted = redacted
+    s.ok = ok
+    if !redacted && arg.len > 0 {
+        if tool.as_str() == "navigate" {
+            s.arg_len = sanitizeTraceUrl(arg, s.arg[..])
+        } else {
+            let aCap = if arg.len < s.arg.len {
+                arg.len
+            } else {
+                s.arg.len
+            }
+            s.arg_len = text.Put(s.arg[..], 0, arg[..aCap])
+        }
+    }
+    s.url_len = sanitizeTraceUrl(url, s.url[..])
+    if page_sha256.len == 32 {
+        for i in 0..32 {
+            s.page_sha256[i] = page_sha256[i]
+        }
+    }
+    log.steps[log.count] = s
+    log.count += 1
+}
+
+func appendI32Ascii(mut out: []mut u8, at: usize, v: i32) -> usize {
+    var p = at
+    if v < 0i32 {
+        if p >= out.len {
+            return p
+        }
+        out[p] = 45u8
+        p += 1
+        let uv = (0i64 - (v as i64)) as u64
+        return appendU64Ascii(out, p, uv)
+    }
+    return appendU64Ascii(out, p, v as u64)
+}
+
+func parseJsonI32(obj: []u8, key: []u8, out: &mut i32) -> bool {
+    *out = 0i32
+    let f = json.FindFieldValue(obj, key)
+    if f.is_none() {
+        return true
+    }
+    let tok = obj[f.val.start..f.val.end]
+    if tok.len == 0 || tok.len > 12 {
+        return false
+    }
+    var i: usize
+    var neg = false
+    if tok[0] == 45u8 {
+        neg = true
+        i = 1
+    }
+    if i >= tok.len {
+        return false
+    }
+    var v: i64
+    while i < tok.len {
+        let ch = tok[i]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        v = v * 10i64 + ((ch - 48u8) as i64)
+        if v > 2147483648i64 {
+            return false
+        }
+        i += 1
+    }
+    if neg {
+        v = -v
+    }
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return false
+    }
+    *out = v as i32
+    return true
+}
+
+func FormatTraceJson(log: &TraceLog, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"{\"ok\":true,\"count\":")
+    p = protocol.appendU32Ascii(out, p, log.count as u32)
+    p = text.Put(out, p, b",\"steps\":[")
+    for i in 0..log.count {
+        let s = &log.steps[i]
+        if p + 1024 + s.arg_len * 2 + s.url_len * 2 > out.len {
+            break
+        }
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"seq\":")
+        p = protocol.appendU32Ascii(out, p, s.seq)
+        p = text.Put(out, p, b",\"ts\":")
+        p = appendU64Ascii(out, p, s.ts)
+        p = text.Put(out, p, b",\"tab\":")
+        p = protocol.appendU32Ascii(out, p, s.tab)
+        p = text.Put(out, p, b",\"tool\":\"")
+        p = protocol.AppendJsonEscaped(out, p, s.tool[0..s.tool_len])
+        p = text.Put(out, p, b"\",\"ref\":")
+        p = protocol.appendU32Ascii(out, p, s.ref_id)
+        p = text.Put(out, p, b",\"arg\":\"")
+        p = protocol.AppendJsonEscaped(out, p, s.arg[0..s.arg_len])
+        p = text.Put(out, p, b"\",\"number\":")
+        p = appendI32Ascii(out, p, s.number)
+        p = text.Put(out, p, if s.redacted {
+            b",\"redacted\":true"
+        } else {
+            b",\"redacted\":false"
+        })
+        p = text.Put(out, p, if s.ok {
+            b",\"ok\":true"
+        } else {
+            b",\"ok\":false"
+        })
+        p = text.Put(out, p, b",\"url\":\"")
+        p = protocol.AppendJsonEscaped(out, p, s.url[0..s.url_len])
+        p = text.Put(out, p, b"\",\"page_sha256\":\"")
+        p = appendHex32(out, p, s.page_sha256[..])
+        p = text.Put(out, p, b"\"}")
+    }
+    return text.Put(out, p, b"]}")
+}
+
+func ParseTraceJson(raw: []u8, log: &mut TraceLog) -> bool {
+    log.count = 0
+    log.next_seq = 0u32
+    if !validObject(raw) {
+        return false
+    }
+    var declared: u64
+    if !parseJsonU64(raw, b"count", true, &mut declared) || declared > MAX_TRACE_STEPS as u64 {
+        return false
+    }
+    let arrOpt = json.FindFieldValue(raw, b"steps")
+    if arrOpt.is_none() || raw[arrOpt.val.start] != 91u8 {
+        return false
+    }
+    var iter = json.NewArrIter(raw[arrOpt.val.start..arrOpt.val.end])
+    if iter.err != 0 {
+        return false
+    }
+    var seen: usize
+    while true {
+        let item = iter.val.Next()
+        if item.err != 0 {
+            return false
+        }
+        if item.val.len == 0 {
+            break
+        }
+        if seen >= MAX_TRACE_STEPS || !validObject(item.val) {
+            return false
+        }
+        let obj = item.val
+        var s: TraceStep
+        var tmp64: u64
+        if !parseJsonU64(obj, b"seq", true, &mut tmp64) || tmp64 != (seen + 1) as u64 {
+            return false
+        }
+        s.seq = tmp64 as u32
+        if !parseJsonU64(obj, b"ts", true, &mut s.ts) {
+            return false
+        }
+        if !parseJsonU64(obj, b"tab", true, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        s.tab = tmp64 as u32
+        if !parseJsonFixedStr(obj, b"tool", true, s.tool[..], &mut s.tool_len) {
+            return false
+        }
+        if !parseJsonU64(obj, b"ref", false, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        s.ref_id = tmp64 as u32
+        if !parseJsonFixedStr(obj, b"arg", false, s.arg[..], &mut s.arg_len) {
+            return false
+        }
+        if !parseJsonI32(obj, b"number", &mut s.number) {
+            return false
+        }
+        if !parseJsonBool(obj, b"redacted", &mut s.redacted) || !parseJsonBool(obj, b"ok", &mut s.ok) {
+            return false
+        }
+        if s.redacted && s.arg_len > 0 {
+            return false
+        }
+        if !parseJsonFixedStr(obj, b"url", false, s.url[..], &mut s.url_len) {
+            return false
+        }
+        if !parseJsonHex32(obj, b"page_sha256", s.page_sha256[..]) {
+            return false
+        }
+        log.steps[seen] = s
+        log.next_seq = s.seq
+        seen += 1
+    }
+    if seen != declared as usize {
+        return false
+    }
+    log.count = seen
+    return true
+}

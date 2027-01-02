@@ -16,6 +16,7 @@ const (
     Q_TRIALS: u64 = 4u64
     Q_EVENTS: u64 = 5u64
     Q_RECEIPT: u64 = 6u64
+    Q_TRACE: u64 = 7u64
     Q_URL: u64 = 10u64
     Q_A11Y: u64 = 11u64
     Q_MARKDOWN: u64 = 12u64
@@ -194,6 +195,9 @@ func LookupQidWithNs(ns: &P9Namespace, parent: u64, name: []u8) -> u64 {
         if text.Equal(name, b"receipt") {
             return Q_RECEIPT
         }
+        if text.Equal(name, b"trace") {
+            return Q_TRACE
+        }
         return 0u64
     }
     if parent == Q_TABS {
@@ -357,9 +361,9 @@ func encodeDirListing(ns: &P9Namespace, dirQid: u64, offset: u64, maxBytes: usiz
     var pos: usize
     var idx: u64
     if dirQid == Q_ROOT {
-        let names = ["tabs", "trials", "events", "receipt"]
-        let qids = [Q_TABS, Q_TRIALS, Q_EVENTS, Q_RECEIPT]
-        let types = [4u8, 4u8, 8u8, 8u8]
+        let names = ["tabs", "trials", "events", "receipt", "trace"]
+        let qids = [Q_TABS, Q_TRIALS, Q_EVENTS, Q_RECEIPT, Q_TRACE]
+        let types = [4u8, 4u8, 8u8, 8u8, 8u8]
         for i in 0..names.len {
             let nextOff = (i + 1) as u64
             if idx >= offset {

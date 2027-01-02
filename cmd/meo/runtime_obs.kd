@@ -18,6 +18,22 @@ var receiptPath: str
 
 var receiptJsonBuf: [196608]u8
 
+var cachedReceiptSig: agent.ReceiptSignature
+
+var cachedReceiptCount: usize
+
+var cachedReceiptHead: [32]u8
+
+var traceLog: agent.TraceLog
+
+var tracePath: str
+
+var traceJsonBuf: [131072]u8
+
+var actionsUsed: u32
+
+var mutationsUsed: u32
+
 var shotFb: compositor.Framebuffer
 
 var shotDlBuf: [524288]u8
@@ -26,17 +42,72 @@ var shotLensBuf: [131072]u8
 
 var shotLens: protocol.Lens
 
-func saveReceipt() uses /fs:rw, /rand:ro {
+func formatCurrentReceipt(mut out: []mut u8) -> usize uses /proc:exec {
+    if vaultEnabled && vaultReady && receiptLog.count > 0 {
+        var headChanged = receiptLog.count != cachedReceiptCount || !cachedReceiptSig.present
+        if !headChanged {
+            for i in 0..32 {
+                if receiptLog.head_hash[i] != cachedReceiptHead[i] {
+                    headChanged = true
+                    break
+                }
+            }
+        }
+        if headChanged {
+            var pk: [1952]u8
+            var sig: [3309]u8
+            if vaultSignReceiptHead(receiptLog.count as u32, receiptLog.head_hash[..], pk[..], sig[..]) {
+                cachedReceiptSig.present = true
+                for i in 0..1952 {
+                    cachedReceiptSig.public_key[i] = pk[i]
+                }
+                for i in 0..3309 {
+                    cachedReceiptSig.signature[i] = sig[i]
+                }
+                for i in 0..32 {
+                    cachedReceiptHead[i] = receiptLog.head_hash[i]
+                }
+                cachedReceiptCount = receiptLog.count
+            }
+        }
+    }
+    return agent.FormatSignedReceiptJson(&receiptLog, &cachedReceiptSig, out)
+}
+
+func saveReceipt() uses /fs:rw, /rand:ro, /proc:exec {
     if receiptPath.len == 0 {
         return
     }
-    let n = agent.FormatReceiptJson(&receiptLog, receiptJsonBuf[..])
+    let n = formatCurrentReceipt(receiptJsonBuf[..])
     if n > 0 {
         let _w = files.WriteFileAtomic(receiptPath, receiptJsonBuf[0..n])
     }
 }
 
-func recordReceiptDecision(kind: []u8, decision: []u8, t: &agent.Trial, status: u16, method: []u8, url: []u8, body: []u8, beforeText: []u8, afterText: []u8) uses /clock:ro, /fs:rw, /rand:ro {
+func saveTrace() uses /fs:rw, /rand:ro {
+    if tracePath.len == 0 {
+        return
+    }
+    let n = agent.FormatTraceJson(&traceLog, traceJsonBuf[..])
+    if n > 0 {
+        let _w = files.WriteFileAtomic(tracePath, traceJsonBuf[0..n])
+    }
+}
+
+func recordTraceAction(origin: &mut cell.CellHandle, tool: []u8, refId: u32, arg: []u8, number: i32, redacted: bool, ok: bool, url: []u8) uses /clock:ro, /fs:rw, /rand:ro, /proc:exec {
+    let nowSec = clock.wall_ns() / 1000000000u64
+    var digest: [32]u8
+    if ok && (tracePath.len > 0 || tool.as_str() == "navigate" || tool.as_str() == "click" || tool.as_str() == "type_text") {
+        let md = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 0u8, b"", shotLensBuf[..])
+        if md.is_some() {
+            agent.Sha256Bytes(md.val, &mut digest)
+        }
+    }
+    agent.RecordTraceStep(&mut traceLog, nowSec, desk.tabs[desk.active].id, tool, refId, arg, number, redacted, ok, url, digest[..])
+    saveTrace()
+}
+
+func recordReceiptDecision(kind: []u8, decision: []u8, t: &agent.Trial, status: u16, method: []u8, url: []u8, body: []u8, beforeText: []u8, afterText: []u8) uses /clock:ro, /fs:rw, /rand:ro, /proc:exec {
     let nowSec = clock.wall_ns() / 1000000000u64
     var siteFields: u32
     for i in 0..t.post.count {

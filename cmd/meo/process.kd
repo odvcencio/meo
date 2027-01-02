@@ -18,7 +18,7 @@ func release(h: &mut cell.CellHandle) uses /proc:exec {
     cell.Close(h)
 }
 
-func resolveSibling(bin_name: str, mut out: []mut u8) -> usize {
+func resolveSibling(bin_name: str, mut out: []mut u8) -> usize uses /proc:exec {
     var self: [4096]u8
     let exe = os.self_exe(self[..]).bytes()
     var slash = exe.len

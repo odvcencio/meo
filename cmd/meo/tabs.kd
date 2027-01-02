@@ -29,7 +29,7 @@ func resetPanel() {
     compositor.resetView(&mut desk)
 }
 
-func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) {
+func activate(idx: usize, origin: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) uses /proc:exec {
     if idx != desk.active {
         // Headless sessions need a title for the tab they leave, too.
         let _snapshot = readLens(origin)

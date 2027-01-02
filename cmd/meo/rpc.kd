@@ -65,7 +65,39 @@ func toolLabel(kind: u8) -> str {
         agent.ACT_GET_METADATA => "Read metadata",
         agent.ACT_FORK_TRIAL => "Fork trial",
         agent.ACT_GET_RECEIPT => "Read receipts",
+        agent.ACT_GET_TRACE => "Read trace",
         _ => "Unknown request",
+    }
+}
+
+func isBudgetExempt(kind: u8) -> bool {
+    return kind == agent.ACT_GET_POLICY || kind == agent.ACT_GET_RECEIPT || kind == agent.ACT_GET_TRACE
+}
+
+func isMutatingAction(kind: u8) -> bool {
+    return kind == agent.ACT_NAVIGATE || kind == agent.ACT_CLICK || kind == agent.ACT_TYPE || kind == agent.ACT_SELECT || kind == agent.ACT_KEY || kind == agent.ACT_EVAL_SCRIPT || kind == agent.ACT_MODULE || kind == agent.ACT_NEW_TAB || kind == agent.ACT_CLOSE_TAB || kind == agent.ACT_SWITCH_TAB || kind == agent.ACT_BACK || kind == agent.ACT_FORWARD || kind == agent.ACT_RELOAD || kind == agent.ACT_SCROLL || kind == agent.ACT_VIEWPORT
+}
+
+func traceToolName(kind: u8) -> []u8 {
+    return match kind {
+        agent.ACT_NAVIGATE => b"navigate",
+        agent.ACT_CLICK => b"click",
+        agent.ACT_TYPE => b"type_text",
+        agent.ACT_SELECT => b"select_option",
+        agent.ACT_KEY => b"press_key",
+        agent.ACT_SCROLL => b"scroll_to",
+        agent.ACT_BACK => b"go_back",
+        agent.ACT_FORWARD => b"go_forward",
+        agent.ACT_RELOAD => b"reload",
+        agent.ACT_NEW_TAB => b"new_tab",
+        agent.ACT_SWITCH_TAB => b"switch_tab",
+        agent.ACT_CLOSE_TAB => b"close_tab",
+        agent.ACT_GET_TEXT => b"get_page_text",
+        agent.ACT_GET_METADATA => b"get_metadata",
+        agent.ACT_EXTRACT_TABLES => b"extract_tables",
+        agent.ACT_PAGE_TOOLS => b"list_page_tools",
+        agent.ACT_FIND => b"find_elements",
+        _ => b"",
     }
 }
 
@@ -94,6 +126,21 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
     if act.if_tab.is_some() && act.if_tab.val != desk.tabs[desk.active].id {
         compositor.Record(&mut desk, "MCP", "Tab changed", act.if_tab.val, false)
         return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"active tab changed\"}", out)
+    }
+    if !isBudgetExempt(act.kind) {
+        let mutating = isMutatingAction(act.kind)
+        if !protocol.ActionBudgetAllows(actionsUsed, policy.max_actions) {
+            compositor.Record(&mut desk, "MCP", "Budget exhausted", desk.tabs[desk.active].id, false)
+            return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"action budget exhausted\"}", out)
+        }
+        if !protocol.MutationBudgetAllows(mutationsUsed, policy.max_mutations, mutating) {
+            compositor.Record(&mut desk, "MCP", "Budget exhausted", desk.tabs[desk.active].id, false)
+            return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"mutation budget exhausted\"}", out)
+        }
+        actionsUsed += 1u32
+        if mutating {
+            mutationsUsed += 1u32
+        }
     }
     if act.kind == agent.ACT_SCREENSHOT {
         arena capture(2621440) {
@@ -127,6 +174,29 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
         desk.tabs[desk.active].id
     }
     compositor.Record(&mut desk, "MCP", toolLabel(act.kind), id, ok)
+    let tName = traceToolName(act.kind)
+    if tName.len > 0 {
+        var tArg: []u8 = b""
+        var tNum: i32 = act.number as i32
+        var tRedact = false
+        if act.kind == agent.ACT_NAVIGATE {
+            tArg = act.arg_buf[0..act.arg_len]
+        } else if act.kind == agent.ACT_TYPE {
+            tArg = act.arg_buf[0..act.arg_len]
+            tRedact = !ok
+        } else if act.kind == agent.ACT_KEY && act.arg_len > 0 {
+            tArg = match act.arg_buf[0] {
+                13u8 => b"Enter",
+                9u8 => b"Tab",
+                8u8 => b"Backspace",
+                _ => b"",
+            }
+        } else if act.kind == agent.ACT_SELECT && act.arg_len > 1 {
+            tArg = act.arg_buf[1..act.arg_len]
+            tNum = act.arg_buf[0] as i32
+        }
+        recordTraceAction(origin, tName, act.ref_id, tArg, tNum, tRedact, ok, cur_url[0..* cur_url_len])
+    }
     if n > result.len {
         return agent.RpcError(req, -32603, out)
     }
@@ -136,7 +206,10 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
 func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     var scratch: [131072]u8
     if act.kind == agent.ACT_GET_RECEIPT {
-        return agent.FormatReceiptJson(&receiptLog, resp_out)
+        return formatCurrentReceipt(resp_out)
+    }
+    if act.kind == agent.ACT_GET_TRACE {
+        return agent.FormatTraceJson(&traceLog, resp_out)
     }
     if act.kind == agent.ACT_GET_NET_LOG {
         let filter: ?u32 = if act.advance {

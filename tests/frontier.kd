@@ -71,6 +71,14 @@ var deflateUrlBuf: [128]u8
 
 var deflateUrl: str
 
+var etagUrlBuf: [128]u8
+
+var etagUrl: str
+
+var canvasUrlBuf: [128]u8
+
+var canvasUrl: str
+
 func readyLine(fd: i32, prefix: str, mut line: []mut u8) -> str uses /fs:ro {
     for i in 0..line.len {
         let n = fs.read_fd(fd, line[i..i + 1])
@@ -187,6 +195,18 @@ func serveA() uses /net:rw {
             zbuf[zp + 3] = (ad & 255u32) as u8
             zp += 4
             writeHttp(fd, "200 OK", "text/html", "Content-Encoding: deflate\r\n", zbuf[0..zp])
+        } else if str.starts_with(raw, "GET /etag.css ") {
+            if str.contains(raw, "If-None-Match:") && str.contains(raw, "\"v1-meo\"") {
+                let r304 = b"HTTP/1.1 304 Not Modified\r\nETag: \"v1-meo\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _w = net.write_timeout(fd, r304, 3000)
+            } else {
+                writeHttp(fd, "200 OK", "text/css", "Cache-Control: max-age=0\r\nETag: \"v1-meo\"\r\n", b"body { color: #112233; }")
+            }
+        } else if str.starts_with(raw, "GET /etag-page ") {
+            writeHttp(fd, "200 OK", "text/html", "", b"<html><head><link rel=\"stylesheet\" href=\"/etag.css\"></head><body><p>ETag ready</p></body></html>")
+        } else if str.starts_with(raw, "GET /canvas-app ") {
+            let body = b"<html><body><canvas id=\"chart\" width=\"240\" height=\"120\"></canvas><details><summary>More info</summary><p>Hidden detail revealed</p></details><dialog id=\"dlg\"><p>Modal active</p></dialog><script>const c=document.getElementById('chart');const ctx=c.getContext('2d');ctx.fillStyle='#0f766e';ctx.fillRect(10,10,80,40);ctx.beginPath();ctx.arc(140,50,20,0,6.28);ctx.fill();ctx.fillStyle='#111827';ctx.fillText('Q4: 128',16,40);console.log(c.toDataURL().slice(0,22));console.log(new Headers({'X-Test':'headers-ok'}).get('x-test'));</script></body></html>"
+            writeHttp(fd, "200 OK", "text/html", "", body)
         } else {
             writeHttp(fd, "404 Not Found", "text/plain", "", b"missing")
         }
@@ -232,6 +252,18 @@ func mcpPost(addr: str, body: []u8) -> []u8 uses /net:rw {
     if reply.err != 0 || reply.val.status != 200 {
         return b""
     }
+    return reply.val.body
+}
+
+func mcpPostWithLease(addr: str, path: []u8, leaseTok: str, body: []u8, statusOut: &mut u16) -> []u8 uses /net:rw {
+    var hdrBuf: [256]u8
+    let hdr = format(hdrBuf[..], "Content-Type: application/json\r\nX-Meo-Lease: {}\r\n", leaseTok) ?? ""
+    let reply = http.Do(addr, b"POST", path, hdr.bytes(), body, httpResp[..], 10000)
+    if reply.err != 0 {
+        *statusOut = 0u16
+        return b""
+    }
+    *statusOut = reply.val.status
     return reply.val.body
 }
 
@@ -912,12 +944,235 @@ func suite4Wave5(tmpDir: str) -> !void uses /proc:exec, /io/stdout:wo {
     println("PASS HTTP deflate, policy budgets, live SSE, ML-DSA-65 signed receipts and deterministic trace replay")
 }
 
+func suite5Wave6(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo {
+    var traceABuf: [256]u8
+    var traceBBuf: [256]u8
+    let traceAPath = format(traceABuf[..], "{}/wave6-a.json", tmpDir) ?? ""
+    let traceBPath = format(traceBBuf[..], "{}/wave6-b.json", tmpDir) ?? ""
+    var devBuf: [256]u8
+    var drvBuf: [256]u8
+    var env: [2]str
+    let envN = browserEnv(devBuf[..], drvBuf[..], &mut env)
+    let args = ["--allow-local", "--allow-origin", "127.0.0.1", "--allow-mutate", "--trace-out", traceAPath, "--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", canvasUrl]
+    var inp: i32
+    var outp: i32
+    let child = proc.start_pipes("./dist/meo", args[..], env[..envN], "", &mut inp, &mut outp)
+    guard child.err == 0 else {
+        fail 90
+    }
+    defer fs.close(inp)
+    defer fs.close(outp)
+    var done = false
+    defer {
+        if !done {
+            let _k = proc.cell_kill_wait(child.val)
+        }
+    }
+    var mcpBuf: [128]u8
+    var p9Buf: [128]u8
+    let mcpAddr = readyLine(outp, "MEO_MCP_READY ", mcpBuf[..])
+    let p9Addr = readyLine(outp, "MEO_PLAN9_READY ", p9Buf[..])
+    guard mcpAddr.len > 0 && p9Addr.len > 0 else {
+        fail 91
+    }
+
+    // 1. Canvas semantic scene graph via MCP and 9P /tabs/0/canvas + console (toDataURL, Headers)
+    let scene = mcpPost(mcpAddr, b"{\"name\":\"get_canvas_scene\"}").as_str()
+    guard str.contains(scene, "Q4: 128") && str.contains(scene, "\"rects\":1") && str.contains(scene, "\"arcs\":1") && str.contains(scene, "\"texts\":1") && str.contains(scene, "#0f766e") else {
+        println("FAIL get_canvas_scene MCP: {}", scene)
+        fail 92
+    }
+    let con = mcpPost(mcpAddr, b"{\"name\":\"get_console\"}").as_str()
+    guard str.contains(con, "data:image/png;base64,") && str.contains(con, "headers-ok") else {
+        println("FAIL canvas/Headers console: {}", con)
+        fail 93
+    }
+    let fd = net.dial_timeout(p9Addr, 3000)?
+    defer net.close(fd)
+    var tx: [256]u8
+    let vn = plan9.EncodeTversion(tx[..], 1u16, 8192u32, b"9P2000.L")?
+    let _vr = p9Ex(fd, tx[..vn], plan9.P9_RVERSION)?
+    let an = plan9.EncodeTattach(tx[..], 2u16, 1u32, plan9.P9_NOFID, b"meo", b"", 0u32)?
+    let _ar = p9Ex(fd, tx[..an], plan9.P9_RATTACH)?
+    p9Walk(fd, 3u16, 1u32, 2u32, ["tabs", "0", "canvas"])?
+    let cvLen = p9ReadAll(fd, 2u32, p9All[..])?
+    let cvStr = p9All[..cvLen].as_str()
+    guard str.contains(cvStr, "Q4: 128") && str.contains(cvStr, "#0f766e") && str.contains(cvStr, "\"rects\":1") else {
+        println("FAIL 9P /tabs/0/canvas: {}", cvStr)
+        fail 94
+    }
+
+    // 2. Native HTML5 <details>/<summary> toggle without JS
+    let beforeTxt = mcpPost(mcpAddr, b"{\"name\":\"get_page_text\"}").as_str()
+    guard !str.contains(beforeTxt, "Hidden detail revealed") else {
+        println("FAIL details initially visible: {}", beforeTxt)
+        fail 95
+    }
+    let tree = mcpPost(mcpAddr, b"{\"name\":\"get_a11y_tree\"}")
+    var sumBuf: [16]u8
+    var sumLen: usize
+    for i in 0..tree.len {
+        if !tree[i..].as_str().starts_with("{\"ref\":\"e") {
+            continue
+        }
+        let first = i + 8
+        let end = text.Find(tree[first..], b"\"")
+        if end.is_none() || end.val > 12 {
+            continue
+        }
+        let tail = tree[first + end.val..].as_str()
+        if tail.starts_with("\",\"role\":\"button\",\"name\":\"More info\"") {
+            sumLen = text.Put(sumBuf[..], 0, tree[first..first + end.val])
+        }
+    }
+    guard sumLen > 1 else {
+        println("FAIL missing summary ref: {}", tree.as_str())
+        fail 96
+    }
+    let sumRef = sumBuf[0..sumLen].as_str()
+    var cmdBuf: [256]u8
+    let clickSum = format(cmdBuf[..], "{{\"name\":\"click\",\"arguments\":{{\"ref\":\"{}\"}}}}", sumRef) ?? ""
+    let clicked = mcpPost(mcpAddr, clickSum.bytes()).as_str()
+    guard str.contains(clicked, "\"ok\":true") else {
+        println("FAIL click summary: {}", clicked)
+        fail 97
+    }
+    let afterTxt = mcpPost(mcpAddr, b"{\"name\":\"get_page_text\"}").as_str()
+    guard str.contains(afterTxt, "Hidden detail revealed") else {
+        println("FAIL details did not expand: {}", afterTxt)
+        fail 98
+    }
+
+    // 3. Multi-agent scoped capability leases over --mcp
+    let mint = mcpPost(mcpAddr, b"{\"name\":\"mint_lease\",\"arguments\":{\"tab_id\":0,\"read_only\":true,\"max_actions\":2,\"label\":\"reader-bot\"}}")
+    let mintStr = mint.as_str()
+    let tokKey = b"\"token\":\""
+    let tIdx = text.Find(mint, tokKey)
+    guard tIdx.is_some() && str.contains(mintStr, "\"id\":1") else {
+        println("FAIL mint_lease: {}", mintStr)
+        fail 99
+    }
+    let tStart = tIdx.val + tokKey.len
+    guard tStart + 64 <= mint.len else {
+        fail 100
+    }
+    var tokBuf: [64]u8
+    let _tc = text.Put(tokBuf[..], 0, mint[tStart..tStart + 64])
+    let leaseTok = tokBuf[..].as_str()
+    let listed = mcpPost(mcpAddr, b"{\"name\":\"list_leases\"}").as_str()
+    guard str.contains(listed, "\"label\":\"reader-bot\"") && !str.contains(listed, leaseTok) else {
+        println("FAIL list_leases leaked token or missing label: {}", listed)
+        fail 101
+    }
+    var st: u16
+    let l1 = mcpPostWithLease(mcpAddr, b"/mcp", leaseTok, b"{\"name\":\"get_page_text\"}", &mut st).as_str()
+    guard st == 200u16 && str.contains(l1, "\"ok\":true") else {
+        println("FAIL lease read 1: status={} body={}", st, l1)
+        fail 102
+    }
+    let lClick = mcpPostWithLease(mcpAddr, b"/mcp", leaseTok, clickSum.bytes(), &mut st).as_str()
+    guard st == 200u16 && str.contains(lClick, "lease is read-only") else {
+        println("FAIL lease read-only deny: status={} body={}", st, lClick)
+        fail 103
+    }
+    let lMint = mcpPostWithLease(mcpAddr, b"/mcp", leaseTok, b"{\"name\":\"mint_lease\",\"arguments\":{\"tab_id\":0}}", &mut st).as_str()
+    guard st == 200u16 && str.contains(lMint, "lease cannot manage leases") else {
+        println("FAIL lease manage deny: status={} body={}", st, lMint)
+        fail 104
+    }
+    let l2 = mcpPostWithLease(mcpAddr, b"/mcp", leaseTok, b"{\"name\":\"get_canvas_scene\"}", &mut st).as_str()
+    guard st == 200u16 && str.contains(l2, "\"ok\":true") else {
+        println("FAIL lease read 2: status={} body={}", st, l2)
+        fail 105
+    }
+    let l3 = mcpPostWithLease(mcpAddr, b"/mcp", leaseTok, b"{\"name\":\"get_page_text\"}", &mut st).as_str()
+    guard st == 200u16 && str.contains(l3, "action budget exhausted") else {
+        println("FAIL lease budget deny: status={} body={}", st, l3)
+        fail 106
+    }
+    let _lShut = mcpPostWithLease(mcpAddr, b"/shutdown", leaseTok, b"", &mut st)
+    guard st == 403u16 else {
+        println("FAIL lease shutdown not 403: status={}", st)
+        fail 107
+    }
+    let rev = mcpPost(mcpAddr, b"{\"name\":\"revoke_lease\",\"arguments\":{\"id\":1}}").as_str()
+    guard str.contains(rev, "\"revoked\":true") else {
+        println("FAIL revoke_lease: {}", rev)
+        fail 108
+    }
+    let _lRev = mcpPostWithLease(mcpAddr, b"/mcp", leaseTok, b"{\"name\":\"get_page_text\"}", &mut st)
+    guard st == 401u16 else {
+        println("FAIL revoked lease not 401: status={}", st)
+        fail 109
+    }
+    shutdownBrowser(mcpAddr)
+    done = waitChild(child.val)
+    guard done else {
+        fail 110
+    }
+
+    // 4. HTTP ETag / If-None-Match (304 Not Modified) revalidation
+    let eArgs = ["--allow-local", "--allow-origin", "127.0.0.1", "--allow-mutate", "--trace-out", traceBPath, "--mcp-stdio", etagUrl]
+    var eInBuf: [512]u8
+    let eIn = format(eInBuf[..], "{{\"name\":\"navigate\",\"arguments\":{{\"url\":\"{}\"}}}}\n{{\"name\":\"get_net_log\",\"arguments\":{{\"limit\":64}}}}\n", etagUrl) ?? ""
+    var eOut: [65536]u8
+    var eLen: usize
+    let rE = proc.run("./dist/meo", eArgs[..], eIn.bytes(), eOut[..], &mut eLen, 10000)
+    guard rE.err == 0 && rE.val == 0 else {
+        fail 111
+    }
+    var saw200 = false
+    var saw304 = false
+    var pos: usize
+    while pos < eLen {
+        let idxOpt = text.Find(eOut[pos..eLen], b"{\"seq\":")
+        if idxOpt.is_none() {
+            break
+        }
+        let start = pos + idxOpt.val
+        let endOpt = text.FindByte(eOut[start..eLen], 125u8)
+        if endOpt.is_none() {
+            break
+        }
+        let entry = eOut[start..start + endOpt.val + 1].as_str()
+        if str.contains(entry, "/etag.css") {
+            if str.contains(entry, "\"status\":200") && !str.contains(entry, "\"cached\":true") {
+                saw200 = true
+            }
+            if str.contains(entry, "\"status\":304") && str.contains(entry, "\"cached\":true") {
+                saw304 = true
+            }
+        }
+        pos = start + endOpt.val + 1
+    }
+    guard saw200 && saw304 else {
+        println("FAIL ETag 304 check: saw200={} saw304={} log={}", saw200, saw304, eOut[..eLen].as_str())
+        fail 112
+    }
+
+    // 5. Offline counterfactual --diff-traces
+    let dSameArgs = ["--diff-traces", traceAPath, traceAPath]
+    let rDS = proc.run("./dist/meo", dSameArgs[..], b"", eOut[..], &mut eLen, 10000)
+    guard rDS.err == 0 && rDS.val == 0 && str.contains(eOut[..eLen].as_str(), "MEO_TRACE_DIFF identical=true") else {
+        println("FAIL --diff-traces identical: rc={} out={}", rDS.val, eOut[..eLen].as_str())
+        fail 113
+    }
+    let dDiffArgs = ["--diff-traces", traceAPath, traceBPath]
+    let rDD = proc.run("./dist/meo", dDiffArgs[..], b"", eOut[..], &mut eLen, 10000)
+    guard rDD.err == 0 && rDD.val == 1 && str.contains(eOut[..eLen].as_str(), "MEO_TRACE_DIFF identical=false") else {
+        println("FAIL --diff-traces diverged: rc={} out={}", rDD.val, eOut[..eLen].as_str())
+        fail 114
+    }
+    println("PASS 2D canvas scene/9P, details/summary, Headers, ETag 304, multi-agent leases and --diff-traces")
+}
+
 func runClients(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /rand:ro, /clock:ro, /env:ro, /io/stdout:wo {
     defer stopServers()
     suite1VaultAndObs(tmpDir)?
     suite2Cache()?
     suite3TrialsAndReceipts(tmpDir)?
     suite4Wave5(tmpDir)?
+    suite5Wave6(tmpDir)?
 }
 
 func main() -> i32 uses /net:rw, /clock:ro, /fs:rw, /rand:ro, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
@@ -1011,6 +1266,8 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:rw, /rand:ro, /proc:exec, /env:r
     cached1Url = format(cached1UrlBuf[..], "http://127.0.0.1:{}/cached1", portA) ?? ""
     cached2Url = format(cached2UrlBuf[..], "http://127.0.0.1:{}/cached2", portA) ?? ""
     deflateUrl = format(deflateUrlBuf[..], "http://127.0.0.1:{}/deflate", portA) ?? ""
+    etagUrl = format(etagUrlBuf[..], "http://127.0.0.1:{}/etag-page", portA) ?? ""
+    canvasUrl = format(canvasUrlBuf[..], "http://127.0.0.1:{}/canvas-app", portA) ?? ""
 
     var tmpBuf: [128]u8
     let tmpDir = format(tmpBuf[..], "dist/frontier-{}", clock.mono_ns()) ?? ""

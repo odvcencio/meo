@@ -29,3 +29,49 @@ test "vault enforces origin isolation and Secure flag" {
     sealed[slen - 1] ^= 1u8
     assert(OpenBlob(&v, sealed[0..slen], opened[..]).is_none())
 }
+
+test "vault enforces Set-Cookie parsing, domain pinning, path scoping, SameSite, expiry and Max-Age deletion" {
+    var key: [32]u8
+    for i in 0..32 {
+        key[i] = (i + 7) as u8
+    }
+    var v = Init(key)
+    let origin = b"https://app.example"
+    // Reject cross-subdomain / wrong Domain attribute.
+    assert(!SetCookieHeader(&mut v, origin, b"/", true, 1000u64, b"bad=1; Domain=evil.example"))
+    assert(!SetCookieHeader(&mut v, origin, b"/", true, 1000u64, b"sub=1; Domain=other.app.example"))
+    // Reject SameSite=None without Secure.
+    assert(!SetCookieHeader(&mut v, origin, b"/", true, 1000u64, b"ss=1; SameSite=None"))
+    // Accept matching Domain with leading dot, Path, SameSite=Strict, Max-Age.
+    assert(SetCookieHeader(&mut v, origin, b"/admin/panel", true, 1000u64, b"tok=secret; Domain=.app.example; Path=/admin; Secure; SameSite=Strict; Max-Age=60"))
+    var out: [256]u8
+    assert(FormatCookieHeaderFor(&v, origin, b"/admin/users", true, false, 1030u64, out[..]) == 10)
+    assert(text.Equal(out[0..10], b"tok=secret"))
+    // Wrong path does not receive cookie.
+    assert(FormatCookieHeaderFor(&v, origin, b"/public", true, false, 1030u64, out[..]) == 0)
+    assert(FormatCookieHeaderFor(&v, origin, b"/administrator", true, false, 1030u64, out[..]) == 0)
+    // Cross-site suppresses SameSite=Strict.
+    assert(FormatCookieHeaderFor(&v, origin, b"/admin", true, true, 1030u64, out[..]) == 0)
+    // Expired cookie suppressed.
+    assert(FormatCookieHeaderFor(&v, origin, b"/admin", true, false, 1060u64, out[..]) == 0)
+    assert(HasCredentialsFor(&v, origin, b"/admin", true, false, 1030u64))
+    assert(!HasCredentialsFor(&v, b"https://other.example", b"/admin", true, false, 1030u64))
+    // Max-Age=0 deletes cookie.
+    assert(SetCookieHeader(&mut v, origin, b"/admin", true, 1040u64, b"tok=; Path=/admin; Secure; Max-Age=0"))
+    assert(!HasCredentialsFor(&v, origin, b"/admin", true, false, 1040u64))
+    // Bearer token is HTTPS origin-scoped.
+    assert(!SetBearer(&mut v, b"http://app.example", b"tok123"))
+    assert(SetBearer(&mut v, origin, b"tok123"))
+    let bn = GetBearer(&v, origin, out[..])
+    assert(text.Equal(out[0..bn], b"Bearer tok123"))
+    assert(GetBearer(&v, b"https://other.example", out[..]) == 0)
+    // Large MEO3 seal/open round-trip and tamper rejection.
+    var sealed: [256]u8
+    let slen = SealLarge(&mut v, b"MEO2-profile-payload", sealed[..])
+    assert(slen == 4 + 12 + 20 + 16 && text.Equal(sealed[0..4], b"MEO3"))
+    var opened: [256]u8
+    let olen = OpenLarge(&v, sealed[0..slen], opened[..])
+    assert(olen.is_some() && text.Equal(opened[0..olen.val], b"MEO2-profile-payload"))
+    sealed[slen - 1] ^= 2u8
+    assert(OpenLarge(&v, sealed[0..slen], opened[..]).is_none())
+}

@@ -12,7 +12,7 @@ const notice = "LICENSE-UNICODE"
 
 // Each invocation builds one archive. Keep its zeroed buffer off the
 // stack as the Windows test package includes two embedded renderers.
-var archive: [8388608]u8
+var archive: [10485760]u8
 
 func source(mut buf: []mut u8, dir: str, name: str) -> str {
     if name == notice {
@@ -119,20 +119,21 @@ func main() -> i32 uses /fs:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
             return bundleFiles("e2e-linux-amd64", "dist", names[..])
         }
         if target == "darwin-arm64" {
-            return bundleFiles("e2e-darwin-arm64", "dist/darwin-arm64", names[..9])
+            let mac = ["meo", "meo-origin", "meo-net", "meo-vault", "actor", "journey", "live", "identity", "e2e", notice]
+            return bundleFiles("e2e-darwin-arm64", "dist/darwin-arm64", mac[..])
         }
         if target == "windows-amd64" {
-            let win = ["meo.exe", "meo-origin.exe", "meo-net.exe", "actor.exe", "journey.exe", "live.exe", "identity.exe", "e2e.exe", notice]
+            let win = ["meo.exe", "meo-origin.exe", "meo-net.exe", "meo-vault.exe", "actor.exe", "journey.exe", "live.exe", "identity.exe", "e2e.exe", notice]
             return bundleFiles("e2e-windows-amd64", "dist/windows-amd64", win[..])
         }
         return 2
     }
     if target == "darwin-arm64" {
-        let names = ["meo", "meo-origin", "meo-net", notice]
+        let names = ["meo", "meo-origin", "meo-net", "meo-vault", notice]
         return bundleFiles(target, "dist/darwin-arm64", names[..])
     }
     if target == "windows-amd64" {
-        let names = ["meo.exe", "meo-origin.exe", "meo-net.exe", notice]
+        let names = ["meo.exe", "meo-origin.exe", "meo-net.exe", "meo-vault.exe", notice]
         return bundleFiles(target, "dist/windows-amd64", names[..])
     }
     if target != "linux-amd64" {

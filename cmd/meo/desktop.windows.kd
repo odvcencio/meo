@@ -33,5 +33,8 @@ func startWorker(cfg: cell.CellConfig) -> cell.CellHandle ! cell.CellErr uses /f
     if cfg.allow_net {
         return cell.SpawnPinned(pinned, @embed_bytes("network"))?
     }
+    if cfg.argv_name == "meo-vault" {
+        return cell.SpawnPinned(pinned, @embed_bytes("vault"))?
+    }
     return cell.SpawnPinned(pinned, @embed_bytes("renderer"))?
 }

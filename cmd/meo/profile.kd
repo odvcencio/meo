@@ -42,7 +42,7 @@ func storeSlot(key: []u8, tab: u32, create: bool) -> usize {
     return free
 }
 
-func openProfile() -> bool uses /fs:ro {
+func openProfile() -> bool uses /fs:ro, /proc:exec {
     if profile.len == 0 || fs.mode(profile).err != 0 {
         return true
     }
@@ -50,8 +50,14 @@ func openProfile() -> bool uses /fs:ro {
     if read.err != 0 || read.val < 4 || read.val >= profileBytes.len {
         return false
     }
-    let src = profileBytes[..read.val]
-    if !text.Equal(src[..4], b"MEO2") {
+    var src = profileBytes[..read.val]
+    if text.Equal(src[..4], b"MEO3") {
+        let opened = vaultOpenProfile(src, vaultWork[..])
+        if opened.is_none() || opened.val < 4 || !text.Equal(vaultWork[..4], b"MEO2") {
+            return false
+        }
+        src = vaultWork[..opened.val]
+    } else if !text.Equal(src[..4], b"MEO2") {
         return false
     }
     var pos = 4usize
@@ -74,7 +80,7 @@ func openProfile() -> bool uses /fs:ro {
     return true
 }
 
-func saveProfile() -> bool uses /fs:rw, /rand:ro {
+func saveProfile() -> bool uses /fs:rw, /rand:ro, /proc:exec {
     if !unsaved || profile.len == 0 {
         return true
     }
@@ -93,7 +99,15 @@ func saveProfile() -> bool uses /fs:rw, /rand:ro {
             return false
         }
     }
-    if files.WriteFileAtomic(profile, profileBytes[..pos]).err != 0 {
+    var toWrite = profileBytes[..pos]
+    if vaultReady && vaultDir.len > 0 {
+        let sealedLen = vaultSealProfile(toWrite, vaultWork[..])
+        if sealedLen == 0 {
+            return false
+        }
+        toWrite = vaultWork[..sealedLen]
+    }
+    if files.WriteFileAtomic(profile, toWrite).err != 0 {
         return false
     }
     unsaved = false

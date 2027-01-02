@@ -6,14 +6,38 @@ import (
     meo.protocol
     meo.vault
     std.cell
+    std.fs as files
 )
 
+const VAULT_IPC: usize = 262144
+
+var vaultOut: [VAULT_IPC + 64]u8
+
+var vaultRx: [VAULT_IPC + 64]u8
+
+var vaultScratch: [VAULT_IPC]u8
+
+var store: vault.VaultStore
+
 func sendResp(op: u8, payload: []u8) uses /io/stdout:wo {
-    var out: [65536]u8
-    let n = protocol.EncodeMsg(op, 0u8, payload, out[..])
+    let n = protocol.EncodeMsg(op, 0u8, payload, vaultOut[..])
     if n > 0 {
-        let _w = cell.WriteFrameStdio(out[0..n], 65536)
+        let _w = cell.WriteFrameStdio(vaultOut[0..n], vaultOut.len)
     }
+}
+
+func loadOrCreateKey(path: str, mut key: []mut u8) -> bool uses /fs:rw, /rand:ro {
+    if path.len == 0 {
+        return os.random(key).err == 0
+    }
+    let r = files.ReadFileAll(path, key)
+    if r.err == 0 && r.val == 32 {
+        return true
+    }
+    if os.random(key).err != 0 {
+        return false
+    }
+    return files.WriteFileAtomic(path, key[0..32]).err == 0
 }
 
 func main() -> i32 uses /rand:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo {
@@ -21,15 +45,17 @@ func main() -> i32 uses /rand:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo {
     if os.random(key[..]).err != 0 {
         return 1
     }
-    var store = vault.Init(key)
-    var rx: [65536]u8
+    store = vault.Init(key)
+    for i in 0..32 {
+        key[i] = 0u8
+    }
     while true {
-        let nRes = cell.ReadFrameStdio(rx[..], 65536)
+        let nRes = cell.ReadFrameStdio(vaultRx[..], vaultRx.len)
         if nRes.err != 0 {
             break
         }
         var hdr: protocol.MsgHeader
-        let payOpt = protocol.DecodeMsg(rx[0..nRes.val], &mut hdr)
+        let payOpt = protocol.DecodeMsg(vaultRx[0..nRes.val], &mut hdr)
         if payOpt.is_none() {
             sendResp(protocol.OP_RESP_ERR, b"bad MEO1 frame")
             continue
@@ -38,6 +64,20 @@ func main() -> i32 uses /rand:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo {
         if hdr.op == protocol.OP_QUIT {
             sendResp(protocol.OP_RESP_OK, b"bye")
             break
+        }
+        if hdr.op == protocol.OP_VAULT_INIT {
+            var k: [32]u8
+            let ok = loadOrCreateKey(pay.as_str(), k[..])
+            if ok {
+                store = vault.Init(k)
+                for i in 0..32 {
+                    k[i] = 0u8
+                }
+                sendResp(protocol.OP_RESP_OK, b"ok")
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"vault init failed")
+            }
+            continue
         }
         if hdr.op == protocol.OP_VAULT_SET {
             var next: usize
@@ -51,6 +91,22 @@ func main() -> i32 uses /rand:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo {
             }
             continue
         }
+        if hdr.op == protocol.OP_VAULT_SET_COOKIE {
+            var next: usize
+            let origin = protocol.ReadField(pay, 0, &mut next)
+            let reqPath = protocol.ReadField(pay, next, &mut next)
+            let raw = protocol.ReadField(pay, next, &mut next)
+            var nowSec: u64
+            if next + 4 <= pay.len {
+                nowSec = protocol.GetU32Le(pay, next) as u64
+            }
+            if origin.is_some() && reqPath.is_some() && raw.is_some() && vault.SetCookieHeader(&mut store, origin.val, reqPath.val, (hdr.flags & 1u8) != 0u8, nowSec, raw.val) {
+                sendResp(protocol.OP_RESP_OK, b"ok")
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"cookie rejected")
+            }
+            continue
+        }
         if hdr.op == protocol.OP_VAULT_GET {
             var next: usize
             let origin = protocol.ReadField(pay, 0, &mut next)
@@ -58,9 +114,99 @@ func main() -> i32 uses /rand:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo {
                 sendResp(protocol.OP_RESP_ERR, b"missing origin")
                 continue
             }
-            var out: [4096]u8
-            let n = vault.FormatCookieHeader(&store, origin.val, (hdr.flags & 1u8) != 0u8, out[..])
-            sendResp(protocol.OP_RESP_OK, out[0..n])
+            var reqPath: []u8 = b"/"
+            var nowSec: u64
+            if next < pay.len {
+                let pOpt = protocol.ReadField(pay, next, &mut next)
+                if pOpt.is_some() {
+                    reqPath = pOpt.val
+                }
+            }
+            if next + 4 <= pay.len {
+                nowSec = protocol.GetU32Le(pay, next) as u64
+            }
+            let isHttps = (hdr.flags & 1u8) != 0u8
+            let crossSite = (hdr.flags & 2u8) != 0u8
+            let n = vault.FormatCookieHeaderFor(&store, origin.val, reqPath, isHttps, crossSite, nowSec, vaultScratch[..4096])
+            sendResp(protocol.OP_RESP_OK, vaultScratch[0..n])
+            for i in 0..n {
+                vaultScratch[i] = 0u8
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_VAULT_HAS {
+            var next: usize
+            let origin = protocol.ReadField(pay, 0, &mut next)
+            var reqPath: []u8 = b"/"
+            var nowSec: u64
+            if origin.is_none() {
+                sendResp(protocol.OP_RESP_ERR, b"missing origin")
+                continue
+            }
+            if next < pay.len {
+                let pOpt = protocol.ReadField(pay, next, &mut next)
+                if pOpt.is_some() {
+                    reqPath = pOpt.val
+                }
+            }
+            if next + 4 <= pay.len {
+                nowSec = protocol.GetU32Le(pay, next) as u64
+            }
+            let isHttps = (hdr.flags & 1u8) != 0u8
+            let crossSite = (hdr.flags & 2u8) != 0u8
+            var flag: [1]u8
+            flag[0] = if vault.HasCredentialsFor(&store, origin.val, reqPath, isHttps, crossSite, nowSec) {
+                1u8
+            } else {
+                0u8
+            }
+            sendResp(protocol.OP_RESP_OK, flag[..])
+            continue
+        }
+        if hdr.op == protocol.OP_VAULT_SET_BEARER {
+            var next: usize
+            let origin = protocol.ReadField(pay, 0, &mut next)
+            let tok = protocol.ReadField(pay, next, &mut next)
+            if origin.is_some() && tok.is_some() && vault.SetBearer(&mut store, origin.val, tok.val) {
+                sendResp(protocol.OP_RESP_OK, b"ok")
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"bearer rejected")
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_VAULT_AUTH_HDR {
+            var next: usize
+            let origin = protocol.ReadField(pay, 0, &mut next)
+            if origin.is_none() {
+                sendResp(protocol.OP_RESP_ERR, b"missing origin")
+                continue
+            }
+            let n = vault.GetBearer(&store, origin.val, vaultScratch[..1024])
+            sendResp(protocol.OP_RESP_OK, vaultScratch[0..n])
+            for i in 0..n {
+                vaultScratch[i] = 0u8
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_VAULT_SEAL {
+            let n = vault.SealLarge(&mut store, pay, vaultScratch[..])
+            if n > 0 {
+                sendResp(protocol.OP_RESP_OK, vaultScratch[0..n])
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"seal failed")
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_VAULT_OPEN {
+            let nOpt = vault.OpenLarge(&store, pay, vaultScratch[..])
+            if nOpt.is_some() {
+                sendResp(protocol.OP_RESP_OK, vaultScratch[0..nOpt.val])
+                for i in 0..nOpt.val {
+                    vaultScratch[i] = 0u8
+                }
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"open failed")
+            }
             continue
         }
         sendResp(protocol.OP_RESP_ERR, b"unknown op")

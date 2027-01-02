@@ -1,0 +1,286 @@
+pkg main
+
+import (
+    meo.protocol
+    std.cell
+    std.fs as files
+    std.text
+)
+
+// Blind vault bridge: credentials flow strictly between sealed meo-vault and
+// sealed meo-net. Never sent to meo-origin, recordings, audit logs, or agents.
+var vaultEnabled: bool
+
+var vaultDir: str
+
+var vaultCell: cell.CellHandle
+
+var vaultReady: bool
+
+var vaultBearerOrigins: [8]str
+
+var vaultBearerFiles: [8]str
+
+var vaultBearerCount: usize
+
+var vaultWork: [262144]u8
+
+var vaultCookieScratch: [4096]u8
+
+var vaultAuthScratch: [1024]u8
+
+var vaultSetCookieBuf: [4096]u8
+
+var vaultSetCookieLen: usize
+
+var lastFetchUsedVault: bool
+
+func wipeBytes(mut buf: []mut u8) {
+    for i in 0..buf.len {
+        buf[i] = 0u8
+    }
+}
+
+func startVault(vaultPath: str) -> bool uses /fs:rw, /proc:exec, /rand:ro, /io/stderr:wo {
+    var emptyArgs: [0]str
+    var emptyPaths: [0]str
+    var rwPaths: [1]str
+    var rwLen: usize
+    var absDirBuf: [4096]u8
+    var resolvedDir = vaultDir
+    if vaultDir.len > 0 {
+        if fs.mkdir_all(vaultDir).err != 0 {
+            eprintln("meo: cannot create vault dir {}", vaultDir)
+            return false
+        }
+        if !os.windows() && vaultDir.bytes()[0] != 47u8 {
+            var cwdBuf: [4096]u8
+            let cwd = proc.cell_here(cwdBuf)
+            if cwd.len == 0 {
+                eprintln("meo: cannot resolve cwd for vault dir {}", vaultDir)
+                return false
+            }
+            var rel = vaultDir.bytes()
+            while rel.len >= 2 && rel[0] == 46u8 && rel[1] == 47u8 {
+                rel = rel[2..]
+            }
+            var p = text.Put(absDirBuf[..], 0, cwd.bytes())
+            if p > 0 && p < absDirBuf.len && absDirBuf[p - 1] != 47u8 {
+                absDirBuf[p] = 47u8
+                p += 1
+            }
+            p = text.Put(absDirBuf[..], p, rel)
+            resolvedDir = absDirBuf[0..p].as_str()
+        }
+        rwPaths[0] = resolvedDir
+        rwLen = 1
+    }
+    let cfg = cell.CellConfig.{ binary_path: vaultPath, argv_name: "meo-vault", args: emptyArgs[..], allow_net: false, keep_env: false, allow_weaker: false, mem_bytes: 0u64, cpu_secs: 60u64, nofile: 32u64, shm_fd: -1, ro_paths: emptyPaths[..], rw_paths: rwPaths[0..rwLen] }
+    var res = startWorker(cfg)
+    if res.err != 0 {
+        eprintln("meo: REFUSED to start: meo-vault failed verification or isolation at {}", vaultPath)
+        return false
+    }
+    vaultCell = res.val
+    vaultReady = true
+    if resolvedDir.len > 0 {
+        var keyPathBuf: [4200]u8
+        let kp = format(keyPathBuf[..], "{}/vault.key", resolvedDir) ?? ""
+        var ack: [32]u8
+        if kp.len == 0 || ipcCall(&mut vaultCell, protocol.OP_VAULT_INIT, 0u8, kp.bytes(), ack[..]).is_none() {
+            eprintln("meo: vault key initialization failed")
+            stopVault()
+            return false
+        }
+    }
+    for i in 0..vaultBearerCount {
+        var tokBuf: [520]u8
+        let r = files.ReadFileAll(vaultBearerFiles[i], tokBuf[..])
+        if r.err != 0 || r.val == 0 {
+            wipeBytes(tokBuf[..])
+            eprintln("meo: cannot read bearer token file for {}", vaultBearerOrigins[i])
+            stopVault()
+            return false
+        }
+        let tok = text.TrimAscii(tokBuf[0..r.val])
+        var msg: [768]u8
+        let p1 = protocol.PutField(msg[..], 0, vaultBearerOrigins[i].bytes())
+        let p2 = protocol.PutField(msg[..], p1, tok)
+        var ack: [32]u8
+        let ok = p1 > 0 && p2 > 0 && ipcCall(&mut vaultCell, protocol.OP_VAULT_SET_BEARER, 0u8, msg[0..p2], ack[..]).is_some()
+        wipeBytes(tokBuf[..])
+        wipeBytes(msg[..])
+        if !ok {
+            eprintln("meo: vault rejected bearer token for {}", vaultBearerOrigins[i])
+            stopVault()
+            return false
+        }
+    }
+    return true
+}
+
+func stopVault() uses /proc:exec {
+    if vaultReady {
+        release(&mut vaultCell)
+        vaultReady = false
+    }
+}
+
+func vaultOriginAndPath(url: []u8, mut originOut: []mut u8, mut pathOut: []mut u8, isHttps: &mut bool, originLen: &mut usize, pathLen: &mut usize) {
+    *originLen = 0
+    * pathLen = 0
+    var parts: protocol.UrlParts
+    if !protocol.ParseUrl(url, &mut parts) || parts.host_len == 0 {
+        *isHttps = false
+        return
+    }
+    * isHttps = protocol.eqAsciiCI(url[parts.scheme_off..parts.scheme_off + parts.scheme_len], b"https")
+    let oLen = text.Put(originOut, 0, url[0..parts.path_off])
+    for i in 0..oLen {
+        originOut[i] = protocol.asciiLower(originOut[i])
+    }
+    var pLen: usize
+    if parts.path_len > 0 {
+        pLen = text.Put(pathOut, 0, url[parts.path_off..parts.path_off + parts.path_len])
+    } else {
+        pathOut[0] = 47u8
+        pLen = 1
+    }
+    * originLen = oLen
+    * pathLen = pLen
+}
+
+func vaultGetCredentials(url: []u8, crossSite: bool, mut cookieOut: []mut u8, mut authOut: []mut u8, cookieLen: &mut usize, authLen: &mut usize) uses /proc:exec, /clock:ro {
+    *cookieLen = 0
+    * authLen = 0
+    if !vaultEnabled || !vaultReady {
+        return
+    }
+    var originBuf: [272]u8
+    var pathBuf: [2048]u8
+    var isHttps = false
+    var oLen: usize
+    var pLen: usize
+    vaultOriginAndPath(url, originBuf[..], pathBuf[..], &mut isHttps, &mut oLen, &mut pLen)
+    if oLen == 0 {
+        return
+    }
+    let nowSec = (clock.wall_ns() / 1000000000u64) as u32
+    var req: [2400]u8
+    var p = protocol.PutField(req[..], 0, originBuf[0..oLen])
+    p = protocol.PutField(req[..], p, pathBuf[0..pLen])
+    protocol.PutU32Le(req[..], p, nowSec)
+    p += 4
+    var flags: u8
+    if isHttps {
+        flags |= 1u8
+    }
+    if crossSite {
+        flags |= 2u8
+    }
+    let cResp = ipcCall(&mut vaultCell, protocol.OP_VAULT_GET, flags, req[0..p], cookieOut)
+    if cResp.is_some() {
+        *cookieLen = cResp.val.len
+    }
+    if isHttps {
+        var aReq: [300]u8
+        let ap = protocol.PutField(aReq[..], 0, originBuf[0..oLen])
+        let aResp = ipcCall(&mut vaultCell, protocol.OP_VAULT_AUTH_HDR, 0u8, aReq[0..ap], authOut)
+        if aResp.is_some() {
+            *authLen = aResp.val.len
+        }
+    }
+}
+
+func vaultHasCredentials(url: []u8, crossSite: bool) -> bool uses /proc:exec, /clock:ro {
+    if !vaultEnabled || !vaultReady {
+        return false
+    }
+    var originBuf: [272]u8
+    var pathBuf: [2048]u8
+    var isHttps = false
+    var oLen: usize
+    var pLen: usize
+    vaultOriginAndPath(url, originBuf[..], pathBuf[..], &mut isHttps, &mut oLen, &mut pLen)
+    if oLen == 0 {
+        return false
+    }
+    let nowSec = (clock.wall_ns() / 1000000000u64) as u32
+    var req: [2400]u8
+    var p = protocol.PutField(req[..], 0, originBuf[0..oLen])
+    p = protocol.PutField(req[..], p, pathBuf[0..pLen])
+    protocol.PutU32Le(req[..], p, nowSec)
+    p += 4
+    var flags: u8
+    if isHttps {
+        flags |= 1u8
+    }
+    if crossSite {
+        flags |= 2u8
+    }
+    var out: [4]u8
+    let resp = ipcCall(&mut vaultCell, protocol.OP_VAULT_HAS, flags, req[0..p], out[..])
+    return resp.is_some() && resp.val.len == 1 && resp.val[0] == 1u8
+}
+
+func vaultStoreSetCookies(url: []u8, packed: []u8) uses /proc:exec, /clock:ro {
+    if !vaultEnabled || !vaultReady || packed.len == 0 {
+        return
+    }
+    var originBuf: [272]u8
+    var pathBuf: [2048]u8
+    var isHttps = false
+    var oLen: usize
+    var pLen: usize
+    vaultOriginAndPath(url, originBuf[..], pathBuf[..], &mut isHttps, &mut oLen, &mut pLen)
+    if oLen == 0 {
+        return
+    }
+    let nowSec = (clock.wall_ns() / 1000000000u64) as u32
+    let flags: u8 = if isHttps {
+        1u8
+    } else {
+        0u8
+    }
+    var pos: usize
+    while pos < packed.len {
+        let raw = protocol.ReadField(packed, pos, &mut pos)
+        if raw.is_none() {
+            break
+        }
+        var req: [3600]u8
+        var p = protocol.PutField(req[..], 0, originBuf[0..oLen])
+        p = protocol.PutField(req[..], p, pathBuf[0..pLen])
+        p = protocol.PutField(req[..], p, raw.val)
+        if p == 0 || p + 4 > req.len {
+            continue
+        }
+        protocol.PutU32Le(req[..], p, nowSec)
+        p += 4
+        var ack: [16]u8
+        let _r = ipcCall(&mut vaultCell, protocol.OP_VAULT_SET_COOKIE, flags, req[0..p], ack[..])
+        wipeBytes(req[0..p])
+    }
+}
+
+func vaultSealProfile(plain: []u8, mut out: []mut u8) -> usize uses /proc:exec {
+    if !vaultReady || vaultDir.len == 0 || plain.len > 262000 {
+        return 0
+    }
+    let resp = ipcCall(&mut vaultCell, protocol.OP_VAULT_SEAL, 0u8, plain, out)
+    if resp.is_none() {
+        return 0
+    }
+    return resp.val.len
+}
+
+func vaultOpenProfile(sealed: []u8, mut out: []mut u8) -> ?usize uses /proc:exec {
+    if !vaultReady || vaultDir.len == 0 || sealed.len > 262080 {
+        return none
+    }
+    let resp = ipcCall(&mut vaultCell, protocol.OP_VAULT_OPEN, 0u8, sealed, out)
+    if resp.is_none() {
+        return none
+    }
+    return some(resp.val.len)
+}

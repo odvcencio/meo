@@ -13,6 +13,8 @@ import (
 struct Transport {
     resource: u8,
     form: []u8,
+    cookie: []u8,
+    auth: []u8,
     roots: []u8,
     resolvers: []u8,
 }

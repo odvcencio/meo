@@ -79,6 +79,18 @@ func ReviewCanApply(pending: bool, confirming: bool, invalidField: u32, stepsDon
     return pending && confirming && invalidField == 0u32 && stepsDone && fieldsDone && validDest
 }
 
+func CookieHeaderAllowed(kind: u8, preflight: bool) -> bool {
+    return !(kind >= 11u8 && kind <= 14u8) && !preflight && kind != 16u8
+}
+
+func AuthHeaderAllowed(kind: u8, isHttps: bool, preflight: bool) -> bool {
+    return !(kind >= 11u8 && kind <= 14u8) && !preflight && kind != 16u8 && isHttps
+}
+
+func RedirectSchemeAllowed(fromHttps: bool, toHttps: bool) -> bool {
+    return !fromHttps || toHttps
+}
+
 verify "redirect body rules partition RedirectStatus"(code: u16) {
     verify.invariant(RedirectStatus(code) == (RedirectStripsBody(code) || RedirectPreservesBody(code)) && !(RedirectStripsBody(code) && RedirectPreservesBody(code)), "redirect body rules must partition redirect statuses")
 }
@@ -89,6 +101,18 @@ verify "cross-origin 307 and 308 never forward site hidden fields"(code: u16) {
 
 verify "review approval requires every confirmation gate"(pending: bool, confirming: bool, invalidField: u32, stepsDone: bool, fieldsDone: bool, validDest: bool) {
     verify.invariant(!ReviewCanApply(pending, confirming, invalidField, stepsDone, fieldsDone, validDest) || (pending && confirming && invalidField == 0u32 && stepsDone && fieldsDone && validDest), "all review gates must hold before approval")
+}
+
+verify "CORS, preflight, and anonymous requests never attach vault credentials"(kind: u8, isHttps: bool, preflight: bool) {
+    verify.invariant(!((kind >= 11u8 && kind <= 14u8) || preflight || kind == 16u8) || (!CookieHeaderAllowed(kind, preflight) && !AuthHeaderAllowed(kind, isHttps, preflight)), "disallowed request kinds must never send Cookie or Authorization")
+}
+
+verify "plaintext HTTP never attaches Authorization header"(kind: u8, preflight: bool) {
+    verify.invariant(!AuthHeaderAllowed(kind, false, preflight), "HTTP requests must never attach Authorization")
+}
+
+verify "HTTPS redirects never downgrade to HTTP"(fromHttps: bool, toHttps: bool) {
+    verify.invariant(!(fromHttps && !toHttps && RedirectSchemeAllowed(fromHttps, toHttps)), "HTTPS redirects must never downgrade to HTTP")
 }
 
 func SafeHeaderValue(v: []u8) -> bool {
@@ -148,13 +172,13 @@ func buildRequestWithAuth(url: []u8, parts: &UrlParts, kind: u8, form: []u8, pre
         return 0
     }
     let encrypted = eqAsciiCI(url[..parts.scheme_len], b"https")
-    let allowCreds = !cors && !preflight && kind != ANONYMOUS_GET
+    let allowCreds = CookieHeaderAllowed(kind, preflight)
     let sendCookie = if allowCreds && cookie.len > 0 && SafeHeaderValue(cookie) {
         cookie
     } else {
         b""
     }
-    let sendAuth = if allowCreds && encrypted && auth.len > 0 && SafeHeaderValue(auth) {
+    let sendAuth = if AuthHeaderAllowed(kind, encrypted, preflight) && auth.len > 0 && SafeHeaderValue(auth) {
         auth
     } else {
         b""

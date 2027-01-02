@@ -2,6 +2,18 @@ pkg meo.protocol
 
 import std.text
 
+func ReplayKindAllowed(kind: u8) -> bool {
+    return (kind >= 1u8 && kind <= 7u8) || kind == 10u8 || kind == 16u8 || kind == 21u8
+}
+
+verify "replay recordings never accept mutation or POST opcodes"(kind: u8) {
+    verify.invariant((kind != 8u8 && kind != 9u8 && kind != 18u8 && kind != 17u8 && kind != 20u8) || !ReplayKindAllowed(kind), "replay must never accept POST or reviewed opcodes")
+}
+
+verify "replay kinds stay within valid resource range"(kind: u8) {
+    verify.invariant(!ReplayKindAllowed(kind) || (kind >= 1u8 && kind <= 21u8), "replay kinds must stay within valid resource opcode range")
+}
+
 // Only record load-time reads. A CORS frame also carries the method and
 // optional POST body. Reject the entire load if it contains a write.
 func ReplayRead(request: []u8) -> bool {
@@ -14,7 +26,7 @@ func ReplayRead(request: []u8) -> bool {
         let url = ReadField(request, 1, &mut pos)
         return url.is_some() && pos + 1 == request.len && (request[pos] == 0 || request[pos] == 4)
     }
-    return (kind >= STYLE && kind <= KDB_DATA) || kind == JS_PAIR || kind == ASSET_PAIR || kind == ANONYMOUS_GET
+    return ReplayKindAllowed(kind)
 }
 
 func AppendReply(mut data: []mut u8, pos: usize, request: []u8, flags: u8, reply: []u8) -> usize {

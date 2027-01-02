@@ -135,7 +135,7 @@ func serveA() uses /net:rw {
             return
         }
         if str.starts_with(raw, "GET /login ") {
-            let body = b"<html><head><link rel=\"stylesheet\" href=\"/a.css\"><link rel=\"stylesheet\" href=\"/b.css\"></head><body><form data-meo-tool=\"greet\" data-meo-description=\"Send greeting\"><input name=\"msg\"><input type=\"password\" name=\"secret\" value=\"pw-canary\"><button>Go</button></form><p>Login ready</p><script>localStorage.setItem('theme','dark');console.log('boot-ok');</script></body></html>"
+            let body = b"<html><head><title>Vault Login</title><link rel=\"canonical\" href=\"http://127.0.0.1/login\"><meta property=\"og:title\" content=\"Meo Portal\"><script type=\"application/ld+json\">{\"@type\":\"WebPage\",\"name\":\"Portal\"}</script><link rel=\"stylesheet\" href=\"/a.css\"><link rel=\"stylesheet\" href=\"/b.css\"></head><body><form data-meo-tool=\"greet\" data-meo-description=\"Send greeting\"><input name=\"msg\"><input type=\"password\" name=\"secret\" value=\"pw-canary\"><button>Go</button></form><p>Login ready</p><script>localStorage.setItem('theme','dark');console.log('boot-ok');</script></body></html>"
             writeHttp(fd, "200 OK", "text/html", "Set-Cookie: sid=vault-canary-999; HttpOnly; Path=/\r\n", body)
         } else if str.starts_with(raw, "GET /a.css ") {
             reqCssA += 1
@@ -306,7 +306,7 @@ func waitChild(pid: i32) -> bool uses /clock:ro, /proc:exec {
     return false
 }
 
-func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo {
+func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /rand:ro, /clock:ro, /env:ro, /io/stdout:wo {
     var vDirBuf: [256]u8
     var profBuf: [256]u8
     var recBuf: [256]u8
@@ -349,6 +349,11 @@ func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /
     let tools = mcpPost(mcpAddr, b"{\"name\":\"list_page_tools\"}").as_str()
     guard str.contains(tools, "\"greet\"") && str.contains(tools, "\"msg\"") && !str.contains(tools, "secret") && !str.contains(tools, "pw-canary") else {
         println("FAIL list_page_tools: {}", tools)
+        fail 23
+    }
+    let meta = mcpPost(mcpAddr, b"{\"name\":\"get_metadata\"}").as_str()
+    guard str.contains(meta, "\"Vault Login\"") && str.contains(meta, "\"og:title\"") && str.contains(meta, "\"Meo Portal\"") && str.contains(meta, "\"@type\":\"WebPage\"") && str.contains(meta, "http://127.0.0.1/login") else {
+        println("FAIL get_metadata: {}", meta)
         fail 23
     }
     let wf = mcpPost(mcpAddr, b"{\"name\":\"wait_for\",\"arguments\":{\"text\":\"Login ready\",\"timeout_ms\":500}}").as_str()
@@ -444,10 +449,48 @@ func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /
     guard str.contains(p9All[..ntLen].as_str(), "/dashboard") else {
         fail 37
     }
+    p9Walk(fd, 9u16, 2u32, 7u32, ["meta"])?
+    let mtLen = p9ReadAll(fd, 7u32, p9All[..])?
+    guard str.contains(p9All[..mtLen].as_str(), "\"title\":") else {
+        fail 37
+    }
 
     shutdownBrowser(mcpAddr)
     done = waitChild(child.val)
     guard done else {
+        fail 38
+    }
+
+    // 5b. Offline cryptographic verification of receipt chain (valid + tampered)
+    let vrArgs = ["--verify-receipt", recPath]
+    var vrOut: [4096]u8
+    var vrLen: usize
+    let vrOk = proc.run("./dist/meo", vrArgs[..], b"", vrOut[..], &mut vrLen, 5000)
+    guard vrOk.err == 0 && vrOk.val == 0 && str.contains(vrOut[..vrLen].as_str(), "MEO_RECEIPT_OK") else {
+        println("FAIL --verify-receipt valid: {}", vrOut[..vrLen].as_str())
+        fail 38
+    }
+    let recMap = fs.mmap_ro(recPath)
+    guard recMap.err == 0 && recMap.val.len > 40 else {
+        fail 38
+    }
+    var badBuf: [65536]u8
+    let bLen = text.Put(badBuf[..], 0, recMap.val)
+    fs.munmap(recMap.val)
+    let hHit = text.Find(badBuf[0..bLen], b"\"policy_init\"")
+    guard hHit.is_some() else {
+        fail 38
+    }
+    badBuf[hHit.val + 1] = 88u8
+    var badPathBuf: [256]u8
+    let badPath = format(badPathBuf[..], "{}/receipt-bad.json", tmpDir) ?? ""
+    guard files.WriteFileAtomic(badPath, badBuf[0..bLen]).err == 0 else {
+        fail 38
+    }
+    let badArgs = ["--verify-receipt", badPath]
+    let vrBad = proc.run("./dist/meo", badArgs[..], b"", vrOut[..], &mut vrLen, 5000)
+    guard vrBad.err == 0 && vrBad.val != 0 else {
+        println("FAIL --verify-receipt accepted tampered file")
         fail 38
     }
 
@@ -686,14 +729,14 @@ func parsePortStr(s: str) -> u16 {
     return v as u16
 }
 
-func runClients(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo {
+func runClients(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /rand:ro, /clock:ro, /env:ro, /io/stdout:wo {
     defer stopServers()
     suite1VaultAndObs(tmpDir)?
     suite2Cache()?
     suite3TrialsAndReceipts(tmpDir)?
 }
 
-func main() -> i32 uses /net:rw, /clock:ro, /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /net:rw, /clock:ro, /fs:rw, /rand:ro, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
     if os.argc() >= 3 && os.argv(1) == "--serve-a" {
         portB = parsePortStr(os.argv(2))
         let lA = net.listen("127.0.0.1:0")

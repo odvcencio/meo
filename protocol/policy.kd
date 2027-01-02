@@ -70,6 +70,30 @@ verify "mutating actions denied once mutation limit reached"(used: u32, limit: u
     verify.invariant(limit == 0u32 || used < limit || !MutationBudgetAllows(used, limit, true), "mutating actions must be denied when used >= limit")
 }
 
+func LeaseAllowsTab(lease_active: bool, pinned_tab: u32, target_tab: u32) -> bool {
+    return !lease_active || target_tab == pinned_tab
+}
+
+func LeaseAllowsMutate(lease_active: bool, lease_read_only: bool, policy_allow_mutate: bool) -> bool {
+    return policy_allow_mutate && (!lease_active || !lease_read_only)
+}
+
+func LeaseCanManageLeases(lease_active: bool) -> bool {
+    return !lease_active
+}
+
+verify "leased agent never accesses unpinned tab"(active: bool, pinned: u32, target: u32) {
+    verify.invariant(!active || pinned == target || !LeaseAllowsTab(active, pinned, target), "leased agent must not access unpinned tab")
+}
+
+verify "lease only attenuates and never amplifies mutation authority"(active: bool, ro: bool, allow: bool) {
+    verify.invariant(!LeaseAllowsMutate(active, ro, allow) || (allow && !(active && ro)), "lease must only attenuate mutation authority")
+}
+
+verify "leased sub-agent never mints, lists, or revokes leases"(active: bool) {
+    verify.invariant(!(active && LeaseCanManageLeases(active)), "leased sub-agent must never manage leases")
+}
+
 func asciiLower(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 {
         return c + 32u8

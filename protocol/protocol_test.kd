@@ -420,4 +420,21 @@ test "formal security gates enforce redirect, review and CORS invariants" {
     var pbuf: [512]u8
     let pn = FormatPolicyJson(&bp, pbuf[..])
     assert(str.contains(pbuf[..pn].as_str(), "\"max_actions\":10,\"max_mutations\":3"))
+    assert(IfNoneMatchAllowed(STYLE, false, false))
+    assert(IfNoneMatchAllowed(CORS_IMAGE, false, false))
+    assert(!IfNoneMatchAllowed(STYLE, true, false))
+    assert(!IfNoneMatchAllowed(STYLE, false, true))
+    assert(!IfNoneMatchAllowed(PAGE_POST, false, false))
+    assert(!IfNoneMatchAllowed(0u8, false, false))
+    assert(LeaseAllowsTab(false, 0u32, 2u32) && LeaseAllowsTab(true, 2u32, 2u32) && !LeaseAllowsTab(true, 2u32, 0u32))
+    assert(LeaseAllowsMutate(false, true, true) && !LeaseAllowsMutate(true, true, true) && !LeaseAllowsMutate(true, false, false) && LeaseAllowsMutate(true, false, true))
+    assert(LeaseCanManageLeases(false) && !LeaseCanManageLeases(true))
+    var parts: UrlParts
+    let cu = b"https://cdn.example/app.css"
+    assert(ParseUrl(cu, &mut parts))
+    var creq: [8192]u8
+    let cn = buildRequestWithConditional(cu, &parts, STYLE, b"", false, b"", b"", b"\"v1-etag\"", true, creq[..])
+    assert(str.contains(creq[0..cn].as_str(), "\r\nIf-None-Match: \"v1-etag\"\r\n"))
+    let cnAuth = buildRequestWithConditional(cu, &parts, STYLE, b"", false, b"sid=1", b"", b"\"v1-etag\"", true, creq[..])
+    assert(!str.contains(creq[0..cnAuth].as_str(), "If-None-Match:"))
 }

@@ -115,6 +115,14 @@ verify "HTTPS redirects never downgrade to HTTP"(fromHttps: bool, toHttps: bool)
     verify.invariant(!(fromHttps && !toHttps && RedirectSchemeAllowed(fromHttps, toHttps)), "HTTPS redirects must never downgrade to HTTP")
 }
 
+func IfNoneMatchAllowed(kind: u8, hasAuth: bool, preflight: bool) -> bool {
+    return ((kind >= 1u8 && kind <= 3u8) || (kind >= 12u8 && kind <= 14u8)) && !hasAuth && !preflight
+}
+
+verify "vault-authenticated, preflight, and dynamic/POST requests never send If-None-Match"(kind: u8, hasAuth: bool, preflight: bool) {
+    verify.invariant(!(hasAuth || preflight || !((kind >= 1u8 && kind <= 3u8) || (kind >= 12u8 && kind <= 14u8))) || !IfNoneMatchAllowed(kind, hasAuth, preflight), "If-None-Match must only be sent on unauthenticated static GET subresources")
+}
+
 func SafeHeaderValue(v: []u8) -> bool {
     if v.len > 4096 {
         return false
@@ -137,6 +145,10 @@ func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: 
 }
 
 func buildRequestWithAuth(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: bool, cookie: []u8, auth: []u8, keepAlive: bool, mut req: []mut u8) -> usize {
+    return buildRequestWithConditional(url, parts, kind, form, preflight, cookie, auth, b"", keepAlive, req)
+}
+
+func buildRequestWithConditional(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: bool, cookie: []u8, auth: []u8, ifNoneMatch: []u8, keepAlive: bool, mut req: []mut u8) -> usize {
     let cors = corsResource(kind)
     var offset: usize
     var origin: []u8
@@ -183,7 +195,12 @@ func buildRequestWithAuth(url: []u8, parts: &UrlParts, kind: u8, form: []u8, pre
     } else {
         b""
     }
-    guard url.len <= 2048 && parts.host_len <= 253 && req.len >= 4096 + form.len + sendCookie.len + sendAuth.len else {
+    let sendInm = if IfNoneMatchAllowed(kind, sendCookie.len > 0 || sendAuth.len > 0, preflight) && ifNoneMatch.len > 0 && ifNoneMatch.len <= 128 && SafeHeaderValue(ifNoneMatch) {
+        ifNoneMatch
+    } else {
+        b""
+    }
+    guard url.len <= 2048 && parts.host_len <= 253 && req.len >= 4096 + form.len + sendCookie.len + sendAuth.len + sendInm.len else {
         return 0
     }
     let host = url[parts.host_off..parts.host_off + parts.host_len]
@@ -276,6 +293,10 @@ func buildRequestWithAuth(url: []u8, parts: &UrlParts, kind: u8, form: []u8, pre
     if sendAuth.len > 0 {
         rp = text.Put(req[..], rp, b"\r\nAuthorization: ")
         rp = text.Put(req[..], rp, sendAuth)
+    }
+    if sendInm.len > 0 {
+        rp = text.Put(req[..], rp, b"\r\nIf-None-Match: ")
+        rp = text.Put(req[..], rp, sendInm)
     }
     rp = text.Put(req[..], rp, if keepAlive && !post && !preflight && !ReviewedRequest(kind) {
         b"\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n"

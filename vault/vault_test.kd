@@ -1,6 +1,10 @@
 pkg meo.vault
 
-import std.text
+import (
+    meo.protocol
+    std.mldsa
+    std.text
+)
 
 test "vault enforces origin isolation and Secure flag" {
     var key: [32]u8
@@ -74,4 +78,34 @@ test "vault enforces Set-Cookie parsing, domain pinning, path scoping, SameSite,
     assert(olen.is_some() && text.Equal(opened[0..olen.val], b"MEO2-profile-payload"))
     sealed[slen - 1] ^= 2u8
     assert(OpenLarge(&v, sealed[0..slen], opened[..]).is_none())
+}
+
+test "vault derives deterministic ML-DSA-65 signer and signs receipt heads" {
+    var key: [32]u8
+    for i in 0..32 {
+        key[i] = (i + 42) as u8
+    }
+    var v = Init(key)
+    assert(InitSigner(&mut v))
+    var pk: [1952]u8
+    assert(PublicKey(&v, pk[..]) == 1952)
+    var head: [32]u8
+    for i in 0..32 {
+        head[i] = (i * 3 + 1) as u8
+    }
+    var sig: [3309]u8
+    assert(SignReceiptHead(&v, 5u32, head[..], sig[..]) == 3309)
+    var msg: [59]u8
+    var p = text.Put(msg[..], 0, b"MEO-RECEIPT-MLDSA65-V1\x00")
+    protocol.PutU32Le(msg[..], p, 5u32)
+    p += 4
+    p = text.Put(msg[..], p, head[..])
+    assert(mldsa.MlDsa65Verify(pk[..], msg[0..p], b"meo-receipt-v1", sig[..]))
+    // Tampered head hash must fail verification.
+    msg[58] ^= 1u8
+    assert(!mldsa.MlDsa65Verify(pk[..], msg[0..p], b"meo-receipt-v1", sig[..]))
+    msg[58] ^= 1u8
+    // Tampered signature must fail verification.
+    sig[0] ^= 1u8
+    assert(!mldsa.MlDsa65Verify(pk[..], msg[0..p], b"meo-receipt-v1", sig[..]))
 }

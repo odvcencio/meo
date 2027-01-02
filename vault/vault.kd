@@ -5,6 +5,8 @@ pkg meo.vault
 import (
     meo.protocol
     std.aead
+    std.crypto
+    std.mldsa
     std.text
 )
 
@@ -42,12 +44,59 @@ struct VaultStore {
     count: usize,
     entries: [64]CookieEntry,
     bearers: [8]BearerEntry,
+    has_signer: bool,
+    sign_pk: [1952]u8,
+    sign_sk: [4032]u8,
 }
 
 func Init(key: [32]u8) -> VaultStore {
     var empty: [64]CookieEntry
     var emptyB: [8]BearerEntry
-    return VaultStore.{ key: key, nonce_seq: 1u64, count: 0, entries: empty, bearers: emptyB }
+    var emptyPk: [1952]u8
+    var emptySk: [4032]u8
+    return VaultStore.{ key: key, nonce_seq: 1u64, count: 0, entries: empty, bearers: emptyB, has_signer: false, sign_pk: emptyPk, sign_sk: emptySk }
+}
+
+func InitSigner(v: &mut VaultStore) -> bool {
+    var seedIn: [53]u8
+    var p = text.Put(seedIn[..], 0, b"MEO-VAULT-MLDSA65-V1\x00")
+    p = text.Put(seedIn[..], p, v.key[0..32])
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(seedIn[0..p], &mut d)
+    for i in 0..seedIn.len {
+        seedIn[i] = 0u8
+    }
+    let ok = mldsa.MlDsa65KeyGenInternal(d.bytes[0..32], v.sign_pk[..], v.sign_sk[..])
+    for i in 0..32 {
+        d.bytes[i] = 0u8
+    }
+    v.has_signer = ok
+    return ok
+}
+
+func PublicKey(v: &VaultStore, mut out: []mut u8) -> usize {
+    if !v.has_signer || out.len < 1952 {
+        return 0
+    }
+    return text.Put(out, 0, v.sign_pk[0..1952])
+}
+
+func SignReceiptHead(v: &VaultStore, count: u32, head_hash: []u8, mut sig_out: []mut u8) -> usize {
+    if !v.has_signer || head_hash.len != 32 || sig_out.len < 3309 {
+        return 0
+    }
+    var msg: [59]u8
+    var p = text.Put(msg[..], 0, b"MEO-RECEIPT-MLDSA65-V1\x00")
+    protocol.PutU32Le(msg[..], p, count)
+    p += 4
+    p = text.Put(msg[..], p, head_hash[0..32])
+    if p != 59 {
+        return 0
+    }
+    if !mldsa.MlDsa65SignDeterministic(v.sign_sk[..], msg[0..59], b"meo-receipt-v1", sig_out[0..3309]) {
+        return 0
+    }
+    return 3309
 }
 
 func safeCookieBytes(s: []u8) -> bool {

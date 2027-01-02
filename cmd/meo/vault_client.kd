@@ -35,6 +35,10 @@ var vaultSetCookieLen: usize
 
 var lastFetchUsedVault: bool
 
+var vaultPubKey: [1952]u8
+
+var vaultPubKeyLoaded: bool
+
 func wipeBytes(mut buf: []mut u8) {
     for i in 0..buf.len {
         buf[i] = 0u8
@@ -124,6 +128,7 @@ func stopVault() uses /proc:exec {
         release(&mut vaultCell)
         vaultReady = false
     }
+    vaultPubKeyLoaded = false
 }
 
 func vaultOriginAndPath(url: []u8, mut originOut: []mut u8, mut pathOut: []mut u8, isHttps: &mut bool, originLen: &mut usize, pathLen: &mut usize) {
@@ -283,4 +288,26 @@ func vaultOpenProfile(sealed: []u8, mut out: []mut u8) -> ?usize uses /proc:exec
         return none
     }
     return some(resp.val.len)
+}
+
+func vaultSignReceiptHead(count: u32, head: []u8, mut pkOut: []mut u8, mut sigOut: []mut u8) -> bool uses /proc:exec {
+    if !vaultEnabled || !vaultReady || head.len != 32 || pkOut.len < 1952 || sigOut.len < 3309 {
+        return false
+    }
+    if !vaultPubKeyLoaded {
+        let pkResp = ipcCall(&mut vaultCell, protocol.OP_VAULT_PUBKEY, 0u8, b"", vaultPubKey[..])
+        if pkResp.is_none() || pkResp.val.len != 1952 {
+            return false
+        }
+        vaultPubKeyLoaded = true
+    }
+    var req: [36]u8
+    protocol.PutU32Le(req[..], 0, count)
+    let _c = text.Put(req[..], 4, head[0..32])
+    let sigResp = ipcCall(&mut vaultCell, protocol.OP_VAULT_SIGN, 0u8, req[..], sigOut)
+    if sigResp.is_none() || sigResp.val.len != 3309 {
+        return false
+    }
+    let _pk = text.Put(pkOut, 0, vaultPubKey[0..1952])
+    return true
 }

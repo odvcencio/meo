@@ -46,6 +46,7 @@ func main() -> i32 uses /rand:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo {
         return 1
     }
     store = vault.Init(key)
+    let _sigInit = vault.InitSigner(&mut store)
     for i in 0..32 {
         key[i] = 0u8
     }
@@ -70,12 +71,36 @@ func main() -> i32 uses /rand:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo {
             let ok = loadOrCreateKey(pay.as_str(), k[..])
             if ok {
                 store = vault.Init(k)
+                let _sigOk = vault.InitSigner(&mut store)
                 for i in 0..32 {
                     k[i] = 0u8
                 }
                 sendResp(protocol.OP_RESP_OK, b"ok")
             } else {
                 sendResp(protocol.OP_RESP_ERR, b"vault init failed")
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_VAULT_PUBKEY {
+            let n = vault.PublicKey(&store, vaultScratch[..])
+            if n == 1952 {
+                sendResp(protocol.OP_RESP_OK, vaultScratch[0..n])
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"signer unavailable")
+            }
+            continue
+        }
+        if hdr.op == protocol.OP_VAULT_SIGN {
+            if pay.len != 36 {
+                sendResp(protocol.OP_RESP_ERR, b"bad sign request")
+                continue
+            }
+            let count = protocol.GetU32Le(pay, 0)
+            let n = vault.SignReceiptHead(&store, count, pay[4..36], vaultScratch[..])
+            if n == 3309 {
+                sendResp(protocol.OP_RESP_OK, vaultScratch[0..n])
+            } else {
+                sendResp(protocol.OP_RESP_ERR, b"sign failed")
             }
             continue
         }

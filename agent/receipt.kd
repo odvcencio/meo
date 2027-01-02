@@ -2,9 +2,11 @@ pkg meo.agent
 
 import (
     meo.protocol
+    std.base64
     std.crypto
     std.hex
     std.json
+    std.mldsa
     std.text
 )
 
@@ -42,6 +44,29 @@ struct ReceiptLog {
     count: usize,
     next_seq: u32,
     head_hash: [32]u8,
+}
+
+struct ReceiptSignature {
+    present: bool,
+    public_key: [1952]u8,
+    signature: [3309]u8,
+}
+
+struct ReceiptVerifyInfo {
+    count: usize,
+    head: [32]u8,
+    signed: bool,
+    pubkey_sha256: [32]u8,
+}
+
+func BuildReceiptSignMsg(count: u32, head_hash: []u8, mut out: []mut u8) -> usize {
+    if head_hash.len != 32 || out.len < 59 {
+        return 0
+    }
+    var p = text.Put(out, 0, b"MEO-RECEIPT-MLDSA65-V1\x00")
+    protocol.PutU32Le(out, p, count)
+    p += 4
+    return text.Put(out, p, head_hash[0..32])
 }
 
 func Sha256Bytes(data: []u8, out: &mut [32]u8) {
@@ -302,9 +327,43 @@ func parseJsonFixedStr(obj: []u8, key: []u8, required: bool, mut out: []mut u8, 
 // without trusting any cached state. Fails closed on any missing, extra,
 // malformed, or tampered field.
 func VerifyReceiptJson(raw: []u8, countOut: &mut usize, headOut: &mut [32]u8) -> bool {
-    *countOut = 0
+    var info: ReceiptVerifyInfo
+    if !VerifyReceiptJsonEx(raw, b"", &mut info) {
+        *countOut = 0
+        for i in 0..32 {
+            headOut[i] = 0u8
+        }
+        return false
+    }
+    *countOut = info.count
     for i in 0..32 {
-        headOut[i] = 0u8
+        headOut[i] = info.head[i]
+    }
+    return true
+}
+
+func decodeBase64Field(obj: []u8, key: []u8, mut out: []mut u8, wantLen: usize) -> bool {
+    let f = json.FindFieldValue(obj, key)
+    if f.is_none() || f.val.end < f.val.start + 2 || obj[f.val.start] != 34u8 || obj[f.val.end - 1] != 34u8 {
+        return false
+    }
+    let rawStr = obj[f.val.start + 1..f.val.end - 1]
+    if rawStr.len == 0 || rawStr.len > 8192 {
+        return false
+    }
+    let dec = base64.Decode(rawStr, out)
+    return dec.err == 0 && dec.val == wantLen
+}
+
+// VerifyReceiptJsonEx validates the SHA-256 hash chain and, when present (or
+// when pinPubkeySha256 is supplied), verifies the FIPS 204 ML-DSA-65 signature
+// over the receipt head. Fails closed on partial or invalid signatures.
+func VerifyReceiptJsonEx(raw: []u8, pinPubkeySha256: []u8, info: &mut ReceiptVerifyInfo) -> bool {
+    info.count = 0
+    info.signed = false
+    for i in 0..32 {
+        info.head[i] = 0u8
+        info.pubkey_sha256[i] = 0u8
     }
     if !validObject(raw) {
         return false
@@ -410,14 +469,55 @@ func VerifyReceiptJson(raw: []u8, countOut: &mut usize, headOut: &mut [32]u8) ->
     if seen != declaredCount64 as usize || !crypto.ConstTimeEq(declaredHead[..], prev[..]) {
         return false
     }
-    *countOut = seen
+    let fAlg = json.FindFieldValue(raw, b"signature_alg")
+    let fPk = json.FindFieldValue(raw, b"public_key")
+    let fSig = json.FindFieldValue(raw, b"signature")
+    let hasAnySig = fAlg.is_some() || fPk.is_some() || fSig.is_some()
+    if !hasAnySig {
+        if pinPubkeySha256.len > 0 {
+            return false
+        }
+    } else {
+        if fAlg.is_none() || fPk.is_none() || fSig.is_none() {
+            return false
+        }
+        var algBuf: [32]u8
+        var algLen: usize
+        if !parseJsonFixedStr(raw, b"signature_alg", true, algBuf[..], &mut algLen) || algBuf[0..algLen].as_str() != "ML-DSA-65" {
+            return false
+        }
+        var pk: [1952]u8
+        if !decodeBase64Field(raw, b"public_key", pk[..], 1952) {
+            return false
+        }
+        var sig: [3309]u8
+        if !decodeBase64Field(raw, b"signature", sig[..], 3309) {
+            return false
+        }
+        Sha256Bytes(pk[..], &mut info.pubkey_sha256)
+        if pinPubkeySha256.len > 0 && (pinPubkeySha256.len != 32 || !crypto.ConstTimeEq(info.pubkey_sha256[..], pinPubkeySha256)) {
+            return false
+        }
+        var msg: [59]u8
+        let mn = BuildReceiptSignMsg(seen as u32, prev[..], msg[..])
+        if mn != 59 || !mldsa.MlDsa65Verify(pk[..], msg[0..59], b"meo-receipt-v1", sig[..]) {
+            return false
+        }
+        info.signed = true
+    }
+    info.count = seen
     for k in 0..32 {
-        headOut[k] = prev[k]
+        info.head[k] = prev[k]
     }
     return true
 }
 
 func FormatReceiptJson(log: &ReceiptLog, mut out: []mut u8) -> usize {
+    var empty: ReceiptSignature
+    return FormatSignedReceiptJson(log, &empty, out)
+}
+
+func FormatSignedReceiptJson(log: &ReceiptLog, sig: &ReceiptSignature, mut out: []mut u8) -> usize {
     let ok = VerifyReceiptChain(log)
     var p = text.Put(out, 0, if ok {
         b"{\"ok\":true,\"verified\":true,\"count\":"
@@ -427,7 +527,25 @@ func FormatReceiptJson(log: &ReceiptLog, mut out: []mut u8) -> usize {
     p = protocol.appendU32Ascii(out, p, log.count as u32)
     p = text.Put(out, p, b",\"head_hash\":\"")
     p = appendHex32(out, p, log.head_hash[..])
-    p = text.Put(out, p, b"\",\"entries\":[")
+    p = text.Put(out, p, b"\"")
+    if sig.present {
+        let pkEnc = base64.EncodedLen(1952)
+        let sigEnc = base64.EncodedLen(3309)
+        if p + pkEnc + sigEnc + 128 <= out.len {
+            p = text.Put(out, p, b",\"signature_alg\":\"ML-DSA-65\",\"public_key\":\"")
+            let pe = base64.Encode(sig.public_key[..], out[p..out.len])
+            if pe.err != 0 {
+                return 0
+            }
+            p = text.Put(out, p + pe.val, b"\",\"signature\":\"")
+            let se = base64.Encode(sig.signature[..], out[p..out.len])
+            if se.err != 0 {
+                return 0
+            }
+            p = text.Put(out, p + se.val, b"\"")
+        }
+    }
+    p = text.Put(out, p, b",\"entries\":[")
     for i in 0..log.count {
         let e = &log.entries[i]
         if p + 1024 + e.url_len * 2 > out.len {

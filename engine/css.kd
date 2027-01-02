@@ -560,6 +560,20 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
                 doc.grids[node.gridKey as usize - 1].columnGap = -1
             }
         }
+    } else if protocol.eqAsciiCI(prop, b"row-gap") {
+        let px = cssLength(val, em)
+        if px >= 0 {
+            node.gap = px
+        }
+    } else if protocol.eqAsciiCI(prop, b"column-gap") {
+        let px = cssLength(val, em)
+        if px >= 0 {
+            if node.gridKey > 0 {
+                doc.grids[node.gridKey as usize - 1].columnGap = px
+            } else {
+                node.gap = px
+            }
+        }
     } else if protocol.eqAsciiCI(prop, b"width") {
         node.req_w = widthRequest(val, em)
     } else if protocol.eqAsciiCI(prop, b"min-width") {

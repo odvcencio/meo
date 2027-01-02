@@ -519,7 +519,7 @@ func accepts(kind: u8, raw: []u8) -> bool {
     let value = ExtractHeader(headers, b"content-type") ?? b""
     let mime = text.TrimAscii(value[..text.FindByte(value, 59) ?? value.len])
     let encoding = ExtractHeader(headers, b"content-encoding") ?? b"identity"
-    guard protocol.eqAsciiCI(encoding, b"identity") || protocol.eqAsciiCI(encoding, b"gzip") else {
+    guard protocol.eqAsciiCI(encoding, b"identity") || protocol.eqAsciiCI(encoding, b"gzip") || protocol.eqAsciiCI(encoding, b"deflate") else {
         return false
     }
     let patch = protocol.eqAsciiCI(mime, b"application/octet-stream") || protocol.eqAsciiCI(mime, b"application/vnd.kuda.kdb") || protocol.eqAsciiCI(mime, b"application/vnd.shimu.kdb1")
@@ -576,6 +576,39 @@ func inflate(data: []u8, mut out: []mut u8) -> usize ! protocol.PolicyErr {
     return n.val
 }
 
+func adler32(data: []u8) -> u32 {
+    var s1: u32 = 1u32
+    var s2: u32
+    for b in data {
+        s1 = (s1 + (b as u32)) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    return (s2 << 16u32) | s1
+}
+
+func inflateDeflate(data: []u8, mut out: []mut u8) -> usize ! protocol.PolicyErr {
+    var z: flate.Reader
+    let isZlib = data.len >= 6 && (data[0] & 15u8) == 8u8 && (data[0] >> 4u8) <= 7u8 && ((((data[0] as u16) << 8u16) | (data[1] as u16)) % 31u16) == 0u16 && (data[1] & 32u8) == 0u8
+    if isZlib {
+        flate.StartRaw(&mut z)
+        let n = flate.Unpack(&mut z, data[2..data.len - 4], out)
+        if n.err != 0 {
+            fail protocol.PolicyErr.BadUrl
+        }
+        let want = ((data[data.len - 4] as u32) << 24u32) | ((data[data.len - 3] as u32) << 16u32) | ((data[data.len - 2] as u32) << 8u32) | (data[data.len - 1] as u32)
+        if adler32(out[0..n.val]) != want {
+            fail protocol.PolicyErr.BadUrl
+        }
+        return n.val
+    }
+    flate.StartRaw(&mut z)
+    let n = flate.Unpack(&mut z, data, out)
+    if n.err != 0 {
+        fail protocol.PolicyErr.BadUrl
+    }
+    return n.val
+}
+
 func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize) -> u16 ! protocol.PolicyErr {
     *next_url_len = 0
     * body_len = 0
@@ -606,17 +639,19 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
     }
     let encoding = text.TrimAscii(ExtractHeader(hdrs, b"content-encoding") ?? b"identity")
     let gzip = protocol.eqAsciiCI(encoding, b"gzip")
-    if !gzip && !protocol.eqAsciiCI(encoding, b"identity") {
+    let deflate = protocol.eqAsciiCI(encoding, b"deflate")
+    let isCompressed = gzip || deflate
+    if !isCompressed && !protocol.eqAsciiCI(encoding, b"identity") {
         fail protocol.PolicyErr.BadUrl
     }
-    let wireLimit = if gzip {
+    let wireLimit = if isCompressed {
         compressed.len
     } else {
         limit
     }
     let teOpt = ExtractHeader(hdrs, b"transfer-encoding")
     if teOpt.is_some() && headerContainsCI(teOpt.val, b"chunked") {
-        let decOpt = if gzip {
+        let decOpt = if isCompressed {
             decodeChunked(bodyRaw, wireLimit, compressed[..])
         } else {
             decodeChunked(bodyRaw, limit, body_out)
@@ -626,6 +661,8 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
         }
         * body_len = if gzip {
             inflate(compressed[..decOpt.val], body_out[..limit])?
+        } else if deflate {
+            inflateDeflate(compressed[..decOpt.val], body_out[..limit])?
         } else {
             decOpt.val
         }
@@ -645,6 +682,10 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
             *body_len = inflate(bodyRaw[..need], body_out[..limit])?
             return status
         }
+        if deflate {
+            *body_len = inflateDeflate(bodyRaw[..need], body_out[..limit])?
+            return status
+        }
         let _end = text.Put(body_out, 0, bodyRaw[0..need])
         * body_len = need
         return status
@@ -654,6 +695,10 @@ func DecodeResponse(url: []u8, raw: []u8, sawEof: bool, max_body: usize, mut bod
     }
     if gzip {
         *body_len = inflate(bodyRaw, body_out[..limit])?
+        return status
+    }
+    if deflate {
+        *body_len = inflateDeflate(bodyRaw, body_out[..limit])?
         return status
     }
     let _end = text.Put(body_out, 0, bodyRaw)

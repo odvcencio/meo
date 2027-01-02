@@ -137,3 +137,19 @@ test "SVG decoder renders rect, circle, ellipse, line, polyline and polygon" {
     assert(doc.rgba[elPx + 2] > 200 && doc.rgba[elPx + 3] > 200)
     assert(doc.rgba[linePx] > 200 && doc.rgba[linePx + 1] > 200 && doc.rgba[linePx + 3] > 200)
 }
+
+test "SVG decoder handles defs, use href and chained translate scale transforms" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<img id='a'>")
+    let svg = b"<svg width='60' height='60' viewBox='0 0 60 60'><defs><rect id='dot' x='0' y='0' width='6' height='6' fill='#00ff00'/></defs><use href='#dot' x='12' y='8'/><g transform='translate(20, 20) scale(2)'><rect x='0' y='0' width='8' height='8' fill='#ff0000'/></g></svg>"
+    assert(DecodeSvg(&mut doc, 1, svg))
+    // Origin (2,2) must stay transparent (defs skipped).
+    let origPx = (2 * 60 + 2) * 4
+    assert(doc.rgba[origPx + 3] == 0)
+    // <use href='#dot' x='12' y='8'> paints green at (15,11).
+    let usePx = (11 * 60 + 15) * 4
+    assert(doc.rgba[usePx + 1] > 200 && doc.rgba[usePx + 3] > 200)
+    // translate(20,20) scale(2) maps 8x8 rect to [20..36, 20..36] red.
+    let scPx = (32 * 60 + 32) * 4
+    assert(doc.rgba[scPx] > 200 && doc.rgba[scPx + 3] > 200)
+}

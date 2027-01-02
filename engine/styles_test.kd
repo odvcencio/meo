@@ -348,3 +348,19 @@ test "CSS visibility hidden, border-bottom edge, and text-transform uppercase wo
     }
     assert(!sawRed && !sawSecret && sawHello && sawEdge)
 }
+
+test "CSS calc, min, max, clamp, row-gap and column-gap resolve accurately" {
+    assert(cssLength(b"calc(10px + 2rem)", 16) == 42)
+    assert(cssLength(b"calc((20px + 10px) * 2 - 5px)", 16) == 55)
+    assert(cssLength(b"min(120px, 3rem)", 16) == 48)
+    assert(cssLength(b"max(12px, 2em)", 16) == 32)
+    assert(cssLength(b"clamp(10px, 5rem, 60px)", 16) == 60)
+    assert(cssLength(b"clamp(20px, 8px, 60px)", 16) == 20)
+    assert(cssLength(b"calc(10px / 0)", 16) == -1)
+    var doc: Document
+    ParseHtml(&mut doc, b"<style>#g { display:grid; grid-template-columns:1fr 1fr; row-gap:12px; column-gap:24px; padding:calc(4px + 1rem); }</style><div id='g'><p>A</p><p>B</p></div>")
+    ApplyStylesAt(&mut doc, 640)
+    let g = FindById(&doc, b"g") as usize
+    assert(doc.nodes[g].gap == 12 && doc.nodes[g].pad == 20)
+    assert(doc.nodes[g].gridKey > 0 && doc.grids[doc.nodes[g].gridKey as usize - 1].columnGap == 24)
+}

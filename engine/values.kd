@@ -40,8 +40,273 @@ func numeric(s: []u8, pos: &mut usize) -> i32 {
     }
 }
 
-func cssLength(raw: []u8, em: i32) -> i32 {
+func parseMathScalar(s: []u8, pos: &mut usize) -> f64 {
+    var sign = 1.0
+    if *pos < s.len && s[*pos] == 45u8 {
+        sign = -1.0
+        *pos += 1
+    } else if *pos < s.len && s[*pos] == 43u8 {
+        *pos += 1
+    }
+    var val = 0.0
+    var got = false
+    while *pos < s.len && s[*pos] >= 48u8 && s[*pos] <= 57u8 {
+        val = val * 10.0 + ((s[*pos] - 48u8) as f64)
+        got = true
+        *pos += 1
+    }
+    if *pos < s.len && s[*pos] == 46u8 {
+        *pos += 1
+        var scale = 0.1
+        while *pos < s.len && s[*pos] >= 48u8 && s[*pos] <= 57u8 {
+            val += ((s[*pos] - 48u8) as f64) * scale
+            scale *= 0.1
+            got = true
+            *pos += 1
+        }
+    }
+    if !got {
+        return 0.0
+    }
+    return sign * val
+}
+
+func skipMathWs(s: []u8, pos: &mut usize) {
+    while *pos < s.len && isWs(s[*pos]) {
+        *pos += 1
+    }
+}
+
+func evalCalcPrimary(s: []u8, pos: &mut usize, em: i32, depth: usize, ok: &mut bool, isLen: &mut bool) -> f64 {
+    skipMathWs(s, pos)
+    if *pos >= s.len || depth > 6 {
+        *ok = false
+        return 0.0
+    }
+    if s[*pos] == 40u8 {
+        *pos += 1
+        let v = evalCalcExpr(s, pos, em, depth + 1, ok, isLen)
+        skipMathWs(s, pos)
+        if *pos >= s.len || s[*pos] != 41u8 {
+            *ok = false
+            return 0.0
+        }
+        *pos += 1
+        return v
+    }
+    if s[*pos] == 99u8 || s[*pos] == 67u8 || s[*pos] == 109u8 || s[*pos] == 77u8 {
+        var nameEnd = *pos
+        while nameEnd < s.len && s[nameEnd] != 40u8 && !isWs(s[nameEnd]) {
+            nameEnd += 1
+        }
+        if nameEnd < s.len && s[nameEnd] == 40u8 {
+            var pDepth = 1i32
+            var end = nameEnd + 1
+            while end < s.len && pDepth > 0 {
+                if s[end] == 40u8 {
+                    pDepth += 1
+                } else if s[end] == 41u8 {
+                    pDepth -= 1
+                }
+                end += 1
+            }
+            if pDepth == 0 {
+                let inner = evalCssMath(s[*pos..end], em, depth + 1)
+                if inner < 0 {
+                    *ok = false
+                    return 0.0
+                }
+                *pos = end
+                *isLen = true
+                return inner as f64
+            }
+        }
+    }
+    let start = *pos
+    var numVal = parseMathScalar(s, pos)
+    if *pos == start {
+        *ok = false
+        return 0.0
+    }
+    let uStart = *pos
+    while *pos < s.len && ((s[*pos] >= 65u8 && s[*pos] <= 90u8) || (s[*pos] >= 97u8 && s[*pos] <= 122u8)) {
+        *pos += 1
+    }
+    let unit = s[uStart..*pos]
+    if unit.len == 0 {
+        *isLen = false
+        return numVal
+    }
+    *isLen = true
+    if protocol.eqAsciiCI(unit, b"px") {
+        return numVal
+    }
+    if protocol.eqAsciiCI(unit, b"pt") {
+        return numVal * 4.0 / 3.0
+    }
+    if protocol.eqAsciiCI(unit, b"rem") {
+        return numVal * 16.0
+    }
+    if protocol.eqAsciiCI(unit, b"em") {
+        return numVal * (em as f64)
+    }
+    if protocol.eqAsciiCI(unit, b"ex") {
+        return numVal * (em as f64) * 0.5
+    }
+    *ok = false
+    return 0.0
+}
+
+func evalCalcTerm(s: []u8, pos: &mut usize, em: i32, depth: usize, ok: &mut bool, isLen: &mut bool) -> f64 {
+    var left = evalCalcPrimary(s, pos, em, depth, ok, isLen)
+    while *ok {
+        skipMathWs(s, pos)
+        if *pos >= s.len || (s[*pos] != 42u8 && s[*pos] != 47u8) {
+            break
+        }
+        let op = s[*pos]
+        *pos += 1
+        var rightLen = false
+        let right = evalCalcPrimary(s, pos, em, depth, ok, &mut rightLen)
+        if !*ok {
+            return 0.0
+        }
+        if op == 42u8 {
+            if *isLen && rightLen {
+                *ok = false
+                return 0.0
+            }
+            left *= right
+            *isLen = *isLen || rightLen
+        } else {
+            if rightLen || right == 0.0 {
+                *ok = false
+                return 0.0
+            }
+            left /= right
+        }
+    }
+    return left
+}
+
+func evalCalcExpr(s: []u8, pos: &mut usize, em: i32, depth: usize, ok: &mut bool, isLen: &mut bool) -> f64 {
+    var left = evalCalcTerm(s, pos, em, depth, ok, isLen)
+    while *ok {
+        skipMathWs(s, pos)
+        if *pos >= s.len || (s[*pos] != 43u8 && s[*pos] != 45u8) {
+            break
+        }
+        let op = s[*pos]
+        *pos += 1
+        var rightLen = false
+        let right = evalCalcTerm(s, pos, em, depth, ok, &mut rightLen)
+        if !*ok {
+            return 0.0
+        }
+        if op == 43u8 {
+            left += right
+        } else {
+            left -= right
+        }
+        *isLen = *isLen || rightLen
+    }
+    return left
+}
+
+func clampCssPx(v: f64) -> i32 {
+    if v <= 0.0 {
+        return 0
+    }
+    if v >= 8192.0 {
+        return 8192
+    }
+    return (v + 0.5) as i32
+}
+
+func evalCssMath(raw: []u8, em: i32, depth: usize) -> i32 {
+    if depth > 6 {
+        return -1
+    }
     let s = text.TrimAscii(raw)
+    if s.len < 6 || s[s.len - 1] != 41u8 {
+        return -1
+    }
+    if s.len > 6 && protocol.eqAsciiCI(s[0..5], b"calc(") {
+        let inner = s[5..s.len - 1]
+        var pos: usize
+        var ok = true
+        var isLen = false
+        let v = evalCalcExpr(inner, &mut pos, em, depth + 1, &mut ok, &mut isLen)
+        skipMathWs(inner, &mut pos)
+        if !ok || pos != inner.len {
+            return -1
+        }
+        return clampCssPx(v)
+    }
+    let isMin = s.len > 5 && protocol.eqAsciiCI(s[0..4], b"min(")
+    let isMax = s.len > 5 && protocol.eqAsciiCI(s[0..4], b"max(")
+    let isClamp = s.len > 7 && protocol.eqAsciiCI(s[0..6], b"clamp(")
+    if !isMin && !isMax && !isClamp {
+        return -1
+    }
+    let openAt = if isClamp {
+        6usize
+    } else {
+        4usize
+    }
+    let inner = s[openAt..s.len - 1]
+    var pos: usize
+    var vals: [8]i32
+    var count: usize
+    while pos < inner.len && count < 8 {
+        let part = splitTopLevelComma(inner, &mut pos)
+        if part.len == 0 {
+            return -1
+        }
+        let v = cssLengthAt(part, em, depth + 1)
+        if v < 0 {
+            return -1
+        }
+        vals[count] = v
+        count += 1
+    }
+    if count == 0 {
+        return -1
+    }
+    if isClamp {
+        if count != 3 {
+            return -1
+        }
+        var mid = vals[1]
+        if mid > vals[2] {
+            mid = vals[2]
+        }
+        if mid < vals[0] {
+            mid = vals[0]
+        }
+        return mid
+    }
+    var best = vals[0]
+    for i in 1..count {
+        if (isMin && vals[i] < best) || (isMax && vals[i] > best) {
+            best = vals[i]
+        }
+    }
+    return best
+}
+
+func cssLength(raw: []u8, em: i32) -> i32 {
+    return cssLengthAt(raw, em, 0)
+}
+
+func cssLengthAt(raw: []u8, em: i32, depth: usize) -> i32 {
+    let s = text.TrimAscii(raw)
+    if s.len >= 6 && s[s.len - 1] == 41u8 {
+        let m = evalCssMath(s, em, depth)
+        if m >= 0 {
+            return m
+        }
+    }
     var i: usize
     let n = numeric(s, &mut i)
     if n < 0 {
@@ -117,7 +382,13 @@ func spacing(node: &mut DomNode, prop: []u8, val: []u8, em: i32) {
     var pos: usize
     while pos < val.len && count < 4 {
         let start = pos
-        while pos < val.len && !isWs(val[pos]) {
+        var pDepth: i32
+        while pos < val.len && (pDepth > 0 || !isWs(val[pos])) {
+            if val[pos] == 40u8 {
+                pDepth += 1
+            } else if val[pos] == 41u8 && pDepth > 0 {
+                pDepth -= 1
+            }
             pos += 1
         }
         let token = val[start..pos]

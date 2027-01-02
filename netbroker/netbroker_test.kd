@@ -204,4 +204,40 @@ test "IsCacheableResponse enforces static GET, no auth, no Set-Cookie and Cache-
     assert(str.contains(req[0..ka].as_str(), "Connection: keep-alive\r\n"))
     let cl = protocol.buildRequestWithAuth(url, &parts, protocol.STYLE, b"", false, b"", b"", false, req[..])
     assert(str.contains(req[0..cl].as_str(), "Connection: close\r\n"))
+    assert(str.contains(req[0..cl].as_str(), "Accept-Encoding: gzip, deflate\r\n"))
+}
+
+test "DecodeResponse handles zlib-wrapped deflate with Adler-32 check and raw deflate" {
+    // Stored RFC 1951 block for "hello deflate!" (14 bytes):
+    // 0x01 (final stored), 0x0e 0x00 (len=14), 0xf1 0xff (~len), payload.
+    let rawDeflate = b"\x01\x0e\x00\xf1\xffhello deflate!"
+    let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: deflate\r\nContent-Length: 19\r\n\r\n"
+    var frame: [256]u8
+    var fp = text.Put(frame[..], 0, hdr)
+    fp = text.Put(frame[..], fp, rawDeflate)
+    var out: [256]u8
+    var next: [64]u8
+    var nLen: usize
+    var bLen: usize
+    let r1 = DecodeResponse(b"", frame[0..fp], true, out.len, out[..], next[..], &mut nLen, &mut bLen)
+    assert(r1.err == 0 && r1.val == 200 && text.Equal(out[0..bLen], b"hello deflate!"))
+    // Wrap in RFC 1950 zlib header (0x78 0x9c) + big-endian Adler-32 trailer.
+    let chk = adler32(b"hello deflate!")
+    let zhdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: deflate\r\nContent-Length: 25\r\n\r\n"
+    fp = text.Put(frame[..], 0, zhdr)
+    frame[fp] = 0x78u8
+    frame[fp + 1] = 0x9cu8
+    fp += 2
+    fp = text.Put(frame[..], fp, rawDeflate)
+    frame[fp] = ((chk >> 24u32) & 255u32) as u8
+    frame[fp + 1] = ((chk >> 16u32) & 255u32) as u8
+    frame[fp + 2] = ((chk >> 8u32) & 255u32) as u8
+    frame[fp + 3] = (chk & 255u32) as u8
+    fp += 4
+    let r2 = DecodeResponse(b"", frame[0..fp], true, out.len, out[..], next[..], &mut nLen, &mut bLen)
+    assert(r2.err == 0 && r2.val == 200 && text.Equal(out[0..bLen], b"hello deflate!"))
+    // Corrupt Adler-32 trailer must fail closed.
+    frame[fp - 1] ^= 1u8
+    let r3 = DecodeResponse(b"", frame[0..fp], true, out.len, out[..], next[..], &mut nLen, &mut bLen)
+    assert(r3.err != 0)
 }

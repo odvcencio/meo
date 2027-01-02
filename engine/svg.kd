@@ -258,14 +258,82 @@ func buildBasicShapePath(doc: &Document, idx: i32, tag: []u8, mut out: []mut u8,
     return 0
 }
 
-func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize) -> bool {
+func applySvgTransforms(r: &mut PathRaster, transform: []u8) -> bool {
+    var pos: usize
+    while pos < transform.len {
+        while pos < transform.len && (transform[pos] == 32u8 || transform[pos] == 9u8 || transform[pos] == 10u8 || transform[pos] == 13u8 || transform[pos] == 44u8) {
+            pos += 1
+        }
+        if pos >= transform.len {
+            break
+        }
+        let rest = transform[pos..]
+        if rest.as_str().starts_with("matrix(") {
+            // Axis-aligned matrix(a,0,0,d,e,f), including reflected axes.
+            pos += 7usize
+            var matrix: [6]f64
+            for i in 0..6 {
+                let value = coordinate(transform, &mut pos)
+                if value.is_none() {
+                    return false
+                }
+                matrix[i] = value.val
+            }
+            guard pos < transform.len && transform[pos] == 41u8 && matrix[1] == 0.0 && matrix[2] == 0.0 && matrix[0] != 0.0 && matrix[3] != 0.0 else {
+                return false
+            }
+            pos += 1
+            r.left = (r.left - matrix[4]) / matrix[0]
+            r.top = (r.top - matrix[5]) / matrix[3]
+            r.sx *= matrix[0]
+            r.sy *= matrix[3]
+        } else if rest.as_str().starts_with("translate(") {
+            pos += 10usize
+            let x = coordinate(transform, &mut pos)
+            let y = coordinate(transform, &mut pos) ?? 0.0
+            if x.is_none() || pos >= transform.len || transform[pos] != 41u8 {
+                return false
+            }
+            pos += 1
+            r.left -= x.val
+            r.top -= y
+        } else if rest.as_str().starts_with("scale(") {
+            pos += 6usize
+            let sx = coordinate(transform, &mut pos)
+            if sx.is_none() || sx.val == 0.0 {
+                return false
+            }
+            let sy = coordinate(transform, &mut pos) ?? sx.val
+            if sy == 0.0 || pos >= transform.len || transform[pos] != 41u8 {
+                return false
+            }
+            pos += 1
+            r.left /= sx.val
+            r.top /= sy
+            r.sx *= sx.val
+            r.sy *= sy
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize, depth: usize) -> bool {
+    if depth > 8 {
+        return true
+    }
     let node = &vectorDoc.nodes[idx as usize]
     if node.display == DISP_NONE || node.kind != NODE_ELEM {
         return true
     }
     let tag = NodeTag(&vectorDoc, idx)
+    if text.Equal(tag, b"defs") {
+        return true
+    }
+    let isUse = text.Equal(tag, b"use")
     let isBasic = text.Equal(tag, b"rect") || text.Equal(tag, b"circle") || text.Equal(tag, b"ellipse") || text.Equal(tag, b"line") || text.Equal(tag, b"polyline") || text.Equal(tag, b"polygon")
-    if !text.Equal(tag, b"svg") && !text.Equal(tag, b"g") && !text.Equal(tag, b"path") && !isBasic {
+    if !text.Equal(tag, b"svg") && !text.Equal(tag, b"g") && !text.Equal(tag, b"path") && !isBasic && !isUse {
         return true
     }
     let oldLeft = r.left
@@ -273,42 +341,36 @@ func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize)
     let oldSx = r.sx
     let oldSy = r.sy
     let transform = GetAttr(&vectorDoc, idx, b"transform") ?? b""
-    if transform.as_str().starts_with("matrix(") {
-        // Axis-aligned matrix(a,0,0,d,e,f), including reflected axes.
-        var pos = 7usize
-        var matrix: [6]f64
-        for i in 0..6 {
-            let value = coordinate(transform, &mut pos)
-            if value.is_none() {
-                return false
-            }
-            matrix[i] = value.val
-        }
-        guard pos + 1 == transform.len && transform[pos] == 41 && matrix[1] == 0.0 && matrix[2] == 0.0 && matrix[0] != 0.0 && matrix[3] != 0.0 else {
-            return false
-        }
-        r.left = (r.left - matrix[4]) / matrix[0]
-        r.top = (r.top - matrix[5]) / matrix[3]
-        r.sx *= matrix[0]
-        r.sy *= matrix[3]
-    } else if transform.len > 0 {
-        if !transform.as_str().starts_with("translate(") {
-            return false
-        }
-        var pos = 10usize
-        let x = coordinate(transform, &mut pos)
-        let y = coordinate(transform, &mut pos) ?? 0.0
-        if x.is_none() || pos + 1 != transform.len || transform[pos] != 41 {
-            return false
-        }
-        r.left -= x.val
-        r.top -= y
+    if transform.len > 0 && !applySvgTransforms(r, transform) {
+        r.sx = oldSx
+        r.sy = oldSy
+        r.left = oldLeft
+        r.top = oldTop
+        return false
     }
     let rule = GetAttr(&vectorDoc, idx, b"fill-rule")
     let evenOdd = if rule.is_some() {
         text.Equal(rule.val, b"evenodd")
     } else {
         parity
+    }
+    if isUse {
+        let href = GetAttr(&vectorDoc, idx, b"href") ?? GetAttr(&vectorDoc, idx, b"xlink:href") ?? b""
+        if href.len > 1 && href[0] == 35u8 {
+            let target = FindById(&vectorDoc, href[1..])
+            if target > 0 {
+                let ux = attrF64(&vectorDoc, idx, b"x", 0.0)
+                let uy = attrF64(&vectorDoc, idx, b"y", 0.0)
+                r.left -= ux
+                r.top -= uy
+                let _ok = vectorShapes(r, target, evenOdd, drawn, depth + 1)
+            }
+        }
+        r.sx = oldSx
+        r.sy = oldSy
+        r.left = oldLeft
+        r.top = oldTop
+        return true
     }
     if text.Equal(tag, b"path") || isBasic {
         var shapeBuf: [2048]u8
@@ -355,7 +417,7 @@ func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize)
     }
     var c = node.first_child
     while c >= 0 {
-        if !vectorShapes(r, c, evenOdd, drawn) {
+        if !vectorShapes(r, c, evenOdd, drawn, depth + 1) {
             return false
         }
         c = vectorDoc.nodes[c as usize].next_sibling
@@ -446,7 +508,7 @@ func DecodeSvg(doc: &mut Document, node: i32, data: []u8) -> bool {
     vectorDoc.nodes[0].fg = 0
     ApplyStylesAt(&mut vectorDoc, w)
     var drawn: usize
-    guard vectorShapes(&mut raster, root, false, &mut drawn) && drawn > 0 else {
+    guard vectorShapes(&mut raster, root, false, &mut drawn, 0) && drawn > 0 else {
         return false
     }
     reduceVector(width, height)

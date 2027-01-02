@@ -23,6 +23,9 @@ struct CacheEntry {
     off: usize,
     len: usize,
     stored_ns: u64,
+    etag: [128]u8,
+    etag_len: usize,
+    must_revalidate: bool,
 }
 
 var cacheEntries: [32]CacheEntry
@@ -30,6 +33,18 @@ var cacheEntries: [32]CacheEntry
 var cacheArena: [4194304]u8
 
 var cacheUsed: usize
+
+var lastFetchEtag: [128]u8
+
+var lastFetchEtagLen: usize
+
+var lastFetchMustReval: bool
+
+var lastFetchStatus: u16
+
+var pendingIfNoneMatch: [128]u8
+
+var pendingIfNoneMatchLen: usize
 
 func cacheEligible(kind: u8) -> bool {
     return kind == protocol.STYLE || kind == protocol.IMAGE || kind == protocol.SCRIPT || kind == protocol.CORS_STYLE || kind == protocol.CORS_IMAGE || kind == protocol.CORS_SCRIPT
@@ -40,6 +55,12 @@ func cacheOriginKey(page: []u8, mut out: []mut u8) -> usize {
 }
 
 func cacheLookup(page: []u8, kind: u8, url: []u8, mut dst: []mut u8) -> ?usize uses /clock:ro, /proc:exec {
+    var stale: i32 = -1i32
+    return cacheLookupEx(page, kind, url, dst, &mut stale)
+}
+
+func cacheLookupEx(page: []u8, kind: u8, url: []u8, mut dst: []mut u8, revalSlot: &mut i32) -> ?usize uses /clock:ro, /proc:exec {
+    *revalSlot = -1i32
     if !cacheEligible(kind) || desk.tabs[desk.active].offline || publicSize != 0 || url.len == 0 || url.len > 512 {
         return none
     }
@@ -57,11 +78,16 @@ func cacheLookup(page: []u8, kind: u8, url: []u8, mut dst: []mut u8) -> ?usize u
         if !e.used || e.kind != kind || e.origin_len != oLen || e.url_len != url.len {
             continue
         }
-        if now >= e.stored_ns && now - e.stored_ns > CACHE_TTL_NS {
-            e.used = false
-            continue
-        }
+        let expired = now >= e.stored_ns && now - e.stored_ns > CACHE_TTL_NS
         if text.Equal(e.origin[0..e.origin_len], orig[0..oLen]) && text.Equal(e.url[0..e.url_len], url) {
+            if e.must_revalidate || expired {
+                if e.etag_len > 0 && e.len <= dst.len && e.off + e.len <= cacheArena.len {
+                    *revalSlot = i as i32
+                } else {
+                    e.used = false
+                }
+                return none
+            }
             if e.len > dst.len || e.off + e.len > cacheArena.len {
                 return none
             }
@@ -70,6 +96,23 @@ func cacheLookup(page: []u8, kind: u8, url: []u8, mut dst: []mut u8) -> ?usize u
         }
     }
     return none
+}
+
+func cacheRevalidateHit(slot: i32, mut dst: []mut u8) -> ?usize uses /clock:ro {
+    if slot < 0 || slot as usize >= CACHE_SLOTS {
+        return none
+    }
+    let e = &mut cacheEntries[slot as usize]
+    if !e.used || e.len > dst.len || e.off + e.len > cacheArena.len {
+        return none
+    }
+    e.stored_ns = clock.mono_ns()
+    if lastFetchEtagLen > 0 {
+        e.etag_len = text.Put(e.etag[..], 0, lastFetchEtag[0..lastFetchEtagLen])
+    }
+    e.must_revalidate = lastFetchMustReval
+    let _c = text.Put(dst, 0, cacheArena[e.off..e.off + e.len])
+    return some(e.len)
 }
 
 func cacheReset() {
@@ -124,4 +167,10 @@ func cacheStore(page: []u8, kind: u8, url: []u8, data: []u8) uses /clock:ro, /pr
     e.off = off
     e.len = data.len
     e.stored_ns = clock.mono_ns()
+    e.etag_len = if lastFetchEtagLen > 0 && lastFetchEtagLen <= e.etag.len {
+        text.Put(e.etag[..], 0, lastFetchEtag[0..lastFetchEtagLen])
+    } else {
+        0usize
+    }
+    e.must_revalidate = lastFetchMustReval
 }

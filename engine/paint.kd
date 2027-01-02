@@ -218,9 +218,33 @@ func paintWalk(doc: &Document, idx: i32, vw: i32, vh: i32, ps: &mut PaintState) 
 
 func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32, ps: &mut PaintState, parentAlpha: u8, parentBg: u32) {
     var nd = doc.nodes[idx as usize]
+    let savedScroll = ps.scroll
     nd.ly -= ps.scroll
     if nd.display == DISP_NONE {
         return
+    }
+    if nd.sticky && nd.position.top.specified && nd.parent > 0i32 {
+        let pinY = offsetPx(nd.position.top, vh)
+        let parNode = doc.nodes[nd.parent as usize]
+        let parentBot = parNode.ly - ps.scroll + parNode.lh
+        if nd.ly < pinY && parentBot > pinY {
+            var delta = pinY - nd.ly
+            let maxDelta = parentBot - nd.lh - nd.ly
+            if maxDelta < delta {
+                delta = if maxDelta > 0i32 {
+                    maxDelta
+                } else {
+                    0i32
+                }
+            }
+            if delta > 0i32 {
+                nd.ly += delta
+                ps.scroll -= delta
+            }
+        }
+    }
+    defer {
+        ps.scroll = savedScroll
     }
     let nodeAlpha: u32 = if nd.kind != NODE_ELEM || (nd.opacity == 0u8 && idx == 0) {
         255u32
@@ -281,9 +305,10 @@ func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0:
             }
         }
         let image = text.Equal(tag, b"img")
+        let isCanvas = text.Equal(tag, b"canvas")
         let inView = nd.lx < cx1 && nd.lx + nd.lw > cx0 && nd.ly < cy1 && nd.ly + nd.lh > cy0
         let backdrop = nd.imageKey > 0 && nd.imageKey == nd.backgroundKey && nd.lw > 0 && nd.lw <= 1024 && nd.lh > 0 && nd.lh <= 1024
-        if inView && (image || backdrop) {
+        if inView && (image || isCanvas || backdrop) {
             if !nd.visibilityHidden {
                 let size = ((nd.samples & 65535u32) * (nd.samples >> 16u32) * 4) as usize
                 let off = ps.pool_len
@@ -299,8 +324,41 @@ func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0:
                         emitText(ps, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, 1u8, false, false, nd.fg, fallback.val)
                     }
                 }
+                if isCanvas {
+                    let cSlot = findCanvasScene(doc, idx)
+                    if cSlot >= 0 {
+                        let sc = &doc.canvases[cSlot as usize]
+                        let sx = if sc.width > 0 {
+                            nd.lw as f64 / sc.width as f64
+                        } else {
+                            1.0
+                        }
+                        let sy = if sc.height > 0 {
+                            nd.lh as f64 / sc.height as f64
+                        } else {
+                            1.0
+                        }
+                        for li in 0..sc.label_count {
+                            let lb = &sc.labels[li]
+                            let lh = lineHeight(lb.scale)
+                            let lTxt = lb.text[0..lb.text_len]
+                            let tw = protocol.Measure(lTxt, lb.scale, lb.bold)
+                            var lx = nd.lx + (lb.x as f64 * sx) as i32
+                            if lb.align == 1u8 {
+                                lx -= tw / 2
+                            } else if lb.align == 2u8 {
+                                lx -= tw
+                            }
+                            let ly = nd.ly + (lb.y as f64 * sy) as i32 - lh / 2
+                            let availW = nd.lx + nd.lw - lx
+                            if availW > 0 {
+                                emitTextClipped(ps, cx0, cy0, cx1, cy1, lx, ly, availW, lh, lb.scale, lb.bold, false, blendColor(lb.color, localBg, effAlpha), lTxt)
+                            }
+                        }
+                    }
+                }
             }
-            if image {
+            if image || isCanvas {
                 return
             }
         }

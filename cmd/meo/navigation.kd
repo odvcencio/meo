@@ -188,14 +188,28 @@ func driveRequests(origin: &mut cell.CellHandle, base: []u8, broker: &mut cell.C
             } else {
                 budget
             }
-            let hit = cacheLookup(base, kind, url[..n], payload[..cap])
+            var revalSlot: i32 = -1i32
+            let hit = cacheLookupEx(base, kind, url[..n], payload[..cap], &mut revalSlot)
             if hit.is_some() {
                 size = hit.val
                 budget -= size
                 agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kind, url[..n], 200u16, size, true, true, false)
             } else {
+                pendingIfNoneMatchLen = 0
+                if revalSlot >= 0 {
+                    let e = &cacheEntries[revalSlot as usize]
+                    pendingIfNoneMatchLen = text.Put(pendingIfNoneMatch[..], 0, e.etag[0..e.etag_len])
+                }
                 let result = fetchViaNetBroker(broker, policy, url[..n], kind, b"", payload[..capacity], final[..], &mut len)
-                if result.is_some() && result.val.len <= budget && text.Equal(url[..n], final[..len]) {
+                pendingIfNoneMatchLen = 0
+                if result.is_some() && lastFetchStatus == 304u16 && revalSlot >= 0 {
+                    let rHit = cacheRevalidateHit(revalSlot, payload[..cap])
+                    if rHit.is_some() {
+                        size = rHit.val
+                        budget -= size
+                        agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, agent.NET_METHOD_GET, kind, url[..n], 304u16, size, true, true, false)
+                    }
+                } else if result.is_some() && result.val.len <= budget && text.Equal(url[..n], final[..len]) {
                     size = result.val.len
                     budget -= size
                     if (lastIpcFlags & 2u8) != 0u8 {
@@ -318,7 +332,18 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
             flags |= 128u8
         }
     }
-    let rp = fetchMessageAuth(policy, url, cert, form, vaultCookieScratch[0..cLen], vaultAuthScratch[0..aLen], hasAuth, req[..])
+    let sendInm = !hasAuth && pendingIfNoneMatchLen > 0 && protocol.IfNoneMatchAllowed(kind, false, false)
+    if sendInm {
+        flags |= 64u8
+    }
+    var rp = fetchMessageAuth(policy, url, cert, form, vaultCookieScratch[0..cLen], vaultAuthScratch[0..aLen], hasAuth, req[..])
+    if sendInm {
+        rp = protocol.PutField(req[..], 0, url)
+        rp = protocol.PutField(req[..], rp, cert)
+        rp = protocol.PutField(req[..], rp, form)
+        rp = protocol.PutField(req[..], rp, pendingIfNoneMatch[0..pendingIfNoneMatchLen])
+        rp = protocol.EncodeHosts(policy, req[..], rp)
+    }
     if lastFetchUsedVault {
         wipeBytes(vaultCookieScratch[..])
         wipeBytes(vaultAuthScratch[..])
@@ -353,8 +378,28 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     } else {
         0u16
     }
+    lastFetchStatus = replyStatus
+    lastFetchEtagLen = 0
+    lastFetchMustReval = (lastIpcFlags & 8u8) != 0u8
     vaultSetCookieLen = 0
-    let result = unpackFetchCookies(policy, respOpt.val, body_out, final_url_out, final_url_len, vaultSetCookieBuf[..], &mut vaultSetCookieLen)
+    var emptyCk: [0]u8
+    let result = if (lastIpcFlags & 1u8) != 0u8 {
+        unpackFetchCookies(policy, respOpt.val, body_out, final_url_out, final_url_len, vaultSetCookieBuf[..], &mut vaultSetCookieLen)
+    } else {
+        unpackFetchCookies(policy, respOpt.val, body_out, final_url_out, final_url_len, emptyCk[..], &mut vaultSetCookieLen)
+    }
+    if (lastIpcFlags & 4u8) != 0u8 {
+        var ep: usize = 2
+        let _u = protocol.ReadField(respOpt.val, ep, &mut ep)
+        let _b = protocol.ReadField(respOpt.val, ep, &mut ep)
+        if (lastIpcFlags & 1u8) != 0u8 {
+            let _ck = protocol.ReadField(respOpt.val, ep, &mut ep)
+        }
+        let etOpt = protocol.ReadField(respOpt.val, ep, &mut ep)
+        if etOpt.is_some() && etOpt.val.len <= lastFetchEtag.len {
+            lastFetchEtagLen = text.Put(lastFetchEtag[..], 0, etOpt.val)
+        }
+    }
     let auditUrl = if *final_url_len > 0 {
         final_url_out[0..* final_url_len].as_str().bytes()
     } else {
@@ -365,11 +410,13 @@ func fetchViaNetBroker(netCell: &mut cell.CellHandle, policy: &protocol.PolicyEn
     } else {
         agent.NET_METHOD_GET
     }
-    agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, auditMethod, kind, auditUrl, replyStatus, if result.is_some() {
-        result.val.len
-    } else {
-        0usize
-    }, result.is_some(), false, lastFetchUsedVault)
+    if replyStatus != 304u16 {
+        agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, auditMethod, kind, auditUrl, replyStatus, if result.is_some() {
+            result.val.len
+        } else {
+            0usize
+        }, result.is_some(), false, lastFetchUsedVault)
+    }
     if vaultEnabled && !anonymous && vaultSetCookieLen > 0 {
         let cookieUrl = if *final_url_len > 0 {
             final_url_out[0..* final_url_len].as_str().bytes()

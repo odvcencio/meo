@@ -368,7 +368,8 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
     if text.Equal(tag, b"table") {
         columns(doc, idx, innerW)
     }
-    if text.Equal(tag, b"img") {
+    if text.Equal(tag, b"img") || text.Equal(tag, b"canvas") {
+        let isCanvas = text.Equal(tag, b"canvas")
         var w = if requested > 0 {
             requested
         } else {
@@ -378,6 +379,14 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
             nd.req_h
         } else {
             svgLength(doc, idx, b"height")
+        }
+        if isCanvas {
+            if w <= 0 {
+                w = 300
+            }
+            if h <= 0 {
+                h = 150
+            }
         }
         if w <= 0 {
             w = if nd.imageWidth > 0 {
@@ -473,7 +482,40 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
             }
             c0 = doc.nodes[c0 as usize].next_sibling
         }
-        if childCount > 0i32 {
+        if nd.flexWrap {
+            let gap = nd.gap
+            var cx = innerX
+            var cy = innerY
+            var rowH: i32
+            var c = nd.first_child
+            while c >= 0i32 {
+                let item = &doc.nodes[c as usize]
+                if item.display != DISP_NONE && !item.position.absolute {
+                    var w = resolveWidth(item.req_w, innerW)
+                    if w <= 0 {
+                        w = inlineWidth(doc, c)
+                    }
+                    if w <= 0 {
+                        w = innerW / 2
+                    }
+                    if w > innerW {
+                        w = innerW
+                    }
+                    if cx > innerX && cx + w > innerX + innerW {
+                        cy += rowH + gap
+                        cx = innerX
+                        rowH = 0i32
+                    }
+                    let ch = layoutNode(doc, c, cx, cy, w)
+                    if ch > rowH {
+                        rowH = ch
+                    }
+                    cx += w + gap
+                }
+                c = doc.nodes[c as usize].next_sibling
+            }
+            usedH = cy + rowH - innerY
+        } else if childCount > 0i32 {
             let gap = nd.gap
             let space = innerW - gap * (childCount - 1i32)
             let cellW = space / childCount
@@ -629,6 +671,12 @@ func layoutNode(doc: &mut Document, idx: i32, x: i32, y: i32, avail_w: i32) -> i
         usedH = lineHeight(nd.font_scale)
     }
     var boxH = usedH + nd.padTop + nd.padBottom
+    if nd.req_h == 0 && nd.aspectNum > 0u16 && nd.aspectDen > 0u16 && boxW > 0 {
+        let arH = ((boxW as i64) * (nd.aspectDen as i64) / (nd.aspectNum as i64)) as i32
+        if arH > boxH && arH <= 4096 {
+            boxH = arH
+        }
+    }
     if nd.req_h > 0 && (nd.overflowHidden || nd.req_h > boxH) {
         boxH = nd.req_h
     }

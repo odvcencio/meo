@@ -1,0 +1,52 @@
+pkg meo.engine
+
+import std.json
+
+test "2D canvas draws rects, arcs, labels, exports PNG data URL and semantic scene graph" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<html><body><canvas id='chart' width='120' height='80'></canvas></body></html>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const c=document.getElementById('chart');const ctx=c.getContext('2d');ctx.fillStyle='#ff0000';ctx.fillRect(10,10,40,30);ctx.beginPath();ctx.arc(80,40,15,0,6.2831853,false);ctx.fillStyle='#00ff00';ctx.fill();ctx.fillStyle='#0000ff';ctx.font='bold 16px sans-serif';ctx.fillText('Q4: 128',12,68);console.log(c.toDataURL().slice(0,22),ctx.measureText('Q4').width>0);"))
+    let con = st.console_buf[0..st.console_len].as_str()
+    assert(str.contains(con, "data:image/png;base64,") && str.contains(con, "true"), "{}", con)
+    let cIdx = FindById(&doc, b"chart") as usize
+    assert(doc.nodes[cIdx].imageWidth == 120 && doc.nodes[cIdx].imageHeight == 80)
+    // Verify red fillRect center and green arc center wrote RGBA pixels in-place.
+    let base = doc.nodes[cIdx].imageOffset
+    let rectPx = base + (25 * 120 + 25) * 4
+    let arcPx = base + (40 * 120 + 80) * 4
+    assert(doc.rgba[rectPx] > 200 && doc.rgba[rectPx + 3] == 255)
+    assert(doc.rgba[arcPx + 1] > 200 && doc.rgba[arcPx + 3] > 200)
+    // Verify semantic scene graph JSON extraction.
+    ApplyStylesAt(&mut doc, 640)
+    let _h = Layout(&mut doc, 640)
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    var scene: [8192]u8
+    let sn = ExtractCanvasSceneJson(&doc, &ax, scene[..])
+    let s = scene[0..sn].as_str()
+    assert(json.ReadValue(scene[0..sn], 0).err == 0, "{}", s)
+    assert(str.contains(s, "\"id\":\"chart\"") && str.contains(s, "\"rects\":1") && str.contains(s, "\"arcs\":1") && str.contains(s, "\"texts\":1"), "{}", s)
+    assert(str.contains(s, "\"Q4: 128\"") && str.contains(s, "#ff0000") && str.contains(s, "#00ff00") && str.contains(s, "#0000ff"), "{}", s)
+}
+
+test "details/summary native toggle and dialog showModal/close work" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<html><body><details id='d'><summary id='s'>Info</summary><p id='p'>Secret detail</p></details><dialog id='dlg'><p>Modal</p></dialog></body></html>")
+    var st: ScriptState
+    InitScript(&mut st)
+    assert(runClassic(&mut st, &mut doc, b"const dlg=document.getElementById('dlg');console.log(dlg.open);dlg.showModal();console.log(dlg.open);dlg.close('ok');console.log(dlg.open,dlg.returnValue);"))
+    let con = st.console_buf[0..st.console_len].as_str()
+    assert(str.contains(con, "false") && str.contains(con, "true") && str.contains(con, "ok"), "{}", con)
+    ApplyStylesAt(&mut doc, 640)
+    let pIdx = FindById(&doc, b"p") as usize
+    assert(doc.nodes[pIdx].display == DISP_NONE)
+    let sumIdx = FindById(&doc, b"s")
+    assert(ToggleDetails(&mut st, &mut doc, sumIdx) > 0)
+    ApplyStylesAt(&mut doc, 640)
+    assert(doc.nodes[pIdx].display != DISP_NONE)
+    assert(ToggleDetails(&mut st, &mut doc, sumIdx) > 0)
+    ApplyStylesAt(&mut doc, 640)
+    assert(doc.nodes[pIdx].display == DISP_NONE)
+}

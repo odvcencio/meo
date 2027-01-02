@@ -18,6 +18,9 @@ struct FetchResponse {
     set_cookie_buf: [4096]u8,
     set_cookie_len: usize,
     cacheable: bool,
+    etag_buf: [128]u8,
+    etag_len: usize,
+    must_revalidate: bool,
 }
 
 func IsCacheableResponse(kind: u8, status: u16, headers: []u8, hasAuth: bool, hasSetCookie: bool) -> bool {
@@ -33,6 +36,26 @@ func IsCacheableResponse(kind: u8, status: u16, headers: []u8, hasAuth: bool, ha
         return false
     }
     return true
+}
+
+func ExtractETag(headers: []u8, mut out: []mut u8) -> usize {
+    let raw = ExtractHeader(headers, b"etag")
+    if raw.is_none() {
+        return 0
+    }
+    let et = text.TrimAscii(raw.val)
+    if et.len == 0 || et.len > 128 || et.len > out.len || !protocol.SafeHeaderValue(et) {
+        return 0
+    }
+    return text.Put(out, 0, et)
+}
+
+func ResponseMustRevalidate(headers: []u8) -> bool {
+    let cc = ExtractHeader(headers, b"cache-control") ?? b""
+    if cc.len == 0 {
+        return false
+    }
+    return headerContainsCI(cc, b"max-age=0") || headerContainsCI(cc, b"must-revalidate") || headerContainsCI(cc, b"no-cache")
 }
 
 struct ConnSlot {
@@ -272,27 +295,38 @@ func FetchHttpOnce(config: &Transport, local: bool, url: []u8, cert: []u8, max_b
 }
 
 func FetchHttpOnceWithCookies(config: &Transport, local: bool, url: []u8, cert: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize, mut cookies_out: []mut u8, cookie_count: &mut usize, cacheable_out: &mut bool) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+    var unusedEtag: [0]u8
+    var unusedEtagLen: usize
+    var unusedReval = false
+    return fetchHttpOnceEx(config, local, url, cert, max_body, body_out, next_url_out, next_url_len, body_len, cookies_out, cookie_count, cacheable_out, unusedEtag[..], &mut unusedEtagLen, &mut unusedReval)?
+}
+
+func fetchHttpOnceEx(config: &Transport, local: bool, url: []u8, cert: []u8, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize, mut cookies_out: []mut u8, cookie_count: &mut usize, cacheable_out: &mut bool, mut etag_out: []mut u8, etag_len: &mut usize, must_reval_out: &mut bool) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
     *cookie_count = 0
     *cacheable_out = false
+    *etag_len = 0
+    *must_reval_out = false
     if protocol.corsResource(config.resource) {
         var offset: usize
         guard !local && cert.len == 0 && protocol.corsFields(config.form, &mut offset).is_some() else {
             fail protocol.PolicyErr.OriginDenied
         }
         if protocol.needsPreflight(config.form[offset]) {
-            let _allowed = exchange(config, false, url, b"", true, max_body, body_out, next_url_out, next_url_len, body_len, cookies_out, cookie_count, cacheable_out)?
+            let _allowed = exchange(config, false, url, b"", true, max_body, body_out, next_url_out, next_url_len, body_len, cookies_out, cookie_count, cacheable_out, etag_out, etag_len, must_reval_out)?
         }
     }
-    return exchange(config, local, url, cert, false, max_body, body_out, next_url_out, next_url_len, body_len, cookies_out, cookie_count, cacheable_out)?
+    return exchange(config, local, url, cert, false, max_body, body_out, next_url_out, next_url_len, body_len, cookies_out, cookie_count, cacheable_out, etag_out, etag_len, must_reval_out)?
 }
 
 // The preflight opens its own anonymous connection. The actual response
 // must independently pass the same origin check, including on HTTP errors.
-func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize, mut cookies_out: []mut u8, cookie_count: &mut usize, cacheable_out: &mut bool) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
+func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight: bool, max_body: usize, mut body_out: []mut u8, mut next_url_out: []mut u8, next_url_len: &mut usize, body_len: &mut usize, mut cookies_out: []mut u8, cookie_count: &mut usize, cacheable_out: &mut bool, mut etag_out: []mut u8, etag_len: &mut usize, must_reval_out: &mut bool) -> u16 ! protocol.PolicyErr uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo {
     *next_url_len = 0
     *body_len = 0
     *cookie_count = 0
     *cacheable_out = false
+    *etag_len = 0
+    *must_reval_out = false
     var parts: protocol.UrlParts
     if !protocol.ParseUrl(url, &mut parts) {
         fail protocol.PolicyErr.BadUrl
@@ -309,7 +343,7 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
     let isPost = !preflight && (config.resource == protocol.KDB_POST || config.resource == protocol.PAGE_POST || config.resource == protocol.REVIEW_POST || (protocol.corsResource(config.resource) && config.form.len > 0))
     let keepAlive = cert.len == 0 && !preflight && !isPost && !protocol.ReviewedRequest(config.resource)
     var req: [8192 + protocol.REVIEW_FORM_BYTES]u8
-    let rp = protocol.buildRequestWithAuth(url, &parts, config.resource, config.form, preflight, config.cookie, config.auth, keepAlive, req[..])
+    let rp = protocol.buildRequestWithConditional(url, &parts, config.resource, config.form, preflight, config.cookie, config.auth, config.if_none_match, keepAlive, req[..])
     if rp == 0 {
         fail protocol.PolicyErr.BadUrl
     }
@@ -428,6 +462,9 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
                     if preflight {
                         break
                     }
+                    if code == 304u16 && config.if_none_match.len > 0 {
+                        break
+                    }
                     if code >= 300u16 && code < 400u16 && ExtractHeader(headers, b"location").is_some() {
                         break
                     }
@@ -468,7 +505,8 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
         }
         return 204u16
     }
-    guard accepts(config.resource, raw[..total]) else {
+    let isConditional304 = config.if_none_match.len > 0 && parseStatusCode(raw[..total]) == 304u16
+    guard isConditional304 || accepts(config.resource, raw[..total]) else {
         fail protocol.PolicyErr.BadUrl
     }
     if cookies_out.len > 0 && !protocol.corsResource(config.resource) && config.resource != protocol.ANONYMOUS_GET {
@@ -479,12 +517,28 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
     }
     *cacheable_out = false
     let hdrEndCache = text.Find(raw[..total], b"\r\n\r\n")
+    var respCode: u16
     if hdrEndCache.is_some() {
         let hdrs = raw[..hdrEndCache.val]
-        let code = parseStatusCode(hdrs)
-        *cacheable_out = IsCacheableResponse(config.resource, code, hdrs, cert.len > 0 || config.cookie.len > 0 || config.auth.len > 0, *cookie_count > 0)
+        respCode = parseStatusCode(hdrs)
+        let hasAuthHdr = cert.len > 0 || config.cookie.len > 0 || config.auth.len > 0
+        let cc = ExtractHeader(hdrs, b"cache-control") ?? b""
+        let noStoreOrPriv = cc.len > 0 && (headerContainsCI(cc, b"no-store") || headerContainsCI(cc, b"private"))
+        *cacheable_out = IsCacheableResponse(config.resource, respCode, hdrs, hasAuthHdr, *cookie_count > 0)
+        if !hasAuthHdr && *cookie_count == 0 && !noStoreOrPriv && (respCode == 200u16 || respCode == 304u16) {
+            let staticAsset = config.resource == protocol.STYLE || config.resource == protocol.IMAGE || config.resource == protocol.SCRIPT || config.resource == protocol.CORS_STYLE || config.resource == protocol.CORS_IMAGE || config.resource == protocol.CORS_SCRIPT
+            if staticAsset && etag_out.len > 0 {
+                *etag_len = ExtractETag(hdrs, etag_out)
+                if *etag_len > 0 {
+                    *must_reval_out = ResponseMustRevalidate(hdrs)
+                    if respCode == 200u16 {
+                        *cacheable_out = true
+                    }
+                }
+            }
+        }
     }
-    if keepAlive && !sawEof && expected > 0 && total == expected {
+    if keepAlive && !sawEof && (expected > 0 && total == expected || isConditional304) {
         let hdrEndOpt = text.Find(raw[..total], b"\r\n\r\n")
         if hdrEndOpt.is_some() {
             let connHdr = ExtractHeader(raw[..hdrEndOpt.val], b"connection") ?? b""
@@ -493,6 +547,10 @@ func exchange(config: &Transport, local: bool, url: []u8, cert: []u8, preflight:
                 keptInPool = true
             }
         }
+    }
+    if isConditional304 {
+        *body_len = 0
+        return 304u16
     }
     return DecodeResponse(url, raw[..total], sawEof, max_body, body_out, next_url_out, next_url_len, body_len)?
 }
@@ -714,6 +772,8 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
     resp.set_cookie_count = 0
     resp.set_cookie_len = 0
     resp.cacheable = false
+    resp.etag_len = 0
+    resp.must_revalidate = false
     var active = *config
     var cur: [2048]u8
     var curLen = text.Put(cur[..], 0, start_url)
@@ -727,7 +787,9 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
         var bodyLen: usize
         var cCount: usize
         var hopCacheable = false
-        let status = FetchHttpOnceWithCookies(&active, policy.allow_local, cur[0..curLen], cert, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen, resp.set_cookie_buf[..], &mut cCount, &mut hopCacheable)?
+        var hopReval = false
+        resp.etag_len = 0
+        let status = fetchHttpOnceEx(&active, policy.allow_local, cur[0..curLen], cert, policy.max_body_bytes, body_out, nextBuf[..], &mut nextLen, &mut bodyLen, resp.set_cookie_buf[..], &mut cCount, &mut hopCacheable, resp.etag_buf[..], &mut resp.etag_len, &mut hopReval)?
         resp.set_cookie_count = cCount
         if cCount > 0 {
             var cPos: usize
@@ -770,6 +832,7 @@ func Fetch(config: &Transport, policy: &protocol.PolicyEnvelope, start_url: []u8
         resp.final_url_len = text.Put(resp.final_url_buf[..], 0, cur[0..curLen])
         resp.body_len = bodyLen
         resp.cacheable = hopCacheable && hops == 0
+        resp.must_revalidate = hopReval
         return
     }
 }

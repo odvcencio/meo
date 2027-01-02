@@ -241,3 +241,13 @@ test "DecodeResponse handles zlib-wrapped deflate with Adler-32 check and raw de
     let r3 = DecodeResponse(b"", frame[0..fp], true, out.len, out[..], next[..], &mut nLen, &mut bLen)
     assert(r3.err != 0)
 }
+
+test "ETag extraction and must-revalidate detection respect security boundaries" {
+    var et: [128]u8
+    let el = ExtractETag(b"Content-Type: text/css\r\nETag: \"v1-abc\"\r\nCache-Control: max-age=0\r\n", et[..])
+    assert(el == 8 && text.Equal(et[0..el], b"\"v1-abc\""))
+    assert(ResponseMustRevalidate(b"Cache-Control: max-age=0\r\n"))
+    assert(ResponseMustRevalidate(b"Cache-Control: must-revalidate\r\n"))
+    assert(ResponseMustRevalidate(b"Cache-Control: no-cache\r\n"))
+    assert(!ResponseMustRevalidate(b"Cache-Control: max-age=3600\r\n"))
+}

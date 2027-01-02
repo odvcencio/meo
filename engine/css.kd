@@ -317,8 +317,34 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         }
     } else if protocol.eqAsciiCI(prop, b"position") {
         node.fixed = text.Equal(val, b"fixed")
+        node.sticky = protocol.eqAsciiCI(val, b"sticky")
         node.position.absolute = text.Equal(val, b"absolute")
-        node.position.container = node.position.absolute || node.fixed || text.Equal(val, b"relative") || text.Equal(val, b"sticky")
+        node.position.container = node.position.absolute || node.fixed || node.sticky || text.Equal(val, b"relative")
+    } else if protocol.eqAsciiCI(prop, b"flex-wrap") {
+        node.flexWrap = protocol.eqAsciiCI(val, b"wrap") || protocol.eqAsciiCI(val, b"wrap-reverse")
+    } else if protocol.eqAsciiCI(prop, b"flex-flow") {
+        node.flexWrap = text.Find(val, b"wrap").is_some() && text.Find(val, b"nowrap").is_none()
+        if text.Find(val, b"column").is_some() {
+            node.flex_row = false
+        } else if text.Find(val, b"row").is_some() {
+            node.flex_row = true
+        }
+    } else if protocol.eqAsciiCI(prop, b"aspect-ratio") {
+        let slash = text.FindByte(val, 47u8)
+        if slash.is_some() {
+            let num = parsePx(val[0..slash.val])
+            let den = parsePx(val[slash.val + 1..])
+            if num > 0 && den > 0 && num <= 4096 && den <= 4096 {
+                node.aspectNum = num as u16
+                node.aspectDen = den as u16
+            }
+        } else {
+            let num = parsePx(val)
+            if num > 0 && num <= 4096 {
+                node.aspectNum = num as u16
+                node.aspectDen = 1u16
+            }
+        }
     } else if protocol.eqAsciiCI(prop, b"direction") {
         node.rtl = protocol.eqAsciiCI(val, b"rtl")
     } else if protocol.eqAsciiCI(prop, b"white-space") {
@@ -819,6 +845,10 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         node.borderEdges = 0u8
         node.textTransform = parent.textTransform
         node.flex_row = true
+        node.flexWrap = false
+        node.sticky = false
+        node.aspectNum = 0u16
+        node.aspectDen = 0u16
         node.fg = parent.fg
         node.font_scale = parent.font_scale
         node.bold = parent.bold
@@ -840,6 +870,27 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
             node.req_w = widthRequest(GetAttr(doc, idx, b"width") ?? b"", 16)
             node.req_h = parsePx(GetAttr(doc, idx, b"height") ?? b"")
             node.centerBox = text.Equal(NodeTag(doc, node.parent), b"center")
+        } else if text.Equal(tag, b"canvas") {
+            let cw = parsePx(GetAttr(doc, idx, b"width") ?? b"")
+            let ch = parsePx(GetAttr(doc, idx, b"height") ?? b"")
+            node.req_w = if cw > 0 {
+                if cw > 512 {
+                    512
+                } else {
+                    cw
+                }
+            } else {
+                300
+            }
+            node.req_h = if ch > 0 {
+                if ch > 512 {
+                    512
+                } else {
+                    ch
+                }
+            } else {
+                150
+            }
         }
         let fill = GetAttr(doc, idx, b"fill")
         if fill.is_some() {
@@ -855,6 +906,20 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         cascade(doc, idx)
         if (text.Equal(tag, b"input") && protocol.eqAsciiCI(GetAttr(doc, idx, b"type") ?? b"", b"hidden")) || node.bindingHidden || text.Equal(tag, b"noscript") || (text.Equal(tag, b"dialog") && GetAttr(doc, idx, b"open").is_none()) || GetAttr(doc, idx, b"popover").is_some() {
             node.display = DISP_NONE
+        }
+        if node.parent > 0 && text.Equal(NodeTag(doc, node.parent), b"details") && GetAttr(doc, node.parent, b"open").is_none() {
+            var firstSum = -1i32
+            var dc = doc.nodes[node.parent as usize].first_child
+            while dc > 0 {
+                if doc.nodes[dc as usize].kind == NODE_ELEM && text.Equal(NodeTag(doc, dc), b"summary") {
+                    firstSum = dc
+                    break
+                }
+                dc = doc.nodes[dc as usize].next_sibling
+            }
+            if idx != firstSum {
+                node.display = DISP_NONE
+            }
         }
         // Clipped labels still contribute to a control's accessible name.
         // A separate display:none or hidden binding removes it entirely.

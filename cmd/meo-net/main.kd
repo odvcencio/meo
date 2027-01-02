@@ -99,7 +99,8 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             let form = protocol.ReadField(pay, next, &mut next)
             let hasAuth = (hdr.flags & 128u8) != 0u8
             let lowFlags = hdr.flags & 127u8
-            transport.resource = lowFlags >> 1u8
+            let hasInm = (lowFlags & 64u8) != 0u8
+            transport.resource = (lowFlags & 62u8) >> 1u8
             let maximum = if transport.resource == protocol.REVIEW_POST {
                 protocol.REVIEW_FORM_BYTES
             } else {
@@ -112,6 +113,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             transport.form = form.val
             transport.cookie = b""
             transport.auth = b""
+            transport.if_none_match = b""
             if hasAuth {
                 let ckOpt = protocol.ReadField(pay, next, &mut next)
                 let auOpt = protocol.ReadField(pay, next, &mut next)
@@ -121,6 +123,14 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
                 }
                 transport.cookie = ckOpt.val
                 transport.auth = auOpt.val
+            }
+            if hasInm {
+                let inmOpt = protocol.ReadField(pay, next, &mut next)
+                if inmOpt.is_none() || inmOpt.val.len > 128 {
+                    sendResp(protocol.OP_RESP_ERR, b"invalid etag field")
+                    continue
+                }
+                transport.if_none_match = inmOpt.val
             }
             if certOpt.is_none() || !protocol.DecodeHosts(&mut policy, pay[next..pay.len]) {
                 sendResp(protocol.OP_RESP_ERR, b"missing navigation policy")
@@ -168,9 +178,17 @@ func main() -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:w
             if resp.cacheable {
                 rFlags |= 2u8
             }
+            if resp.etag_len > 0 && tp + 4 + resp.etag_len <= tx.len {
+                tp = protocol.PutField(tx[..], tp, resp.etag_buf[0..resp.etag_len])
+                rFlags |= 4u8
+            }
+            if resp.must_revalidate {
+                rFlags |= 8u8
+            }
             sendRespFlags(protocol.OP_RESP_OK, rFlags, tx[0..tp])
             transport.cookie = b""
             transport.auth = b""
+            transport.if_none_match = b""
             continue
         }
         sendResp(protocol.OP_RESP_ERR, b"unknown op")

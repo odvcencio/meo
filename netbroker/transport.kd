@@ -15,6 +15,7 @@ struct Transport {
     form: []u8,
     cookie: []u8,
     auth: []u8,
+    if_none_match: []u8,
     roots: []u8,
     resolvers: []u8,
 }

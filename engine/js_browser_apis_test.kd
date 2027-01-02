@@ -400,3 +400,21 @@ test "performance.now, CustomEvent dispatch, structuredClone and safe FormData w
     let log = st.console_buf[..st.console_len].as_str()
     assert(log == "true hi false true 2 alice false false ok\n", "{}", log)
 }
+
+test "Headers class normalizes names, appends values and clones" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<html><body></body></html>")
+    let code = """
+    const h = new Headers({'Content-Type': 'text/plain'});
+    h.append('X-Tag', 'a');
+    h.append('x-tag', 'b');
+    const c = new Headers(h);
+    c.delete('content-type');
+    console.log(h.get('content-type'), h.get('X-TAG'), c.has('content-type'), c.get('x-tag'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "text/plain a, b false a, b\n", "{}", log)
+}

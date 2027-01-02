@@ -364,3 +364,29 @@ test "CSS calc, min, max, clamp, row-gap and column-gap resolve accurately" {
     assert(doc.nodes[g].gap == 12 && doc.nodes[g].pad == 20)
     assert(doc.nodes[g].gridKey > 0 && doc.grids[doc.nodes[g].gridKey as usize - 1].columnGap == 24)
 }
+
+test "CSS flex-wrap, position sticky and aspect-ratio layout and pin" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<html><body style='margin:0;padding:0'><div id='wrap' style='display:flex;flex-wrap:wrap;width:200px'><div id='a' style='width:120px;height:30px'></div><div id='b' style='width:120px;height:30px'></div></div><div id='ar' style='width:160px;aspect-ratio:16/9'></div><div id='box' style='height:400px'><div id='st' style='position:sticky;top:0px;height:40px;background:#123456'></div></div></body></html>")
+    ApplyStylesAt(&mut doc, 640)
+    let _h = Layout(&mut doc, 640)
+    let a = FindById(&doc, b"a") as usize
+    let b = FindById(&doc, b"b") as usize
+    let ar = FindById(&doc, b"ar") as usize
+    assert(doc.nodes[b].ly > doc.nodes[a].ly)
+    assert(doc.nodes[ar].lh == 90)
+    let stIdx = FindById(&doc, b"st") as usize
+    assert(doc.nodes[stIdx].sticky)
+    var ps: PaintState
+    ps.scroll = doc.nodes[stIdx].ly + 100
+    var dl: [65536]u8
+    let _dn = Paint(&doc, 640, 480, &mut ps, dl[..])
+    var pinned = false
+    for i in 0..ps.cmd_count {
+        let cmd = ps.cmds[i]
+        if cmd.kind == protocol.CMD_FILL_RECT && cmd.color == 0x123456u32 && cmd.y == 0 {
+            pinned = true
+        }
+    }
+    assert(pinned)
+}

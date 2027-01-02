@@ -29,6 +29,7 @@ const (
     Q_TOOLS: u64 = 20u64
     Q_DIFF: u64 = 21u64
     Q_STATUS: u64 = 22u64
+    Q_META: u64 = 23u64
     Q_TAB_BASE: u64 = 0x10000u64
     Q_TRIAL_BASE: u64 = 0x20000u64
 )
@@ -70,7 +71,7 @@ func DynamicFileQid(q: u64) -> u64 {
 }
 
 func Tab0FileCount() -> usize {
-    return 11
+    return 12
 }
 
 func Tab0FileName(idx: usize) -> []u8 {
@@ -85,7 +86,8 @@ func Tab0FileName(idx: usize) -> []u8 {
         7 => b"policy",
         8 => b"tables",
         9 => b"forms",
-        _ => b"tools",
+        10 => b"tools",
+        _ => b"meta",
     }
 }
 
@@ -101,12 +103,13 @@ func Tab0FileQid(idx: usize) -> u64 {
         7 => Q_POLICY,
         8 => Q_TABLES,
         9 => Q_FORMS,
-        _ => Q_TOOLS,
+        10 => Q_TOOLS,
+        _ => Q_META,
     }
 }
 
 func TrialFileCount() -> usize {
-    return 8
+    return 9
 }
 
 func TrialFileName(idx: usize) -> []u8 {
@@ -118,7 +121,8 @@ func TrialFileName(idx: usize) -> []u8 {
         4 => b"console",
         5 => b"tables",
         6 => b"diff",
-        _ => b"status",
+        7 => b"status",
+        _ => b"meta",
     }
 }
 
@@ -131,7 +135,8 @@ func TrialFileQid(idx: usize) -> u64 {
         4 => Q_CONSOLE,
         5 => Q_TABLES,
         6 => Q_DIFF,
-        _ => Q_STATUS,
+        7 => Q_STATUS,
+        _ => Q_META,
     }
 }
 

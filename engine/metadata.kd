@@ -1,0 +1,154 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.json
+    std.text
+)
+
+const MAX_META_PAIRS: usize = 32
+
+const MAX_JSONLD_BLOCKS: usize = 4
+
+const MAX_JSONLD_BYTES: usize = 16384
+
+func appendSanitizedMeta(raw: []u8, maxLen: usize, mut out: []mut u8, at: usize) -> usize {
+    var tmp: [1024]u8
+    var pos: usize
+    var used: usize
+    var limit: usize = 1024
+    if maxLen < limit {
+        limit = maxLen
+    }
+    while pos < raw.len && used < limit {
+        let cp = text.NextCodepoint(raw, pos)
+        if cp.err != 0 {
+            break
+        }
+        let v = cp.val.value
+        let span = cp.val.next - pos
+        pos = cp.val.next
+        if v < 32 || (v >= 127 && v <= 159) || v == 173 || v == 1564 || (v >= 8203 && v <= 8207) || (v >= 8232 && v <= 8238) || (v >= 8288 && v <= 8303) || v == 65279 {
+            continue
+        }
+        if used + span > limit {
+            break
+        }
+        used = text.Put(tmp[..], used, raw[pos - span..pos])
+    }
+    return protocol.AppendJsonEscaped(out, at, text.TrimAscii(tmp[0..used]))
+}
+
+func interestedMetaKey(key: []u8) -> bool {
+    if protocol.eqAsciiCI(key, b"description") || protocol.eqAsciiCI(key, b"author") || protocol.eqAsciiCI(key, b"robots") || protocol.eqAsciiCI(key, b"keywords") {
+        return true
+    }
+    if key.len > 3 && protocol.eqAsciiCI(key[0..3], b"og:") {
+        return true
+    }
+    if key.len > 8 && (protocol.eqAsciiCI(key[0..8], b"twitter:") || protocol.eqAsciiCI(key[0..8], b"article:")) {
+        return true
+    }
+    return false
+}
+
+func validJsonLd(raw: []u8) -> bool {
+    let s = text.TrimAscii(raw)
+    if s.len < 2 || (s[0] != 123u8 && s[0] != 91u8) {
+        return false
+    }
+    let v = json.ReadValue(s, 0)
+    return v.err == 0 && v.val.end == s.len
+}
+
+// ExtractMetadataJson collects bounded, sanitized document metadata and
+// validated application/ld+json blocks. Never touches private inputs or
+// script execution state.
+func ExtractMetadataJson(doc: &Document, mut out: []mut u8) -> usize {
+    var title: []u8 = b""
+    if doc.title_len > 0 && (doc.title_off + doc.title_len) as usize <= doc.pool.len {
+        title = doc.pool[doc.title_off as usize..(doc.title_off + doc.title_len) as usize]
+    }
+    var lang: []u8 = b""
+    var canonical: []u8 = b""
+    var desc: []u8 = b""
+    var metaKeys: [32][]u8
+    var metaVals: [32][]u8
+    var metaCount: usize
+    var ldBlocks: [4][]u8
+    var ldCount: usize
+    var ldBytes: usize
+    for i in 1..doc.node_count {
+        let nd = &doc.nodes[i]
+        if nd.kind != NODE_ELEM || nd.parent < 0 || nd.inertResource {
+            continue
+        }
+        let idx = i as i32
+        let tag = NodeTag(doc, idx)
+        if lang.len == 0 && text.Equal(tag, b"html") {
+            let l = GetAttr(doc, idx, b"lang")
+            if l.is_some() {
+                lang = l.val
+            }
+        } else if canonical.len == 0 && text.Equal(tag, b"link") && protocol.eqAsciiCI(GetAttr(doc, idx, b"rel") ?? b"", b"canonical") {
+            let h = GetAttr(doc, idx, b"href")
+            if h.is_some() {
+                canonical = h.val
+            }
+        } else if text.Equal(tag, b"meta") && metaCount < MAX_META_PAIRS {
+            let key = GetAttr(doc, idx, b"property") ?? GetAttr(doc, idx, b"name") ?? b""
+            let val = GetAttr(doc, idx, b"content") ?? b""
+            if key.len > 0 && val.len > 0 && interestedMetaKey(key) {
+                if desc.len == 0 && protocol.eqAsciiCI(key, b"description") {
+                    desc = val
+                }
+                metaKeys[metaCount] = key
+                metaVals[metaCount] = val
+                metaCount += 1
+            }
+        } else if text.Equal(tag, b"script") && ldCount < MAX_JSONLD_BLOCKS && protocol.eqAsciiCI(text.TrimAscii(GetAttr(doc, idx, b"type") ?? b""), b"application/ld+json") {
+            let first = nd.first_child
+            if first >= 0 && doc.nodes[first as usize].kind == NODE_TEXT {
+                let raw = text.TrimAscii(NodeText(doc, first))
+                if raw.len > 0 && raw.len <= MAX_JSONLD_BYTES - ldBytes && validJsonLd(raw) {
+                    ldBlocks[ldCount] = raw
+                    ldCount += 1
+                    ldBytes += raw.len
+                }
+            }
+        }
+    }
+    var p = text.Put(out, 0, b"{\"ok\":true,\"taint\":\"untrusted_web\",\"title\":\"")
+    p = appendSanitizedMeta(title, 256, out, p)
+    p = text.Put(out, p, b"\",\"lang\":\"")
+    p = appendSanitizedMeta(lang, 32, out, p)
+    p = text.Put(out, p, b"\",\"canonical\":\"")
+    p = appendSanitizedMeta(canonical, 512, out, p)
+    p = text.Put(out, p, b"\",\"description\":\"")
+    p = appendSanitizedMeta(desc, 512, out, p)
+    p = text.Put(out, p, b"\",\"meta\":[")
+    for i in 0..metaCount {
+        if p + 1280 > out.len {
+            break
+        }
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"key\":\"")
+        p = appendSanitizedMeta(metaKeys[i], 64, out, p)
+        p = text.Put(out, p, b"\",\"value\":\"")
+        p = appendSanitizedMeta(metaVals[i], 512, out, p)
+        p = text.Put(out, p, b"\"}")
+    }
+    p = text.Put(out, p, b"],\"jsonld\":[")
+    for i in 0..ldCount {
+        if p + ldBlocks[i].len + 16 > out.len {
+            break
+        }
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, ldBlocks[i])
+    }
+    return text.Put(out, p, b"]}")
+}

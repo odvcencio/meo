@@ -8,6 +8,8 @@ import (
     meo.compositor
     meo.protocol
     std.cell
+    std.fs as files
+    std.hex
     std.text
 )
 
@@ -41,6 +43,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     }
     var shotPath: str = ""
     var windowShot: str = ""
+    var verifyReceiptPath: str = ""
     var dumpA11y = false
     var dumpMd = false
     var textMode = false
@@ -67,6 +70,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --window-shot FILE        Capture the complete window offscreen")
             println("  --profile FILE            Persist localStorage across launches")
             println("  --receipt FILE            Persist hash-chained decision receipts as JSON")
+            println("  --verify-receipt FILE     Offline-verify a hash-chained receipt JSON file")
             println("  --vault                   Enable blind cookie capture & injection via meo-vault")
             println("  --vault-dir DIR           Persist vault encryption key in DIR (AEAD-seals --profile)")
             println("  --vault-bearer ORIGIN F   Load HTTPS bearer token from file F into meo-vault")
@@ -152,6 +156,9 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         } else if a == "--receipt" && i + 1 < os.argc() {
             i += 1
             receiptPath = os.argv(i)
+        } else if a == "--verify-receipt" && i + 1 < os.argc() {
+            i += 1
+            verifyReceiptPath = os.argv(i)
         } else if a == "--profile" && i + 1 < os.argc() {
             i += 1
             profile = os.argv(i)
@@ -239,6 +246,23 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             url = a
         }
         i += 1
+    }
+    if verifyReceiptPath.len > 0 {
+        let r = files.ReadFileAll(verifyReceiptPath, receiptJsonBuf[..])
+        if r.err != 0 || r.val == 0 {
+            eprintln("MEO_RECEIPT_INVALID (unreadable)")
+            return 1
+        }
+        var count: usize
+        var head: [32]u8
+        if !agent.VerifyReceiptJson(receiptJsonBuf[0..r.val], &mut count, &mut head) {
+            eprintln("MEO_RECEIPT_INVALID")
+            return 1
+        }
+        var hx: [64]u8
+        let _he = hex.Encode(head[..], hx[..])
+        println("MEO_RECEIPT_OK count={} head={}", count, hx[..].as_str())
+        return 0
     }
     if desk.review.enabled {
         // Flag order never grants the agent an alternative live input path.

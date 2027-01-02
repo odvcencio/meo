@@ -296,6 +296,8 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
                     data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_CONSOLE, 0u8, b"", scratch) ?? b""
                 } else if fid == agent.Q_TABLES {
                     data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_TABLES, 0u8, b"", scratch) ?? b""
+                } else if fid == agent.Q_META {
+                    data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_A11Y, 7u8, b"", scratch) ?? b""
                 } else if fid == agent.Q_STATUS {
                     let n = trialStatus(scratch)
                     data = scratch[0..n]
@@ -361,6 +363,8 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
                 data = ipcCall(targetCell, protocol.OP_QUERY_TABLES, 0u8, b"", scratch) ?? b""
             } else if fid == agent.Q_TOOLS {
                 data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 6u8, b"", scratch) ?? b""
+            } else if fid == agent.Q_META {
+                data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 7u8, b"", scratch) ?? b""
             } else if fid == agent.Q_FORMS {
                 data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 2u8, b"\x00\x00\x00\x00\x04\x00\x00\x00form", scratch) ?? b""
             } else if fid == agent.Q_SHOT {

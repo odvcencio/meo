@@ -1,0 +1,33 @@
+pkg meo.engine
+
+import std.json
+
+test "ExtractMetadataJson collects title, lang, canonical, meta tags and valid JSON-LD only" {
+    var doc: Document
+    let html = """
+<html lang="vi"><head>
+<title>Mèo Portal</title>
+<link rel="canonical" href="https://meo.example/home">
+<meta name="description" content="Agent browser">
+<meta property="og:title" content="Meo OG">
+<meta name="twitter:card" content="summary">
+<meta name="ignored" content="nope">
+<script type="application/ld+json">{"@type":"WebPage","name":"Portal"}</script>
+<script type="application/ld+json">{broken json</script>
+</head><body><input type="password" value="secret-canary"></body></html>
+""".bytes()
+    ParseHtml(&mut doc, html)
+    var out: [8192]u8
+    let n = ExtractMetadataJson(&doc, out[..])
+    let s = out[0..n].as_str()
+    assert(json.ReadValue(out[0..n], 0).err == 0, "{}", s)
+    assert(str.contains(s, "\"title\":\"Mèo Portal\""), "{}", s)
+    assert(str.contains(s, "\"lang\":\"vi\""), "{}", s)
+    assert(str.contains(s, "\"canonical\":\"https://meo.example/home\""), "{}", s)
+    assert(str.contains(s, "\"description\":\"Agent browser\""), "{}", s)
+    assert(str.contains(s, "\"og:title\""), "{}", s)
+    assert(str.contains(s, "\"twitter:card\""), "{}", s)
+    assert(!str.contains(s, "\"ignored\""), "{}", s)
+    assert(str.contains(s, "\"@type\":\"WebPage\""), "{}", s)
+    assert(!str.contains(s, "broken json") && !str.contains(s, "secret-canary"), "{}", s)
+}

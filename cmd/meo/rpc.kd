@@ -62,6 +62,7 @@ func toolLabel(kind: u8) -> str {
         agent.ACT_GET_CONSOLE => "Read console",
         agent.ACT_WAIT_FOR => "Wait for condition",
         agent.ACT_PAGE_TOOLS => "List page tools",
+        agent.ACT_GET_METADATA => "Read metadata",
         agent.ACT_FORK_TRIAL => "Fork trial",
         agent.ACT_GET_RECEIPT => "Read receipts",
         _ => "Unknown request",
@@ -166,7 +167,7 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
-    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_FORM || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT || act.kind == agent.ACT_EXTRACT_TABLES || act.kind == agent.ACT_PAGE_TOOLS || act.kind == agent.ACT_GET_CONSOLE {
+    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_FORM || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT || act.kind == agent.ACT_EXTRACT_TABLES || act.kind == agent.ACT_PAGE_TOOLS || act.kind == agent.ACT_GET_CONSOLE || act.kind == agent.ACT_GET_METADATA {
         if act.trial == 0 {
             return inspectContent(act, origin, resp_out, scratch[..])
         }
@@ -197,6 +198,13 @@ func inspectContent(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut re
             return text.Put(resp_out, p, b"\"}")
         }
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"console unavailable\"}")
+    }
+    if act.kind == agent.ACT_GET_METADATA {
+        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 7u8, b"", scratch[..])
+        if r.is_some() && r.val.len <= resp_out.len && validResult(r.val) {
+            return text.Put(resp_out, 0, r.val)
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"metadata unavailable\"}")
     }
     if act.kind == agent.ACT_PAGE_TOOLS {
         let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 6u8, b"", scratch[..])

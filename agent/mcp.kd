@@ -65,6 +65,7 @@ const (
     ACT_PAGE_TOOLS: u8 = 35
     ACT_FORK_TRIAL: u8 = 36
     ACT_GET_RECEIPT: u8 = 37
+    ACT_GET_METADATA: u8 = 38
 )
 
 func selectionMode(args: []u8, byValue: bool) -> ?u8 {
@@ -188,7 +189,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     let name = nameBuf[0..nameOpt.val].as_str()
     if json.FindFieldValue(args, b"trial_id").is_some() {
         let id = readNumber(args, b"trial_id")
-        let eligible = name == "try_actions" || name == "find_elements" || name == "get_form" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text" || name == "get_screenshot" || name == "extract_tables" || name == "compare_tabs" || name == "list_page_tools" || name == "get_console" || name == "wait_for"
+        let eligible = name == "try_actions" || name == "find_elements" || name == "get_form" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text" || name == "get_screenshot" || name == "extract_tables" || name == "compare_tabs" || name == "list_page_tools" || name == "get_console" || name == "wait_for" || name == "get_metadata"
         if !eligible || id.is_none() || id.val == 0 {
             *err_out = b"expected a positive trial_id on a trial or inspection tool"
             return MCP_ERR_BAD_REQ
@@ -225,6 +226,10 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     }
     if name == "list_page_tools" {
         act.kind = ACT_PAGE_TOOLS
+        return MCP_OK
+    }
+    if name == "get_metadata" {
+        act.kind = ACT_GET_METADATA
         return MCP_OK
     }
     if name == "get_net_log" {
@@ -608,6 +613,7 @@ func ToolsListJson() -> []u8 {
   {"name":"get_console","description":"Read console output from the active tab or a local trial cell.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"wait_for","description":"Wait up to timeout_ms (max 5000) for page text, a matching element, or a review_status change.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"text":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},"review_status":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0,"maximum":5000}}}},
   {"name":"list_page_tools","description":"Discover declarative data-meo-tool / meta[name=meo-tool] actions declared by the page. Purely read-only; execution still uses standard gated tools.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
+  {"name":"get_metadata","description":"Extract sanitized document title, lang, canonical link, Open Graph / Twitter / description meta tags, and validated JSON-LD blocks.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"compare_tabs","description":"Compare the readable text of another tab or trial (before) with the active tab or trial (after). Returns bounded, untrusted excerpts and UTF-8 byte offsets.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"other_trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"switch_tab","description":"Select a tab and keep its document state.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"close_tab","description":"Close a tab by ID. The last tab stays open.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},

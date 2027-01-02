@@ -398,6 +398,23 @@ test "new MCP tools parse net log, console, wait_for, page tools, fork_trial, re
     assert(ParseToolCall(&p, b"{\"name\":\"get_net_log\",\"arguments\":{\"since_seq\":3,\"limit\":8,\"all_tabs\":true}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_NET_LOG && act.ref_id == 3 && act.number == 8 && act.advance)
     assert(ParseToolCall(&p, b"{\"name\":\"get_console\",\"arguments\":{\"trial_id\":2}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_CONSOLE && act.trial == 2)
     assert(ParseToolCall(&p, b"{\"name\":\"list_page_tools\",\"arguments\":{\"trial_id\":4}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_PAGE_TOOLS && act.trial == 4)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_metadata\",\"arguments\":{\"trial_id\":4}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_METADATA && act.trial == 4)
+    var log: ReceiptLog
+    InitReceiptLog(&mut log, b"{\"allow_mutate\":false}", 1700000000u64)
+    let e = MakeReceipt(b"review_apply", b"applied", 0u32, 2u32, 1u32, 3u32, 1u32, 0u32, 200u16, false, true, b"POST", b"https://app.example/form", 1700000010u64)
+    AppendReceipt(&mut log, &e)
+    var rJson: [8192]u8
+    let rn = FormatReceiptJson(&log, rJson[..])
+    var vCount: usize
+    var vHead: [32]u8
+    assert(VerifyReceiptJson(rJson[0..rn], &mut vCount, &mut vHead) && vCount == 2)
+    // Tamper 1 byte in serialized receipt URL -> offline verifier MUST reject.
+    var bad: [8192]u8
+    let _cp = text.Put(bad[..], 0, rJson[0..rn])
+    let hit = text.Find(bad[0..rn], b"app.example")
+    assert(hit.is_some())
+    bad[hit.val] = 98u8
+    assert(!VerifyReceiptJson(bad[0..rn], &mut vCount, &mut vHead))
     assert(ParseToolCall(&p, b"{\"name\":\"wait_for\",\"arguments\":{\"text\":\"done\",\"role\":\"button\",\"timeout_ms\":250}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_WAIT_FOR && act.number == 250)
     assert(ParseToolCall(&p, b"{\"name\":\"wait_for\",\"arguments\":{\"timeout_ms\":9999}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
     assert(ParseToolCall(&p, b"{\"name\":\"fork_trial\",\"arguments\":{\"id\":2}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_FORK_TRIAL && act.number == 2)

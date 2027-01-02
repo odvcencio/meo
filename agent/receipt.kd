@@ -4,6 +4,7 @@ import (
     meo.protocol
     std.crypto
     std.hex
+    std.json
     std.text
 )
 
@@ -195,12 +196,225 @@ func VerifyReceiptChain(log: &ReceiptLog) -> bool {
     return crypto.ConstTimeEq(log.head_hash[..], prev[..])
 }
 
+func appendU64Ascii(mut out: []mut u8, at: usize, v: u64) -> usize {
+    var digs: [24]u8
+    var n: usize
+    var x = v
+    while true {
+        digs[n] = (48u64 + (x % 10u64)) as u8
+        n += 1
+        x /= 10u64
+        if x == 0u64 {
+            break
+        }
+    }
+    var p = at
+    while n > 0 && p < out.len {
+        n -= 1
+        out[p] = digs[n]
+        p += 1
+    }
+    return p
+}
+
 func appendHex32(mut out: []mut u8, at: usize, digest: []u8) -> usize {
     var hx: [64]u8
     if hex.Encode(digest[0..32], hx[..]).err != 0 {
         return at
     }
     return text.Put(out, at, hx[..])
+}
+
+func parseJsonU64(obj: []u8, key: []u8, required: bool, out: &mut u64) -> bool {
+    *out = 0u64
+    let f = json.FindFieldValue(obj, key)
+    if f.is_none() {
+        return !required
+    }
+    let tok = obj[f.val.start..f.val.end]
+    if tok.len == 0 || tok.len > 20 {
+        return false
+    }
+    var v: u64
+    for ch in tok {
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        let d = (ch - 48u8) as u64
+        if v > (18446744073709551615u64 - d) / 10u64 {
+            return false
+        }
+        v = v * 10u64 + d
+    }
+    *out = v
+    return true
+}
+
+func parseJsonBool(obj: []u8, key: []u8, out: &mut bool) -> bool {
+    *out = false
+    let f = json.FindFieldValue(obj, key)
+    if f.is_none() {
+        return true
+    }
+    let tok = obj[f.val.start..f.val.end].as_str()
+    if tok == "true" {
+        *out = true
+        return true
+    }
+    if tok == "false" {
+        return true
+    }
+    return false
+}
+
+func parseJsonHex32(obj: []u8, key: []u8, mut out: []mut u8) -> bool {
+    var hx: [64]u8
+    let f = json.FindFieldValue(obj, key)
+    if f.is_none() || obj[f.val.start] != 34u8 {
+        return false
+    }
+    let dec = json.UnescapeString(obj[f.val.start..f.val.end], hx[..])
+    if dec.err != 0 || dec.val.len != 64 {
+        return false
+    }
+    let bin = hex.Decode(dec.val, out[0..32])
+    return bin.err == 0 && bin.val == 32
+}
+
+func parseJsonFixedStr(obj: []u8, key: []u8, required: bool, mut out: []mut u8, lenOut: &mut usize) -> bool {
+    *lenOut = 0
+    let f = json.FindFieldValue(obj, key)
+    if f.is_none() {
+        return !required
+    }
+    if obj[f.val.start] != 34u8 {
+        return false
+    }
+    let dec = json.UnescapeString(obj[f.val.start..f.val.end], out)
+    if dec.err != 0 {
+        return false
+    }
+    *lenOut = dec.val.len
+    return true
+}
+
+// VerifyReceiptJson independently validates a serialized receipt chain file
+// without trusting any cached state. Fails closed on any missing, extra,
+// malformed, or tampered field.
+func VerifyReceiptJson(raw: []u8, countOut: &mut usize, headOut: &mut [32]u8) -> bool {
+    *countOut = 0
+    for i in 0..32 {
+        headOut[i] = 0u8
+    }
+    if !validObject(raw) {
+        return false
+    }
+    var declaredCount64: u64
+    if !parseJsonU64(raw, b"count", true, &mut declaredCount64) || declaredCount64 == 0u64 || declaredCount64 > MAX_RECEIPTS as u64 {
+        return false
+    }
+    var declaredHead: [32]u8
+    if !parseJsonHex32(raw, b"head_hash", declaredHead[..]) {
+        return false
+    }
+    let arrOpt = json.FindFieldValue(raw, b"entries")
+    if arrOpt.is_none() || raw[arrOpt.val.start] != 91u8 {
+        return false
+    }
+    var iter = json.NewArrIter(raw[arrOpt.val.start..arrOpt.val.end])
+    if iter.err != 0 {
+        return false
+    }
+    var prev: [32]u8
+    var seen: usize
+    while true {
+        let item = iter.val.Next()
+        if item.err != 0 {
+            return false
+        }
+        if item.val.len == 0 {
+            break
+        }
+        if seen >= MAX_RECEIPTS || !validObject(item.val) {
+            return false
+        }
+        let obj = item.val
+        var e: ReceiptEntry
+        var tmp64: u64
+        if !parseJsonU64(obj, b"seq", true, &mut tmp64) || tmp64 != (seen + 1) as u64 {
+            return false
+        }
+        e.seq = tmp64 as u32
+        if !parseJsonU64(obj, b"ts", true, &mut e.timestamp_sec) {
+            return false
+        }
+        if !parseJsonFixedStr(obj, b"kind", true, e.kind[..], &mut e.kind_len) {
+            return false
+        }
+        if !parseJsonFixedStr(obj, b"decision", true, e.decision[..], &mut e.decision_len) {
+            return false
+        }
+        if !parseJsonU64(obj, b"tab", true, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        e.tab_id = tmp64 as u32
+        if !parseJsonU64(obj, b"trial", true, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        e.trial_id = tmp64 as u32
+        if !parseJsonU64(obj, b"parent_trial", false, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        e.parent_id = tmp64 as u32
+        if !parseJsonU64(obj, b"steps", true, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        e.steps = tmp64 as u32
+        if !parseJsonU64(obj, b"fields", false, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        e.field_count = tmp64 as u32
+        if !parseJsonU64(obj, b"site_fields", false, &mut tmp64) || tmp64 > 0xffffffffu64 {
+            return false
+        }
+        e.site_fields = tmp64 as u32
+        if !parseJsonU64(obj, b"status", false, &mut tmp64) || tmp64 > 0xffffu64 {
+            return false
+        }
+        e.status = tmp64 as u16
+        if !parseJsonBool(obj, b"cross_origin", &mut e.cross_origin) || !parseJsonBool(obj, b"vault_auth", &mut e.vault_auth) {
+            return false
+        }
+        if !parseJsonFixedStr(obj, b"method", false, e.method[..], &mut e.method_len) {
+            return false
+        }
+        if !parseJsonFixedStr(obj, b"url", false, e.url[..], &mut e.url_len) {
+            return false
+        }
+        if !parseJsonHex32(obj, b"prev_hash", e.prev_hash[..]) || !parseJsonHex32(obj, b"entry_hash", e.entry_hash[..]) || !parseJsonHex32(obj, b"body_sha256", e.body_sha256[..]) || !parseJsonHex32(obj, b"before_sha256", e.before_sha256[..]) || !parseJsonHex32(obj, b"after_sha256", e.after_sha256[..]) {
+            return false
+        }
+        if !crypto.ConstTimeEq(e.prev_hash[..], prev[..]) {
+            return false
+        }
+        var expected: [32]u8
+        computeEntryHash(&e, prev[..], &mut expected)
+        if !crypto.ConstTimeEq(e.entry_hash[..], expected[..]) {
+            return false
+        }
+        for k in 0..32 {
+            prev[k] = expected[k]
+        }
+        seen += 1
+    }
+    if seen != declaredCount64 as usize || !crypto.ConstTimeEq(declaredHead[..], prev[..]) {
+        return false
+    }
+    *countOut = seen
+    for k in 0..32 {
+        headOut[k] = prev[k]
+    }
+    return true
 }
 
 func FormatReceiptJson(log: &ReceiptLog, mut out: []mut u8) -> usize {
@@ -225,7 +439,7 @@ func FormatReceiptJson(log: &ReceiptLog, mut out: []mut u8) -> usize {
         p = text.Put(out, p, b"{\"seq\":")
         p = protocol.appendU32Ascii(out, p, e.seq)
         p = text.Put(out, p, b",\"ts\":")
-        p = protocol.appendU32Ascii(out, p, e.timestamp_sec as u32)
+        p = appendU64Ascii(out, p, e.timestamp_sec)
         p = text.Put(out, p, b",\"kind\":\"")
         p = protocol.AppendJsonEscaped(out, p, e.kind[0..e.kind_len])
         p = text.Put(out, p, b"\",\"decision\":\"")

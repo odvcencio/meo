@@ -9,7 +9,7 @@ import (
     std.text
 )
 
-func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+func dispatch(body: []u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:rw, /proc:exec {
     var req: agent.Request
     let code = agent.ParseRequest(body, &mut req)
     if code != 0 {
@@ -58,11 +58,17 @@ func toolLabel(kind: u8) -> str {
         agent.ACT_MODULE => "Evaluate module",
         agent.ACT_EVAL_SCRIPT => "Evaluate script",
         agent.ACT_EXTRACT_TABLES => "Read tables",
+        agent.ACT_GET_NET_LOG => "Read network log",
+        agent.ACT_GET_CONSOLE => "Read console",
+        agent.ACT_WAIT_FOR => "Wait for condition",
+        agent.ACT_PAGE_TOOLS => "List page tools",
+        agent.ACT_FORK_TRIAL => "Fork trial",
+        agent.ACT_GET_RECEIPT => "Read receipts",
         _ => "Unknown request",
     }
 }
 
-func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:rw, /proc:exec {
     var result: [196608]u8
     let resp_out = result[..]
     var act: agent.ToolAction
@@ -89,15 +95,24 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
         return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"active tab changed\"}", out)
     }
     if act.kind == agent.ACT_SCREENSHOT {
-        // Always ask the active cell for a fresh in-band display list. A
-        // headless client may never have presented a frame to a window.
         arena capture(2621440) {
-            let dl = capture.alloc_zeroed(MAX_IPC)
             let png = capture.alloc_zeroed(2000000)
-            let reply = ipcCall(origin, protocol.OP_RENDER, 1u8, b"", dl)
             var size: usize
-            if reply.is_some() && paintPage(reply.val, &mut fb, true) {
-                size = compositor.EncodePng(&fb, png)
+            if act.trial != 0 {
+                let index = trialIndex(act.trial)
+                if desk.review.enabled && index < desk.review.count && trialCells[index].owned && sourceReady() && captureCellSoftware(&mut trialCells[index], compositor.PageWidth(&desk), act.advance) {
+                    size = compositor.EncodePng(&shotFb, png)
+                }
+            } else if act.advance {
+                if captureCellSoftware(origin, compositor.PageWidth(&desk), true) {
+                    size = compositor.EncodePng(&shotFb, png)
+                }
+            } else {
+                let dl = capture.alloc_zeroed(MAX_IPC)
+                let reply = ipcCall(origin, protocol.OP_RENDER, 1u8, b"", dl)
+                if reply.is_some() && paintPage(reply.val, &mut fb, true) {
+                    size = compositor.EncodePng(&fb, png)
+                }
             }
             compositor.Record(&mut desk, "MCP", "Capture page", desk.tabs[desk.active].id, size > 0)
             return agent.RpcImage(req, png[..size], out)
@@ -117,13 +132,33 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
     return agent.RpcResult(req, result[..n], out)
 }
 
-func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     var scratch: [131072]u8
+    if act.kind == agent.ACT_GET_RECEIPT {
+        return agent.FormatReceiptJson(&receiptLog, resp_out)
+    }
+    if act.kind == agent.ACT_GET_NET_LOG {
+        let filter: ?u32 = if act.advance {
+            none
+        } else {
+            some(desk.tabs[desk.active].id)
+        }
+        return agent.FormatNetLogJson(&netLog, filter, act.ref_id, act.number as usize, resp_out)
+    }
+    if act.kind == agent.ACT_FORK_TRIAL {
+        return forkTrial(origin, act.number, policy, resp_out, dirty)
+    }
+    if act.kind == agent.ACT_WAIT_FOR {
+        return waitForCondition(act, origin, resp_out)
+    }
     if act.kind >= agent.ACT_TRY && act.kind <= agent.ACT_DISCARD {
         return trialTool(act, policy, origin, resp_out, dirty)
     }
     if desk.review.enabled && act.kind == agent.ACT_NAVIGATE {
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"live navigation requires native approval\"}")
+    }
+    if act.kind == agent.ACT_COMPARE && (act.trial != 0 || act.advance) {
+        return compareTrials(act, origin, resp_out)
     }
     if (act.kind >= agent.ACT_VIEWPORT && act.kind <= agent.ACT_SCROLL) || act.kind == agent.ACT_REPLAY || act.kind == agent.ACT_COMPARE {
         return workspaceTool(act, policy, origin, netCell, cur_url, cur_url_len, resp_out, dirty)
@@ -131,7 +166,7 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
-    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_FORM || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT {
+    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_FORM || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT || act.kind == agent.ACT_EXTRACT_TABLES || act.kind == agent.ACT_PAGE_TOOLS || act.kind == agent.ACT_GET_CONSOLE {
         if act.trial == 0 {
             return inspectContent(act, origin, resp_out, scratch[..])
         }
@@ -145,6 +180,33 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
 }
 
 func inspectContent(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut resp_out: []mut u8, mut scratch: []mut u8) -> usize uses /proc:exec {
+    if act.kind == agent.ACT_EXTRACT_TABLES {
+        let r = ipcCall(origin, protocol.OP_QUERY_TABLES, 0u8, b"", scratch[..])
+        if r.is_some() && r.val.len + 32 <= resp_out.len {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"tables\":")
+            p = text.Put(resp_out, p, r.val)
+            return text.Put(resp_out, p, b"}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"tables unavailable\"}")
+    }
+    if act.kind == agent.ACT_GET_CONSOLE {
+        let r = ipcCall(origin, protocol.OP_QUERY_CONSOLE, 0u8, b"", scratch[..])
+        if r.is_some() {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"taint\":\"untrusted_web\",\"console\":\"")
+            p = protocol.AppendJsonEscaped(resp_out, p, r.val)
+            return text.Put(resp_out, p, b"\"}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"console unavailable\"}")
+    }
+    if act.kind == agent.ACT_PAGE_TOOLS {
+        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 6u8, b"", scratch[..])
+        if r.is_some() && r.val.len + 64 <= resp_out.len && validResult(r.val) {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"taint\":\"untrusted_web\",\"tools\":")
+            p = text.Put(resp_out, p, r.val)
+            return text.Put(resp_out, p, b"}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"page tools unavailable\"}")
+    }
     if act.kind == agent.ACT_FIND || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_FORM {
         let query = match act.kind {
             agent.ACT_FORM => 5u8,
@@ -197,7 +259,7 @@ func inspectContent(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut re
     return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"invalid inspection\"}")
 }
 
-func applyTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func applyTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, netCell: &mut cell.CellHandle, cur_url: &mut [2048]u8, cur_url_len: &mut usize, mut resp_out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     var scratch: [131072]u8
     if act.kind == agent.ACT_EXTRACT_TABLES {
         let r = ipcCall(origin, protocol.OP_QUERY_TABLES, 0u8, b"", scratch[..])
@@ -272,4 +334,114 @@ func applyTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin:
 func validResult(data: []u8) -> bool {
     let v = json.ReadValue(data, 0)
     return v.err == 0 && json.SkipWs(data, v.val.end) == data.len
+}
+
+func checkWaitCondition(target: &mut cell.CellHandle, wantText: []u8, wantRole: []u8, wantName: []u8, wantReview: []u8, mut scratch: []mut u8) -> bool uses /proc:exec {
+    if wantReview.len > 0 && !text.Equal(desk.review.status.bytes(), wantReview) {
+        return false
+    }
+    if wantText.len > 0 {
+        var range: [8]u8
+        protocol.PutU32Le(range[..], 4, protocol.READ_PAGE_BYTES as u32)
+        let r = ipcCall(target, protocol.OP_QUERY_MARKDOWN, 4u8, range[..], scratch)
+        if r.is_none() || r.val.len < 4 || text.Find(r.val[4..], wantText).is_none() {
+            return false
+        }
+    }
+    if wantRole.len > 0 || wantName.len > 0 {
+        var q: [384]u8
+        protocol.PutU32Le(q[..], 0, 0u32)
+        let pos = protocol.PutField(q[..], 4, wantRole)
+        let end = text.Put(q[..], pos, wantName)
+        let r = ipcCall(target, protocol.OP_QUERY_A11Y, 2u8, q[0..end], scratch)
+        if r.is_none() || r.val.len <= 2 {
+            return false
+        }
+        // Empty JSON array is "[]"
+        if text.Equal(text.TrimAscii(r.val), b"[]") {
+            return false
+        }
+    }
+    return true
+}
+
+func waitForCondition(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut resp_out: []mut u8) -> usize uses /clock:ro, /proc:exec {
+    var pos: usize
+    let raw = act.arg_buf[0..act.arg_len]
+    let wantText = protocol.ReadField(raw, pos, &mut pos) ?? b""
+    let wantRole = protocol.ReadField(raw, pos, &mut pos) ?? b""
+    let wantName = protocol.ReadField(raw, pos, &mut pos) ?? b""
+    let wantReview = protocol.ReadField(raw, pos, &mut pos) ?? b""
+    let timeoutNs = (act.number as u64) * 1000000u64
+    let startNs = clock.mono_ns()
+    var scratch: [131072]u8
+    var matched = false
+    while true {
+        if act.trial != 0 {
+            let idx = trialIndex(act.trial)
+            if desk.review.enabled && idx < desk.review.count && trialCells[idx].owned && desk.review.trials[idx].urlLen == 0 {
+                matched = checkWaitCondition(&mut trialCells[idx], wantText, wantRole, wantName, wantReview, scratch[..])
+            } else {
+                return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"unknown or completed trial\"}")
+            }
+        } else {
+            matched = checkWaitCondition(origin, wantText, wantRole, wantName, wantReview, scratch[..])
+        }
+        if matched || clock.mono_ns() - startNs >= timeoutNs {
+            break
+        }
+        clock.sleep_ms(25)
+    }
+    let elapsedMs = ((clock.mono_ns() - startNs) / 1000000u64) as u32
+    var p = text.Put(resp_out, 0, if matched {
+        b"{\"ok\":true,\"matched\":true,\"elapsed_ms\":"
+    } else {
+        b"{\"ok\":true,\"matched\":false,\"elapsed_ms\":"
+    })
+    p = protocol.appendU32Ascii(resp_out, p, elapsedMs)
+    p = text.Put(resp_out, p, b",\"review_status\":\"")
+    p = protocol.AppendJsonEscaped(resp_out, p, desk.review.status.bytes())
+    return text.Put(resp_out, p, b"\"}")
+}
+
+func compareTrials(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut out: []mut u8) -> usize uses /proc:exec {
+    if !desk.review.enabled {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"start Mèo with --review\"}")
+    }
+    var query: [8]u8
+    protocol.PutU32Le(query[..], 4, protocol.READ_PAGE_BYTES as u32)
+    arena comparison(262144) {
+        let a = comparison.alloc_zeroed(protocol.READ_PAGE_BYTES + 4)
+        let b = comparison.alloc_zeroed(protocol.READ_PAGE_BYTES + 4)
+        var before: ?[]u8
+        var after: ?[]u8
+        var baseId: u32
+        var activeId: u32
+        if act.advance {
+            // Trial vs other_trial_id.
+            let iAfter = trialIndex(act.trial)
+            let iBefore = trialIndex(act.number)
+            if act.trial == 0 || iAfter >= desk.review.count || iBefore >= desk.review.count || !trialCells[iAfter].owned || !trialCells[iBefore].owned {
+                return text.Put(out, 0, b"{\"ok\":false,\"error\":\"unknown trial for comparison\"}")
+            }
+            before = ipcCall(&mut trialCells[iBefore], protocol.OP_QUERY_MARKDOWN, 4u8, query[..], a)
+            after = ipcCall(&mut trialCells[iAfter], protocol.OP_QUERY_MARKDOWN, 4u8, query[..], b)
+            baseId = act.number
+            activeId = act.trial
+        } else {
+            // Source tab vs trial_id.
+            let iAfter = trialIndex(act.trial)
+            if iAfter >= desk.review.count || !trialCells[iAfter].owned {
+                return text.Put(out, 0, b"{\"ok\":false,\"error\":\"unknown trial for comparison\"}")
+            }
+            before = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 4u8, query[..], a)
+            after = ipcCall(&mut trialCells[iAfter], protocol.OP_QUERY_MARKDOWN, 4u8, query[..], b)
+            baseId = desk.tabs[desk.active].id
+            activeId = act.trial
+        }
+        if before.is_none() || after.is_none() || before.val.len < 4 || after.val.len < 4 {
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"page text unavailable\"}")
+        }
+        return agent.TabDiff(before.val[4..], after.val[4..], baseId, activeId, protocol.GetU32Le(before.val, 0) != 0, protocol.GetU32Le(after.val, 0) != 0, out)
+    }
 }

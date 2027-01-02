@@ -4,6 +4,7 @@
 pkg main
 
 import (
+    meo.agent
     meo.compositor
     meo.protocol
     std.cell
@@ -65,6 +66,10 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --shot FILE               Write a page PNG at the active width")
             println("  --window-shot FILE        Capture the complete window offscreen")
             println("  --profile FILE            Persist localStorage across launches")
+            println("  --receipt FILE            Persist hash-chained decision receipts as JSON")
+            println("  --vault                   Enable blind cookie capture & injection via meo-vault")
+            println("  --vault-dir DIR           Persist vault encryption key in DIR (AEAD-seals --profile)")
+            println("  --vault-bearer ORIGIN F   Load HTTPS bearer token from file F into meo-vault")
             println("  --panel NAME              Start in elements, reader, saved or activity")
             println("  --a11y | --dump | --text  Print controls, Markdown or both")
             println("  --mcp ADDR | --plan9 ADDR Serve the tab over HTTP or 9P, or both")
@@ -128,6 +133,25 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         } else if a == "--window-shot" && i + 1 < os.argc() {
             i += 1
             windowShot = os.argv(i)
+        } else if a == "--vault" {
+            vaultEnabled = true
+        } else if a == "--vault-dir" && i + 1 < os.argc() {
+            i += 1
+            vaultDir = os.argv(i)
+            vaultEnabled = true
+        } else if a == "--vault-bearer" && i + 2 < os.argc() {
+            if vaultBearerCount >= vaultBearerOrigins.len {
+                eprintln("meo: too many --vault-bearer entries (max 8)")
+                return 2
+            }
+            vaultBearerOrigins[vaultBearerCount] = os.argv(i + 1)
+            vaultBearerFiles[vaultBearerCount] = os.argv(i + 2)
+            vaultBearerCount += 1
+            vaultEnabled = true
+            i += 2
+        } else if a == "--receipt" && i + 1 < os.argc() {
+            i += 1
+            receiptPath = os.argv(i)
         } else if a == "--profile" && i + 1 < os.argc() {
             i += 1
             profile = os.argv(i)
@@ -222,10 +246,6 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         policy.allow_mutate = false
         policy.allow_script = false
     }
-    if !openProfile() {
-        eprintln("Mèo: invalid storage profile")
-        return 2
-    }
     if !setupIdentity() {
         eprintln("Mèo: supply a Factotum socket, exact HTTPS origin, public DER certificate and key name together")
         return 2
@@ -310,6 +330,19 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             return 71
         }
     }
+    if vaultEnabled || vaultDir.len > 0 {
+        if !startVault(vaultPath) {
+            return 71
+        }
+    }
+    defer stopVault()
+    if !openProfile() {
+        eprintln("Mèo: invalid storage profile")
+        return 2
+    }
+    var polInitBuf: [4096]u8
+    let polInitLen = protocol.FormatPolicyJson(&policy, polInitBuf[..])
+    agent.InitReceiptLog(&mut receiptLog, polInitBuf[0..polInitLen], (clock.wall_ns() / 1000000000u64))
     desk.count = 1
     desk.nextId = 1u32
     desk.mutable = policy.allow_mutate
@@ -399,6 +432,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         eprintln("Mèo: cannot save profile")
         return 1
     }
+    saveReceipt()
     let _q1 = ipcCall(&mut originRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])
     let _q2 = ipcCall(&mut netRes.val, protocol.OP_QUIT, 0u8, b"", scratch[..])
     return 0

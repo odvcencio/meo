@@ -13,6 +13,9 @@ const (
     Q_ROOT: u64 = 1u64
     Q_TABS: u64 = 2u64
     Q_TAB0: u64 = 3u64
+    Q_TRIALS: u64 = 4u64
+    Q_EVENTS: u64 = 5u64
+    Q_RECEIPT: u64 = 6u64
     Q_URL: u64 = 10u64
     Q_A11Y: u64 = 11u64
     Q_MARKDOWN: u64 = 12u64
@@ -21,10 +24,53 @@ const (
     Q_CONSOLE: u64 = 15u64
     Q_NET: u64 = 16u64
     Q_POLICY: u64 = 17u64
+    Q_TABLES: u64 = 18u64
+    Q_FORMS: u64 = 19u64
+    Q_TOOLS: u64 = 20u64
+    Q_DIFF: u64 = 21u64
+    Q_STATUS: u64 = 22u64
+    Q_TAB_BASE: u64 = 0x10000u64
+    Q_TRIAL_BASE: u64 = 0x20000u64
 )
 
+struct P9Namespace {
+    tab_ids: [4]u32,
+    tab_count: usize,
+    trial_ids: [3]u32,
+    trial_count: usize,
+}
+
+func EmptyP9Ns() -> P9Namespace {
+    return P9Namespace.{  }
+}
+
+func IsDynamicTabQid(q: u64) -> bool {
+    return q >= Q_TAB_BASE && q < Q_TRIAL_BASE
+}
+
+func IsDynamicTrialQid(q: u64) -> bool {
+    return q >= Q_TRIAL_BASE
+}
+
+func DynamicId(q: u64) -> u32 {
+    if IsDynamicTabQid(q) {
+        return ((q - Q_TAB_BASE) >> 8u64) as u32
+    }
+    if IsDynamicTrialQid(q) {
+        return ((q - Q_TRIAL_BASE) >> 8u64) as u32
+    }
+    return 0u32
+}
+
+func DynamicFileQid(q: u64) -> u64 {
+    if IsDynamicTabQid(q) || IsDynamicTrialQid(q) {
+        return q & 255u64
+    }
+    return q
+}
+
 func Tab0FileCount() -> usize {
-    return 8
+    return 11
 }
 
 func Tab0FileName(idx: usize) -> []u8 {
@@ -36,7 +82,10 @@ func Tab0FileName(idx: usize) -> []u8 {
         4 => b"shot.png",
         5 => b"console",
         6 => b"net",
-        _ => b"policy",
+        7 => b"policy",
+        8 => b"tables",
+        9 => b"forms",
+        _ => b"tools",
     }
 }
 
@@ -49,29 +98,154 @@ func Tab0FileQid(idx: usize) -> u64 {
         4 => Q_SHOT,
         5 => Q_CONSOLE,
         6 => Q_NET,
-        _ => Q_POLICY,
+        7 => Q_POLICY,
+        8 => Q_TABLES,
+        9 => Q_FORMS,
+        _ => Q_TOOLS,
     }
 }
 
+func TrialFileCount() -> usize {
+    return 8
+}
+
+func TrialFileName(idx: usize) -> []u8 {
+    return match idx {
+        0 => b"url",
+        1 => b"a11y",
+        2 => b"markdown",
+        3 => b"shot.png",
+        4 => b"console",
+        5 => b"tables",
+        6 => b"diff",
+        _ => b"status",
+    }
+}
+
+func TrialFileQid(idx: usize) -> u64 {
+    return match idx {
+        0 => Q_URL,
+        1 => Q_A11Y,
+        2 => Q_MARKDOWN,
+        3 => Q_SHOT,
+        4 => Q_CONSOLE,
+        5 => Q_TABLES,
+        6 => Q_DIFF,
+        _ => Q_STATUS,
+    }
+}
+
+func parseUintSlice(s: []u8) -> ?u32 {
+    if s.len == 0 || s.len > 6 {
+        return none
+    }
+    var v: u32
+    for ch in s {
+        if ch < 48u8 || ch > 57u8 {
+            return none
+        }
+        v = v * 10u32 + ((ch - 48u8) as u32)
+    }
+    return some(v)
+}
+
+func formatUintSlice(v: u32, mut out: []mut u8) -> usize {
+    var digs: [12]u8
+    var n: usize
+    var x = v
+    while true {
+        digs[n] = (48u32 + (x % 10u32)) as u8
+        n += 1
+        x /= 10u32
+        if x == 0u32 {
+            break
+        }
+    }
+    var p: usize
+    while n > 0 && p < out.len {
+        n -= 1
+        out[p] = digs[n]
+        p += 1
+    }
+    return p
+}
+
 func LookupQid(parent: u64, name: []u8) -> u64 {
-    if parent == Q_ROOT && text.Equal(name, b"tabs") {
-        return Q_TABS
+    let empty = EmptyP9Ns()
+    return LookupQidWithNs(&empty, parent, name)
+}
+
+func LookupQidWithNs(ns: &P9Namespace, parent: u64, name: []u8) -> u64 {
+    if parent == Q_ROOT {
+        if text.Equal(name, b"tabs") {
+            return Q_TABS
+        }
+        if text.Equal(name, b"trials") {
+            return Q_TRIALS
+        }
+        if text.Equal(name, b"events") {
+            return Q_EVENTS
+        }
+        if text.Equal(name, b"receipt") {
+            return Q_RECEIPT
+        }
+        return 0u64
     }
-    if parent == Q_TABS && text.Equal(name, b"0") {
-        return Q_TAB0
-    }
-    if parent == Q_TAB0 {
-        for i in 0..Tab0FileCount() {
-            if text.Equal(name, Tab0FileName(i)) {
-                return Tab0FileQid(i)
+    if parent == Q_TABS {
+        if text.Equal(name, b"0") {
+            return Q_TAB0
+        }
+        let idOpt = parseUintSlice(name)
+        if idOpt.is_some() && idOpt.val < 65536u32 {
+            for i in 0..ns.tab_count {
+                if ns.tab_ids[i] == idOpt.val {
+                    return Q_TAB_BASE + ((idOpt.val as u64) << 8u64)
+                }
             }
         }
+        return 0u64
+    }
+    if parent == Q_TRIALS {
+        let idOpt = parseUintSlice(name)
+        if idOpt.is_some() && idOpt.val > 0u32 && idOpt.val < 65536u32 {
+            for i in 0..ns.trial_count {
+                if ns.trial_ids[i] == idOpt.val {
+                    return Q_TRIAL_BASE + ((idOpt.val as u64) << 8u64)
+                }
+            }
+        }
+        return 0u64
+    }
+    if parent == Q_TAB0 || (IsDynamicTabQid(parent) && DynamicFileQid(parent) == 0u64) {
+        for i in 0..Tab0FileCount() {
+            if text.Equal(name, Tab0FileName(i)) {
+                if parent == Q_TAB0 {
+                    return Tab0FileQid(i)
+                }
+                return parent | Tab0FileQid(i)
+            }
+        }
+        return 0u64
+    }
+    if IsDynamicTrialQid(parent) && DynamicFileQid(parent) == 0u64 {
+        for i in 0..TrialFileCount() {
+            if text.Equal(name, TrialFileName(i)) {
+                return parent | TrialFileQid(i)
+            }
+        }
+        return 0u64
     }
     return 0u64
 }
 
 func IsDirQid(qid: u64) -> bool {
-    return qid == Q_ROOT || qid == Q_TABS || qid == Q_TAB0
+    if qid == Q_ROOT || qid == Q_TABS || qid == Q_TAB0 || qid == Q_TRIALS {
+        return true
+    }
+    if (IsDynamicTabQid(qid) || IsDynamicTrialQid(qid)) && DynamicFileQid(qid) == 0u64 {
+        return true
+    }
+    return false
 }
 
 func makeQid(q: u64) -> plan9.P9Qid {
@@ -154,14 +328,125 @@ func p9ClunkFid(s: &mut P9Session, fid: u32) {
 
 func ReadQid(sess: &P9Session, req: []u8) -> u64 {
     let hdr = plan9.ParseHeader(req)
-    if hdr.err != 0 || hdr.val.msg_type != plan9.P9_TREAD {
+    if hdr.err != 0 {
         return 0u64
     }
-    let read = plan9.DecodeTread(req)
-    if read.err != 0 {
-        return 0u64
+    if hdr.val.msg_type == plan9.P9_TREAD {
+        let read = plan9.DecodeTread(req)
+        if read.err != 0 {
+            return 0u64
+        }
+        return p9FindFid(sess, read.val.fid) ?? 0u64
     }
-    return p9FindFid(sess, read.val.fid) ?? 0u64
+    if hdr.val.msg_type == plan9.P9_TGETATTR {
+        let ga = plan9.DecodeTgetattr(req)
+        if ga.err != 0 {
+            return 0u64
+        }
+        return p9FindFid(sess, ga.val.fid) ?? 0u64
+    }
+    return 0u64
+}
+
+func encodeDirListing(ns: &P9Namespace, dirQid: u64, offset: u64, maxBytes: usize, mut out: []mut u8) -> usize {
+    var pos: usize
+    var idx: u64
+    if dirQid == Q_ROOT {
+        let names = ["tabs", "trials", "events", "receipt"]
+        let qids = [Q_TABS, Q_TRIALS, Q_EVENTS, Q_RECEIPT]
+        let types = [4u8, 4u8, 8u8, 8u8]
+        for i in 0..names.len {
+            let nextOff = (i + 1) as u64
+            if idx >= offset {
+                let r = plan9.AppendDirent(out, pos, makeQid(qids[i]), nextOff, types[i], names[i].bytes())
+                if r.err != 0 || r.val > maxBytes {
+                    break
+                }
+                pos = r.val
+            }
+            idx += 1u64
+        }
+        return pos
+    }
+    if dirQid == Q_TABS {
+        // Always list virtual "0" (active tab alias) first.
+        if idx >= offset {
+            let r = plan9.AppendDirent(out, pos, makeQid(Q_TAB0), idx + 1u64, 4u8, b"0")
+            if r.err != 0 || r.val > maxBytes {
+                return pos
+            }
+            pos = r.val
+        }
+        idx += 1u64
+        for i in 0..ns.tab_count {
+            let tid = ns.tab_ids[i]
+            if tid == 0u32 {
+                continue
+            }
+            if idx >= offset {
+                var nb: [16]u8
+                let nl = formatUintSlice(tid, nb[..])
+                let q = Q_TAB_BASE + ((tid as u64) << 8u64)
+                let r = plan9.AppendDirent(out, pos, makeQid(q), idx + 1u64, 4u8, nb[0..nl])
+                if r.err != 0 || r.val > maxBytes {
+                    break
+                }
+                pos = r.val
+            }
+            idx += 1u64
+        }
+        return pos
+    }
+    if dirQid == Q_TRIALS {
+        for i in 0..ns.trial_count {
+            let tid = ns.trial_ids[i]
+            if idx >= offset {
+                var nb: [16]u8
+                let nl = formatUintSlice(tid, nb[..])
+                let q = Q_TRIAL_BASE + ((tid as u64) << 8u64)
+                let r = plan9.AppendDirent(out, pos, makeQid(q), idx + 1u64, 4u8, nb[0..nl])
+                if r.err != 0 || r.val > maxBytes {
+                    break
+                }
+                pos = r.val
+            }
+            idx += 1u64
+        }
+        return pos
+    }
+    if dirQid == Q_TAB0 || (IsDynamicTabQid(dirQid) && DynamicFileQid(dirQid) == 0u64) {
+        for i in 0..Tab0FileCount() {
+            if idx >= offset {
+                let q = if dirQid == Q_TAB0 {
+                    Tab0FileQid(i)
+                } else {
+                    dirQid | Tab0FileQid(i)
+                }
+                let r = plan9.AppendDirent(out, pos, makeQid(q), idx + 1u64, 8u8, Tab0FileName(i))
+                if r.err != 0 || r.val > maxBytes {
+                    break
+                }
+                pos = r.val
+            }
+            idx += 1u64
+        }
+        return pos
+    }
+    if IsDynamicTrialQid(dirQid) && DynamicFileQid(dirQid) == 0u64 {
+        for i in 0..TrialFileCount() {
+            if idx >= offset {
+                let q = dirQid | TrialFileQid(i)
+                let r = plan9.AppendDirent(out, pos, makeQid(q), idx + 1u64, 8u8, TrialFileName(i))
+                if r.err != 0 || r.val > maxBytes {
+                    break
+                }
+                pos = r.val
+            }
+            idx += 1u64
+        }
+        return pos
+    }
+    return 0
 }
 
 func Handle9PFrame(sess: &mut P9Session, req: []u8, url: []u8, a11y: []u8, md: []u8, policy_json: []u8, mut out: []mut u8) -> usize {
@@ -176,6 +461,11 @@ func Handle9PFrame(sess: &mut P9Session, req: []u8, url: []u8, a11y: []u8, md: [
 }
 
 func HandleFrameData(sess: &mut P9Session, req: []u8, data: []u8, mut out: []mut u8) -> usize {
+    let empty = EmptyP9Ns()
+    return HandleFrameWithNs(sess, &empty, req, data, out)
+}
+
+func HandleFrameWithNs(sess: &mut P9Session, ns: &P9Namespace, req: []u8, data: []u8, mut out: []mut u8) -> usize {
     let hdrRes = plan9.ParseHeader(req)
     if hdrRes.err != 0 {
         return 0
@@ -223,7 +513,7 @@ func HandleFrameData(sess: &mut P9Session, req: []u8, data: []u8, mut out: []mut
         var walked: usize
         while walked < wreq.nwname && walked < 16 {
             let name = plan9.WalkName(req, &wreq, walked)
-            let next = LookupQid(q, name)
+            let next = LookupQidWithNs(ns, q, name)
             if next == 0u64 {
                 break
             }
@@ -253,6 +543,60 @@ func HandleFrameData(sess: &mut P9Session, req: []u8, data: []u8, mut out: []mut
             256u32
         }
         return unwrapLen(plan9.EncodeRlopen(out, tag, makeQid(qOpt.val), iounit))
+    }
+    if hdr.msg_type == plan9.P9_TGETATTR {
+        let gRes = plan9.DecodeTgetattr(req)
+        if gRes.err != 0 {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EINVAL))
+        }
+        let qOpt = p9FindFid(sess, gRes.val.fid)
+        if qOpt.is_none() {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EBADF))
+        }
+        let q = qOpt.val
+        let isDir = IsDirQid(q)
+        let mode: u32 = if isDir {
+            0o040555u32
+        } else if DynamicFileQid(q) == Q_ACT {
+            0o100200u32
+        } else {
+            0o100444u32
+        }
+        let attr = plan9.Attr.{ valid: 0x07ffu64, qid: makeQid(q), mode: mode, uid: 0u32, gid: 0u32, nlink: if isDir {
+            2u64
+        } else {
+            1u64
+        }, size: data.len as u64, blksize: 4096u64 }
+        return unwrapLen(plan9.EncodeRgetattr(out, tag, &attr))
+    }
+    if hdr.msg_type == plan9.P9_TREADDIR {
+        let dRes = plan9.DecodeTreaddir(req)
+        if dRes.err != 0 {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EINVAL))
+        }
+        let dreq = dRes.val
+        let qOpt = p9FindFid(sess, dreq.fid)
+        if qOpt.is_none() {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_EBADF))
+        }
+        if !IsDirQid(qOpt.val) {
+            return unwrapLen(plan9.EncodeRlerror(out, tag, plan9.P9_ENOTDIR))
+        }
+        var maxBytes: usize = 256
+        if sess.msize > 11u32 {
+            maxBytes = (sess.msize - 11u32) as usize
+        }
+        if (dreq.count as usize) < maxBytes {
+            maxBytes = dreq.count as usize
+        }
+        var entries: [4096]u8
+        let cap = if maxBytes < entries.len {
+            maxBytes
+        } else {
+            entries.len
+        }
+        let n = encodeDirListing(ns, qOpt.val, dreq.offset, cap, entries[..])
+        return unwrapLen(plan9.EncodeRreaddir(out, tag, entries[0..n]))
     }
     if hdr.msg_type == plan9.P9_TREAD {
         let rRes = plan9.DecodeTread(req)
@@ -307,20 +651,37 @@ func HandleSimple9PFrame(req: []u8, url: []u8, a11y: []u8, md: []u8, policy_json
     return n
 }
 
-// One complete tool call per write. The control file grants only click and
-// type, never script evaluation or arbitrary navigation.
+// One complete tool call per write. Never grants script evaluation or
+// arbitrary navigation. In review mode only try_actions is accepted.
 func ParseWrite(sess: &P9Session, frame: []u8, policy: &protocol.PolicyEnvelope, act: &mut ToolAction) -> ?usize {
+    return ParseWriteMode(sess, frame, policy, false, act)
+}
+
+func ParseWriteMode(sess: &P9Session, frame: []u8, policy: &protocol.PolicyEnvelope, review: bool, act: &mut ToolAction) -> ?usize {
     let write = plan9.DecodeTwrite(frame)
-    if write.err != 0 || write.val.offset != 0u64 || !policy.allow_mutate {
+    if write.err != 0 || write.val.offset != 0u64 {
         return none
     }
     let q = p9FindFid(sess, write.val.fid)
-    if q.is_none() || q.val != Q_ACT {
+    if q.is_none() || DynamicFileQid(q.val) != Q_ACT {
         return none
     }
     let body = frame[write.val.data_start..frame.len]
     var err: []u8 = b""
-    if ParseToolCall(policy, body, act, &mut err) != MCP_OK || (act.kind != ACT_CLICK && act.kind != ACT_TYPE) {
+    if ParseToolCall(policy, body, act, &mut err) != MCP_OK {
+        return none
+    }
+    if review {
+        if act.kind != ACT_TRY {
+            return none
+        }
+        return some(body.len)
+    }
+    if !policy.allow_mutate {
+        return none
+    }
+    let ok = act.kind == ACT_CLICK || act.kind == ACT_TYPE || act.kind == ACT_SELECT || act.kind == ACT_KEY || act.kind == ACT_SCROLL
+    if !ok {
         return none
     }
     return some(body.len)

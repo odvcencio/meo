@@ -1,6 +1,7 @@
 pkg main
 
 import (
+    meo.agent
     meo.protocol
     std.cell
     std.text
@@ -89,15 +90,24 @@ func anonymousRead(broker: &mut cell.CellHandle, origin: []u8, url: []u8, kind: 
     }
     corsAttempts += 1
     let reply = ipcCall(broker, protocol.OP_NET_FETCH, kind << 1u8, req[..bytes], fetchReply[..body.len - skip + 4096])
+    let methodByte = if mode.len > 0 && (mode[0] & 3u8) != 0u8 {
+        agent.NET_METHOD_POST
+    } else {
+        agent.NET_METHOD_GET
+    }
     if reply.is_none() || reply.val.len < 2 {
+        agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, methodByte, kind, url, 0u16, 0, false, false, false)
         return 0
     }
+    let stCode = protocol.GetU16Le(reply.val, 0)
     var final: [2048]u8
     var end: usize
     let got = unpackFetch(&policy, reply.val, body[skip..], final[..], &mut end)
     if got.is_none() || !text.Equal(final[..end], url) {
+        agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, methodByte, kind, url, stCode, 0, false, false, false)
         return 0
     }
+    agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, methodByte, kind, url, stCode, got.val.len, true, false, false)
     corsReplies += 1
     corsTotal += got.val.len
     if api {

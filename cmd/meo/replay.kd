@@ -22,6 +22,98 @@ var recordLoads: bool
 
 var recording: usize
 
+var trialRecordings: [3]Recording
+
+var trialRecordingSlot: usize
+
+var activeTrialSlot: i32 = -1
+
+func clearTrialRecording(slot: usize) {
+    if slot >= trialRecordings.len {
+        return
+    }
+    let r = &mut trialRecordings[slot]
+    for j in 0..r.used {
+        r.bytes[j] = 0
+    }
+    r.owner = 0
+    r.flags = 0
+    r.document = 0
+    r.used = 0
+}
+
+func copyTrialRecording(dst: usize, src: usize) {
+    if dst >= trialRecordings.len || src >= trialRecordings.len || dst == src {
+        return
+    }
+    clearTrialRecording(dst)
+    let s = &trialRecordings[src]
+    if s.owner == 0 || s.used > trialRecordings[dst].bytes.len {
+        return
+    }
+    let d = &mut trialRecordings[dst]
+    d.owner = s.owner
+    d.flags = s.flags
+    d.document = s.document
+    d.used = text.Put(d.bytes[..], 0, s.bytes[..s.used])
+}
+
+func beginTrialRecording(slot: usize, payload: []u8, flags: u8) {
+    if slot >= trialRecordings.len {
+        return
+    }
+    clearTrialRecording(slot)
+    let r = &mut trialRecordings[slot]
+    if payload.len > r.bytes.len {
+        return
+    }
+    r.owner = 1u32
+    r.flags = flags
+    r.document = text.Put(r.bytes[..], 0, payload)
+    r.used = r.document
+    trialRecordingSlot = slot + 1
+}
+
+func finishTrialRecording(ok: bool) {
+    if trialRecordingSlot > 0 {
+        let slot = trialRecordingSlot - 1
+        trialRecordingSlot = 0
+        if !ok {
+            clearTrialRecording(slot)
+        }
+    }
+}
+
+func restoreTrialCheckpoint(slot: usize, origin: &mut cell.CellHandle, url: []u8) -> bool uses /proc:exec {
+    if slot >= trialRecordings.len {
+        return false
+    }
+    let r = &trialRecordings[slot]
+    if r.owner == 0 {
+        return false
+    }
+    var request: [protocol.PAIR_BYTES]u8
+    if previewEnabled && (previewBytes == 0 || ipcCall(origin, protocol.OP_PREVIEW_RUNTIME, 0u8, previewBundle[..previewBytes], request[..]).is_none()) {
+        return false
+    }
+    let flags = r.flags | protocol.TRIAL_DOCUMENT
+    var next = ipcCall(origin, protocol.OP_LOAD_DOC, flags, r.bytes[..r.document], request[..])
+    var pos = r.document
+    while next.is_some() && next.val.len > 0 {
+        var rFlags: u8
+        let reply = protocol.ReplayReply(r.bytes[..r.used], &mut pos, next.val, &mut rFlags)
+        if reply.is_none() {
+            return false
+        }
+        next = ipcCall(origin, protocol.OP_RESOURCE, rFlags, reply.val, request[..])
+    }
+    if next.is_none() || pos != r.used {
+        return false
+    }
+    let hash = text.FindByte(url, 35)
+    return hash.is_none() || jumpTo(origin, url[hash.val + 1..])
+}
+
 func dropRecording(id: u32) {
     for i in 0..recordings.len {
         let r = &mut recordings[i]
@@ -73,6 +165,15 @@ func rememberReply(request: []u8, flags: u8, reply: []u8) {
         let end = protocol.AppendReply(r.bytes[..], r.used, request, flags, reply)
         if end == 0 {
             finishRecording(false)
+        } else {
+            r.used = end
+        }
+    }
+    if trialRecordingSlot > 0 {
+        let r = &mut trialRecordings[trialRecordingSlot - 1]
+        let end = protocol.AppendReply(r.bytes[..], r.used, request, flags, reply)
+        if end == 0 {
+            finishTrialRecording(false)
         } else {
             r.used = end
         }

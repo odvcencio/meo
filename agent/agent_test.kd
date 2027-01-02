@@ -308,3 +308,100 @@ test "agents can page the document and inspect choices before mutation is grante
     assert(ParseToolCall(&p, b"{\"name\":\"scroll_to\",\"arguments\":{\"ref\":\"e5\",\"y\":1}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
     assert(ParseToolCall(&p, b"{\"name\":\"select_option\",\"arguments\":{\"ref\":\"e1\",\"value\":\"vi\",\"label\":\"en\"}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
 }
+
+test "NetLog sanitizes URLs, filters by tab and since_seq, and emits valid JSON" {
+    var log: NetLog
+    RecordNet(&mut log, 0u32, NET_METHOD_GET, 0u8, b"https://user:pass@app.example/path?a=1#frag", 200u16, 128, true, false, true)
+    RecordNet(&mut log, 1u32, NET_METHOD_POST, protocol.PAGE_POST, b"https://other.example/submit", 200u16, 64, true, false, false)
+    var out: [4096]u8
+    let n = FormatNetLogJson(&log, some(0u32), 0u32, 10, out[..])
+    let s = out[0..n].as_str()
+    assert(validObject(out[0..n]))
+    assert(str.contains(s, "https://app.example/path?a=1"))
+    assert(!str.contains(s, "pass") && !str.contains(s, "#frag"))
+    assert(str.contains(s, "\"vault_auth\":true") && !str.contains(s, "other.example"))
+    let n2 = FormatNetLogJson(&log, none, 1u32, 10, out[..])
+    let s2 = out[0..n2].as_str()
+    assert(str.contains(s2, "other.example") && !str.contains(s2, "app.example"))
+}
+
+test "ReceiptLog chains SHA-256 digests and detects any tampering" {
+    var log: ReceiptLog
+    InitReceiptLog(&mut log, b"{\"allow_mutate\":false}", 1000u64)
+    var e = MakeReceipt(b"review_apply", b"applied", 0u32, 2u32, 1u32, 3u32, 1u32, 0u32, 200u16, false, true, b"POST", b"https://app.example/form", 1010u64)
+    Sha256Bytes(b"q=kuda", &mut e.body_sha256)
+    AppendReceipt(&mut log, &e)
+    assert(log.count == 2 && VerifyReceiptChain(&log))
+    var out: [8192]u8
+    let n = FormatReceiptJson(&log, out[..])
+    assert(validObject(out[0..n]) && str.contains(out[0..n].as_str(), "\"verified\":true"))
+    // Tamper with recorded URL -> chain verification MUST fail.
+    log.entries[1].url[0] ^= 1u8
+    assert(!VerifyReceiptChain(&log))
+    let nBad = FormatReceiptJson(&log, out[..])
+    assert(str.contains(out[0..nBad].as_str(), "\"verified\":false"))
+}
+
+test "9P2000.L dynamic namespace supports tabs, trials, root files, getattr, readdir and expanded act writes" {
+    var ns = EmptyP9Ns()
+    ns.tab_ids[0] = 0u32
+    ns.tab_ids[1] = 2u32
+    ns.tab_count = 2
+    ns.trial_ids[0] = 5u32
+    ns.trial_count = 1
+    assert(LookupQidWithNs(&ns, Q_ROOT, b"trials") == Q_TRIALS)
+    assert(LookupQidWithNs(&ns, Q_ROOT, b"events") == Q_EVENTS)
+    assert(LookupQidWithNs(&ns, Q_ROOT, b"receipt") == Q_RECEIPT)
+    let tab2 = LookupQidWithNs(&ns, Q_TABS, b"2")
+    assert(IsDynamicTabQid(tab2) && DynamicId(tab2) == 2u32 && IsDirQid(tab2))
+    assert(DynamicFileQid(LookupQidWithNs(&ns, tab2, b"tools")) == Q_TOOLS)
+    assert(DynamicFileQid(LookupQidWithNs(&ns, tab2, b"net")) == Q_NET)
+    let tr5 = LookupQidWithNs(&ns, Q_TRIALS, b"5")
+    assert(IsDynamicTrialQid(tr5) && DynamicId(tr5) == 5u32 && IsDirQid(tr5))
+    assert(DynamicFileQid(LookupQidWithNs(&ns, tr5, b"diff")) == Q_DIFF)
+    // TGETATTR + TREADDIR on root.
+    var sess: P9Session
+    InitP9Session(&mut sess)
+    assert(p9BindFid(&mut sess, 1u32, Q_ROOT))
+    var req: [512]u8
+    var resp: [2048]u8
+    let gn = plan9.EncodeTgetattr(req[..], 1u16, 1u32, 0x7ffu64).val
+    let gr = HandleFrameWithNs(&mut sess, &ns, req[0..gn], b"", resp[..])
+    assert(gr > 0 && plan9.ParseHeader(resp[0..gr]).val.msg_type == plan9.P9_RGETATTR)
+    let dn = plan9.EncodeTreaddir(req[..], 2u16, 1u32, 0u64, 1024u32).val
+    let dr = HandleFrameWithNs(&mut sess, &ns, req[0..dn], b"", resp[..])
+    assert(dr > 0 && plan9.ParseHeader(resp[0..dr]).val.msg_type == plan9.P9_RREADDIR)
+    let entries = plan9.DecodeRreaddir(resp[0..dr]).val
+    assert(entries.len > 0 && str.contains(entries.as_str(), "receipt") && str.contains(entries.as_str(), "trials"))
+    // Expanded act writes + review-mode try_actions gating.
+    assert(p9BindFid(&mut sess, 9u32, Q_ACT))
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    let tryWrite = plan9.EncodeTwrite(req[..], 3u16, 9u32, 0u64, b"{\"name\":\"try_actions\",\"arguments\":{\"steps\":[{\"name\":\"click\",\"ref\":\"e1\"}]}}").val
+    assert(ParseWriteMode(&sess, req[0..tryWrite], &p, true, &mut act).is_some())
+    assert(ParseWriteMode(&sess, req[0..tryWrite], &p, false, &mut act).is_none())
+    p.allow_mutate = true
+    let keyWrite = plan9.EncodeTwrite(req[..], 4u16, 9u32, 0u64, b"{\"name\":\"press_key\",\"arguments\":{\"key\":\"Enter\"}}").val
+    assert(ParseWriteMode(&sess, req[0..keyWrite], &p, false, &mut act).is_some() && act.kind == ACT_KEY)
+    let scrollWrite = plan9.EncodeTwrite(req[..], 5u16, 9u32, 0u64, b"{\"name\":\"scroll_to\",\"arguments\":{\"y\":42}}").val
+    assert(ParseWriteMode(&sess, req[0..scrollWrite], &p, false, &mut act).is_some() && act.kind == ACT_SCROLL)
+    // Review mode still rejects live clicks even if allow_mutate=true.
+    let clickWrite = plan9.EncodeTwrite(req[..], 6u16, 9u32, 0u64, b"{\"name\":\"click\",\"arguments\":{\"ref\":\"e1\"}}").val
+    assert(ParseWriteMode(&sess, req[0..clickWrite], &p, true, &mut act).is_none())
+}
+
+test "new MCP tools parse net log, console, wait_for, page tools, fork_trial, receipt and annotated screenshots" {
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    var msg: []u8 = b""
+    assert(validObject(ToolsListJson()))
+    assert(ParseToolCall(&p, b"{\"name\":\"get_net_log\",\"arguments\":{\"since_seq\":3,\"limit\":8,\"all_tabs\":true}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_NET_LOG && act.ref_id == 3 && act.number == 8 && act.advance)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_console\",\"arguments\":{\"trial_id\":2}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_CONSOLE && act.trial == 2)
+    assert(ParseToolCall(&p, b"{\"name\":\"list_page_tools\",\"arguments\":{\"trial_id\":4}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_PAGE_TOOLS && act.trial == 4)
+    assert(ParseToolCall(&p, b"{\"name\":\"wait_for\",\"arguments\":{\"text\":\"done\",\"role\":\"button\",\"timeout_ms\":250}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_WAIT_FOR && act.number == 250)
+    assert(ParseToolCall(&p, b"{\"name\":\"wait_for\",\"arguments\":{\"timeout_ms\":9999}}", &mut act, &mut msg) == MCP_ERR_BAD_REQ)
+    assert(ParseToolCall(&p, b"{\"name\":\"fork_trial\",\"arguments\":{\"id\":2}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_FORK_TRIAL && act.number == 2)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_receipt\"}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_RECEIPT)
+    assert(ParseToolCall(&p, b"{\"name\":\"get_screenshot\",\"arguments\":{\"trial_id\":3,\"annotate\":true}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_SCREENSHOT && act.trial == 3 && act.advance)
+    assert(ParseToolCall(&p, b"{\"name\":\"compare_tabs\",\"arguments\":{\"trial_id\":2,\"other_trial_id\":1}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_COMPARE && act.trial == 2 && act.number == 1 && act.advance)
+}

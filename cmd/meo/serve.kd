@@ -259,7 +259,7 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
 
 // Resolve the fid on each read. A PNG is a snapshot from offset zero so a
 // repaint between two small reads cannot splice different frames together.
-func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: &mut [2048]u8, urlLen: &mut usize, fb: &compositor.Framebuffer, mut png: []mut u8, pngLen: &mut usize, mut scratch: []mut u8, dirty: &mut bool) uses /factotum:ctl, /rand:ro, /clock:ro, /net:rw, /fs:ro, /proc:exec {
+func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, policy: &protocol.PolicyEnvelope, url: &mut [2048]u8, urlLen: &mut usize, fb: &compositor.Framebuffer, mut png: []mut u8, pngLen: &mut usize, mut scratch: []mut u8, dirty: &mut bool) uses /factotum:ctl, /rand:ro, /clock:ro, /net:rw, /fs:rw, /proc:exec {
     var tx: [8192]u8
     var pos: usize
     while client.have - pos >= 4 {
@@ -274,32 +274,153 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
         let frame = client.bytes[pos..pos + length]
         let q = agent.ReadQid(sess, frame)
         var data: []u8 = b""
-        if q == agent.Q_URL {
-            data = url[0..* urlLen]
-        } else if q == agent.Q_POLICY {
-            let n = activePolicy(policy, scratch)
+        if q == agent.Q_EVENTS {
+            let n = formatEventsJson(scratch)
             data = scratch[0..n]
-        } else if q == agent.Q_A11Y {
-            data = ipcCall(origin, protocol.OP_QUERY_A11Y, 1u8, b"", scratch) ?? b""
-        } else if q == agent.Q_MARKDOWN {
-            data = ipcCall(origin, protocol.OP_QUERY_MARKDOWN, 0u8, b"", scratch) ?? b""
-        } else if q == agent.Q_CONSOLE {
-            data = ipcCall(origin, protocol.OP_QUERY_CONSOLE, 0u8, b"", scratch) ?? b""
-        } else if q == agent.Q_SHOT {
-            let read = plan9.DecodeTread(frame)
-            if *pngLen == 0 || read.val.offset == 0u64 {
-                *pngLen = compositor.EncodePng(fb, png)
+        } else if q == agent.Q_RECEIPT {
+            let n = agent.FormatReceiptJson(&receiptLog, scratch)
+            data = scratch[0..n]
+        } else if agent.IsDynamicTrialQid(q) {
+            let tid = agent.DynamicId(q)
+            let fid = agent.DynamicFileQid(q)
+            let idx = trialIndex(tid)
+            if idx < desk.review.count && trialCells[idx].owned {
+                if fid == agent.Q_URL {
+                    let t = &desk.review.trials[idx]
+                    data = t.page[0..t.pageLen]
+                } else if fid == agent.Q_A11Y {
+                    data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_A11Y, 1u8, b"", scratch) ?? b""
+                } else if fid == agent.Q_MARKDOWN {
+                    data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_MARKDOWN, 0u8, b"", scratch) ?? b""
+                } else if fid == agent.Q_CONSOLE {
+                    data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_CONSOLE, 0u8, b"", scratch) ?? b""
+                } else if fid == agent.Q_TABLES {
+                    data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_TABLES, 0u8, b"", scratch) ?? b""
+                } else if fid == agent.Q_STATUS {
+                    let n = trialStatus(scratch)
+                    data = scratch[0..n]
+                } else if fid == agent.Q_DIFF {
+                    let page = &outcomes[idx]
+                    let n = agent.TabDiff(initial.bytes[4..initial.size], page.bytes[4..page.size], desk.review.source, tid, false, false, scratch)
+                    data = scratch[0..n]
+                } else if fid == agent.Q_SHOT {
+                    if captureCellSoftware(&mut trialCells[idx], compositor.PageWidth(&desk), false) {
+                        *pngLen = compositor.EncodePng(&shotFb, png)
+                        data = png[0..* pngLen]
+                    }
+                }
             }
-            data = png[0..* pngLen]
+        } else {
+            let dynTab = agent.IsDynamicTabQid(q)
+            let tabId = if dynTab {
+                agent.DynamicId(q)
+            } else {
+                desk.tabs[desk.active].id
+            }
+            let fid = agent.DynamicFileQid(q)
+            var slot = desk.active
+            var foundSlot = !dynTab
+            if dynTab {
+                for si in 0..desk.count {
+                    if desk.tabs[si].id == tabId {
+                        slot = si
+                        foundSlot = true
+                        break
+                    }
+                }
+            }
+            let targetCell = if !foundSlot {
+                origin
+            } else if slot == desk.active {
+                origin
+            } else {
+                &mut parked[slot]
+            }
+            if !foundSlot {
+                data = b""
+            } else if fid == agent.Q_URL {
+                if slot == desk.active {
+                    data = url[0..* urlLen]
+                } else {
+                    let t = &desk.tabs[slot]
+                    data = t.entries[t.index].bytes[0..t.entries[t.index].len]
+                }
+            } else if fid == agent.Q_POLICY {
+                let n = activePolicy(policy, scratch)
+                data = scratch[0..n]
+            } else if fid == agent.Q_A11Y {
+                data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 1u8, b"", scratch) ?? b""
+            } else if fid == agent.Q_MARKDOWN {
+                data = ipcCall(targetCell, protocol.OP_QUERY_MARKDOWN, 0u8, b"", scratch) ?? b""
+            } else if fid == agent.Q_CONSOLE {
+                data = ipcCall(targetCell, protocol.OP_QUERY_CONSOLE, 0u8, b"", scratch) ?? b""
+            } else if fid == agent.Q_NET {
+                let n = agent.FormatNetLogJson(&netLog, some(tabId), 0u32, 64, scratch)
+                data = scratch[0..n]
+            } else if fid == agent.Q_TABLES {
+                data = ipcCall(targetCell, protocol.OP_QUERY_TABLES, 0u8, b"", scratch) ?? b""
+            } else if fid == agent.Q_TOOLS {
+                data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 6u8, b"", scratch) ?? b""
+            } else if fid == agent.Q_FORMS {
+                data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 2u8, b"\x00\x00\x00\x00\x04\x00\x00\x00form", scratch) ?? b""
+            } else if fid == agent.Q_SHOT {
+                let read = plan9.DecodeTread(frame)
+                if slot == desk.active {
+                    if *pngLen == 0 || (read.err == 0 && read.val.offset == 0u64) {
+                        *pngLen = compositor.EncodePng(fb, png)
+                    }
+                    data = png[0..* pngLen]
+                } else if captureCellSoftware(targetCell, compositor.PageWidth(&desk), false) {
+                    *pngLen = compositor.EncodePng(&shotFb, png)
+                    data = png[0..* pngLen]
+                }
+            }
         }
         var n: usize
+        let p9ns = buildP9Namespace()
         if frame[4] == plan9.P9_TWRITE {
             let tag = protocol.GetU16Le(frame, 5)
             var act: agent.ToolAction
-            let action = agent.ParseWrite(sess, frame, policy, &mut act)
+            let action = agent.ParseWriteMode(sess, frame, policy, desk.review.enabled, &mut act)
             if action.is_none() || (act.if_tab.is_some() && act.if_tab.val != desk.tabs[desk.active].id) {
                 compositor.Record(&mut desk, "9P", "Write denied", desk.tabs[desk.active].id, false)
                 n = plan9.EncodeRlerror(tx[..], tag, plan9.P9_EACCES).val
+            } else if act.kind == agent.ACT_TRY {
+                let _rn = trialTool(&act, policy, origin, scratch, dirty)
+                let ok = str.starts_with(scratch.as_str(), "{\"ok\":true")
+                compositor.Record(&mut desk, "9P", "Try offline", desk.tabs[desk.active].id, ok)
+                if ok {
+                    n = plan9.EncodeRwrite(tx[..], tag, action.val as u32).val
+                } else {
+                    n = plan9.EncodeRlerror(tx[..], tag, plan9.P9_EIO).val
+                }
+            } else if act.kind == agent.ACT_KEY {
+                *dirty = true
+                let ok = interact(protocol.OP_ACT_KEY, act.arg_buf[..1], policy, origin, broker, url, urlLen)
+                compositor.Record(&mut desk, "9P", toolLabel(act.kind), desk.tabs[desk.active].id, ok)
+                n = if ok {
+                    plan9.EncodeRwrite(tx[..], tag, action.val as u32).val
+                } else {
+                    plan9.EncodeRlerror(tx[..], tag, plan9.P9_EIO).val
+                }
+            } else if act.kind == agent.ACT_SCROLL {
+                *dirty = true
+                var ok = false
+                if act.ref_id != 0 {
+                    var ref: [4]u8
+                    var reply: [8]u8
+                    protocol.PutU32Le(ref[..], 0, act.ref_id)
+                    ok = ipcCall(origin, protocol.OP_SCROLL, 1u8, ref[..], reply[..]).is_some()
+                } else {
+                    desk.scrollTo = act.number as i32
+                    ok = windowStep(compositor.SCROLL, policy, origin, broker, url, urlLen)
+                }
+                compositor.Record(&mut desk, "9P", toolLabel(act.kind), desk.tabs[desk.active].id, ok)
+                n = if ok {
+                    plan9.EncodeRwrite(tx[..], tag, action.val as u32).val
+                } else {
+                    plan9.EncodeRlerror(tx[..], tag, plan9.P9_EIO).val
+                }
             } else {
                 *dirty = true
                 let ok = mutate(&act, policy, origin, broker, url, urlLen)
@@ -311,7 +432,7 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
                 }
             }
         } else {
-            n = agent.HandleFrameData(sess, frame, data, tx[..])
+            n = agent.HandleFrameWithNs(sess, &p9ns, frame, data, tx[..])
         }
         var sent: usize
         while sent < n {

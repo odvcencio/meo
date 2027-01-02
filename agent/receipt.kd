@@ -1,0 +1,284 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.crypto
+    std.hex
+    std.text
+)
+
+const MAX_RECEIPTS: usize = 64
+
+struct ReceiptEntry {
+    seq: u32,
+    timestamp_sec: u64,
+    prev_hash: [32]u8,
+    entry_hash: [32]u8,
+    kind: [24]u8,
+    kind_len: usize,
+    decision: [16]u8,
+    decision_len: usize,
+    tab_id: u32,
+    trial_id: u32,
+    parent_id: u32,
+    steps: u32,
+    field_count: u32,
+    site_fields: u32,
+    status: u16,
+    cross_origin: bool,
+    vault_auth: bool,
+    method: [8]u8,
+    method_len: usize,
+    url: [256]u8,
+    url_len: usize,
+    body_sha256: [32]u8,
+    before_sha256: [32]u8,
+    after_sha256: [32]u8,
+}
+
+struct ReceiptLog {
+    entries: [64]ReceiptEntry,
+    count: usize,
+    next_seq: u32,
+    head_hash: [32]u8,
+}
+
+func Sha256Bytes(data: []u8, out: &mut [32]u8) {
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut d)
+    for i in 0..32 {
+        out[i] = d.bytes[i]
+    }
+}
+
+func hashU32(st: &mut crypto.Sha256State, v: u32) {
+    var b: [4]u8
+    protocol.PutU32Le(b[..], 0, v)
+    crypto.Sha256Update(st, b[..])
+}
+
+func hashU64(st: &mut crypto.Sha256State, v: u64) {
+    var b: [8]u8
+    protocol.PutU32Le(b[..], 0, (v & 0xffffffffu64) as u32)
+    protocol.PutU32Le(b[..], 4, (v >> 32u64) as u32)
+    crypto.Sha256Update(st, b[..])
+}
+
+func hashField(st: &mut crypto.Sha256State, data: []u8) {
+    hashU32(st, data.len as u32)
+    crypto.Sha256Update(st, data)
+}
+
+func computeEntryHash(e: &ReceiptEntry, prev: []u8, out: &mut [32]u8) {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"MEO-RECEIPT-V1\x00")
+    crypto.Sha256Update(&mut st, prev[0..32])
+    hashU32(&mut st, e.seq)
+    hashU64(&mut st, e.timestamp_sec)
+    hashField(&mut st, e.kind[0..e.kind_len])
+    hashField(&mut st, e.decision[0..e.decision_len])
+    hashU32(&mut st, e.tab_id)
+    hashU32(&mut st, e.trial_id)
+    hashU32(&mut st, e.parent_id)
+    hashU32(&mut st, e.steps)
+    hashU32(&mut st, e.field_count)
+    hashU32(&mut st, e.site_fields)
+    hashU32(&mut st, e.status as u32)
+    var flags: [1]u8
+    flags[0] = (if e.cross_origin {
+        1u8
+    } else {
+        0u8
+    }) | (if e.vault_auth {
+        2u8
+    } else {
+        0u8
+    })
+    crypto.Sha256Update(&mut st, flags[..])
+    hashField(&mut st, e.method[0..e.method_len])
+    hashField(&mut st, e.url[0..e.url_len])
+    crypto.Sha256Update(&mut st, e.body_sha256[..])
+    crypto.Sha256Update(&mut st, e.before_sha256[..])
+    crypto.Sha256Update(&mut st, e.after_sha256[..])
+    var d: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut d)
+    for i in 0..32 {
+        out[i] = d.bytes[i]
+    }
+}
+
+func MakeReceipt(kind: []u8, decision: []u8, tab_id: u32, trial_id: u32, parent_id: u32, steps: u32, field_count: u32, site_fields: u32, status: u16, cross_origin: bool, vault_auth: bool, method: []u8, url: []u8, now_sec: u64) -> ReceiptEntry {
+    var e: ReceiptEntry
+    e.timestamp_sec = now_sec
+    let kCap = if kind.len < e.kind.len {
+        kind.len
+    } else {
+        e.kind.len
+    }
+    e.kind_len = text.Put(e.kind[..], 0, kind[..kCap])
+    let dCap = if decision.len < e.decision.len {
+        decision.len
+    } else {
+        e.decision.len
+    }
+    e.decision_len = text.Put(e.decision[..], 0, decision[..dCap])
+    e.tab_id = tab_id
+    e.trial_id = trial_id
+    e.parent_id = parent_id
+    e.steps = steps
+    e.field_count = field_count
+    e.site_fields = site_fields
+    e.status = status
+    e.cross_origin = cross_origin
+    e.vault_auth = vault_auth
+    let mCap = if method.len < e.method.len {
+        method.len
+    } else {
+        e.method.len
+    }
+    e.method_len = text.Put(e.method[..], 0, method[..mCap])
+    e.url_len = sanitizeAuditUrl(url, e.url[..])
+    return e
+}
+
+func AppendReceipt(log: &mut ReceiptLog, raw: &ReceiptEntry) {
+    if log.count >= MAX_RECEIPTS {
+        return
+    }
+    var e = *raw
+    log.next_seq += 1u32
+    e.seq = log.next_seq
+    for i in 0..32 {
+        e.prev_hash[i] = log.head_hash[i]
+    }
+    var digest: [32]u8
+    computeEntryHash(&e, e.prev_hash[..], &mut digest)
+    for i in 0..32 {
+        e.entry_hash[i] = digest[i]
+        log.head_hash[i] = digest[i]
+    }
+    log.entries[log.count] = e
+    log.count += 1
+}
+
+func InitReceiptLog(log: &mut ReceiptLog, policy_json: []u8, now_sec: u64) {
+    log.count = 0
+    log.next_seq = 0u32
+    for i in 0..32 {
+        log.head_hash[i] = 0u8
+    }
+    var genesis = MakeReceipt(b"policy_init", b"active", 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u16, false, false, b"", b"", now_sec)
+    Sha256Bytes(policy_json, &mut genesis.body_sha256)
+    AppendReceipt(log, &genesis)
+}
+
+func VerifyReceiptChain(log: &ReceiptLog) -> bool {
+    var prev: [32]u8
+    for i in 0..log.count {
+        let e = &log.entries[i]
+        if e.seq != (i + 1) as u32 {
+            return false
+        }
+        if !crypto.ConstTimeEq(e.prev_hash[..], prev[..]) {
+            return false
+        }
+        var expected: [32]u8
+        computeEntryHash(e, prev[..], &mut expected)
+        if !crypto.ConstTimeEq(e.entry_hash[..], expected[..]) {
+            return false
+        }
+        for k in 0..32 {
+            prev[k] = expected[k]
+        }
+    }
+    return crypto.ConstTimeEq(log.head_hash[..], prev[..])
+}
+
+func appendHex32(mut out: []mut u8, at: usize, digest: []u8) -> usize {
+    var hx: [64]u8
+    if hex.Encode(digest[0..32], hx[..]).err != 0 {
+        return at
+    }
+    return text.Put(out, at, hx[..])
+}
+
+func FormatReceiptJson(log: &ReceiptLog, mut out: []mut u8) -> usize {
+    let ok = VerifyReceiptChain(log)
+    var p = text.Put(out, 0, if ok {
+        b"{\"ok\":true,\"verified\":true,\"count\":"
+    } else {
+        b"{\"ok\":true,\"verified\":false,\"count\":"
+    })
+    p = protocol.appendU32Ascii(out, p, log.count as u32)
+    p = text.Put(out, p, b",\"head_hash\":\"")
+    p = appendHex32(out, p, log.head_hash[..])
+    p = text.Put(out, p, b"\",\"entries\":[")
+    for i in 0..log.count {
+        let e = &log.entries[i]
+        if p + 1024 + e.url_len * 2 > out.len {
+            break
+        }
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"seq\":")
+        p = protocol.appendU32Ascii(out, p, e.seq)
+        p = text.Put(out, p, b",\"ts\":")
+        p = protocol.appendU32Ascii(out, p, e.timestamp_sec as u32)
+        p = text.Put(out, p, b",\"kind\":\"")
+        p = protocol.AppendJsonEscaped(out, p, e.kind[0..e.kind_len])
+        p = text.Put(out, p, b"\",\"decision\":\"")
+        p = protocol.AppendJsonEscaped(out, p, e.decision[0..e.decision_len])
+        p = text.Put(out, p, b"\",\"tab\":")
+        p = protocol.appendU32Ascii(out, p, e.tab_id)
+        p = text.Put(out, p, b",\"trial\":")
+        p = protocol.appendU32Ascii(out, p, e.trial_id)
+        if e.parent_id != 0u32 {
+            p = text.Put(out, p, b",\"parent_trial\":")
+            p = protocol.appendU32Ascii(out, p, e.parent_id)
+        }
+        p = text.Put(out, p, b",\"steps\":")
+        p = protocol.appendU32Ascii(out, p, e.steps)
+        if e.field_count != 0u32 {
+            p = text.Put(out, p, b",\"fields\":")
+            p = protocol.appendU32Ascii(out, p, e.field_count)
+        }
+        if e.site_fields != 0u32 {
+            p = text.Put(out, p, b",\"site_fields\":")
+            p = protocol.appendU32Ascii(out, p, e.site_fields)
+        }
+        if e.status != 0u16 {
+            p = text.Put(out, p, b",\"status\":")
+            p = protocol.appendU32Ascii(out, p, e.status as u32)
+        }
+        if e.cross_origin {
+            p = text.Put(out, p, b",\"cross_origin\":true")
+        }
+        if e.vault_auth {
+            p = text.Put(out, p, b",\"vault_auth\":true")
+        }
+        if e.method_len > 0 {
+            p = text.Put(out, p, b",\"method\":\"")
+            p = protocol.AppendJsonEscaped(out, p, e.method[0..e.method_len])
+            p = text.Put(out, p, b"\"")
+        }
+        if e.url_len > 0 {
+            p = text.Put(out, p, b",\"url\":\"")
+            p = protocol.AppendJsonEscaped(out, p, e.url[0..e.url_len])
+            p = text.Put(out, p, b"\"")
+        }
+        p = text.Put(out, p, b",\"prev_hash\":\"")
+        p = appendHex32(out, p, e.prev_hash[..])
+        p = text.Put(out, p, b"\",\"entry_hash\":\"")
+        p = appendHex32(out, p, e.entry_hash[..])
+        p = text.Put(out, p, b"\",\"body_sha256\":\"")
+        p = appendHex32(out, p, e.body_sha256[..])
+        p = text.Put(out, p, b"\",\"before_sha256\":\"")
+        p = appendHex32(out, p, e.before_sha256[..])
+        p = text.Put(out, p, b"\",\"after_sha256\":\"")
+        p = appendHex32(out, p, e.after_sha256[..])
+        p = text.Put(out, p, b"\"}")
+    }
+    return text.Put(out, p, b"]}")
+}

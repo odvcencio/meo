@@ -1,0 +1,157 @@
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.text
+)
+
+const (
+    NET_METHOD_GET: u8 = 0u8
+    NET_METHOD_POST: u8 = 1u8
+    NET_METHOD_OPTIONS: u8 = 2u8
+    MAX_NET_EVENTS: usize = 64
+)
+
+// Sanitized per-request audit record. Never stores cookies, Authorization
+// headers, request bodies, or userinfo credentials.
+struct NetEvent {
+    seq: u32,
+    tab_id: u32,
+    method: u8,
+    kind: u8,
+    status: u16,
+    bytes: u32,
+    allowed: bool,
+    cached: bool,
+    vault_auth: bool,
+    url: [256]u8,
+    url_len: usize,
+}
+
+struct NetLog {
+    events: [64]NetEvent,
+    count: usize,
+    next_seq: u32,
+}
+
+func sanitizeAuditUrl(raw: []u8, mut out: []mut u8) -> usize {
+    // Strip fragment and stop before userinfo tricks if any.
+    var end = raw.len
+    for i in 0..raw.len {
+        if raw[i] == 35u8 {
+            end = i
+            break
+        }
+    }
+    var start: usize
+    let scheme = text.Find(raw[0..end], b"://")
+    if scheme.is_some() {
+        let authStart = scheme.val + 3
+        var authEnd = end
+        for i in authStart..end {
+            if raw[i] == 47u8 || raw[i] == 63u8 {
+                authEnd = i
+                break
+            }
+        }
+        let at = text.FindByte(raw[authStart..authEnd], 64u8)
+        if at.is_some() {
+            // Copy scheme + "://" then skip userinfo.
+            var p = text.Put(out, 0, raw[0..authStart])
+            let rem = end - (authStart + at.val + 1)
+            let take = if rem > out.len - p {
+                out.len - p
+            } else {
+                rem
+            }
+            return text.Put(out, p, raw[authStart + at.val + 1..authStart + at.val + 1 + take])
+        }
+    }
+    let take = if end - start > out.len {
+        out.len
+    } else {
+        end - start
+    }
+    return text.Put(out, 0, raw[start..start + take])
+}
+
+func RecordNet(log: &mut NetLog, tab_id: u32, method: u8, kind: u8, url: []u8, status: u16, bytes: usize, allowed: bool, cached: bool, vault_auth: bool) {
+    log.next_seq += 1u32
+    if log.count < MAX_NET_EVENTS {
+        log.count += 1
+    }
+    var i = log.count - 1
+    while i > 0 {
+        log.events[i] = log.events[i - 1]
+        i -= 1
+    }
+    var ev = NetEvent.{ seq: log.next_seq, tab_id: tab_id, method: method, kind: kind, status: status, bytes: bytes as u32, allowed: allowed, cached: cached, vault_auth: vault_auth }
+    ev.url_len = sanitizeAuditUrl(url, ev.url[..])
+    log.events[0] = ev
+}
+
+func methodName(m: u8) -> []u8 {
+    return match m {
+        NET_METHOD_POST => b"POST",
+        NET_METHOD_OPTIONS => b"OPTIONS",
+        _ => b"GET",
+    }
+}
+
+func FormatNetLogJson(log: &NetLog, tab_filter: ?u32, since_seq: u32, limit: usize, mut out: []mut u8) -> usize {
+    let cap = if limit == 0 || limit > MAX_NET_EVENTS {
+        MAX_NET_EVENTS
+    } else {
+        limit
+    }
+    var p = text.Put(out, 0, b"{\"ok\":true,\"events\":[")
+    var emitted: usize
+    for i in 0..log.count {
+        if emitted >= cap {
+            break
+        }
+        let ev = &log.events[i]
+        if ev.seq <= since_seq {
+            continue
+        }
+        if tab_filter.is_some() && ev.tab_id != tab_filter.val {
+            continue
+        }
+        if p + 384 + ev.url_len * 2 > out.len {
+            break
+        }
+        if emitted > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"seq\":")
+        p = protocol.appendU32Ascii(out, p, ev.seq)
+        p = text.Put(out, p, b",\"tab\":")
+        p = protocol.appendU32Ascii(out, p, ev.tab_id)
+        p = text.Put(out, p, b",\"method\":\"")
+        p = text.Put(out, p, methodName(ev.method))
+        p = text.Put(out, p, b"\",\"kind\":")
+        p = protocol.appendU32Ascii(out, p, ev.kind as u32)
+        p = text.Put(out, p, b",\"status\":")
+        p = protocol.appendU32Ascii(out, p, ev.status as u32)
+        p = text.Put(out, p, b",\"bytes\":")
+        p = protocol.appendU32Ascii(out, p, ev.bytes)
+        p = text.Put(out, p, if ev.allowed {
+            b",\"allowed\":true"
+        } else {
+            b",\"allowed\":false"
+        })
+        if ev.cached {
+            p = text.Put(out, p, b",\"cached\":true")
+        }
+        if ev.vault_auth {
+            p = text.Put(out, p, b",\"vault_auth\":true")
+        }
+        p = text.Put(out, p, b",\"url\":\"")
+        p = protocol.AppendJsonEscaped(out, p, ev.url[0..ev.url_len])
+        p = text.Put(out, p, b"\"}")
+        emitted += 1
+    }
+    p = text.Put(out, p, b"],\"latest_seq\":")
+    p = protocol.appendU32Ascii(out, p, log.next_seq)
+    return text.Put(out, p, b"}")
+}

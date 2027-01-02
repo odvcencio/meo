@@ -1,0 +1,157 @@
+pkg main
+
+import (
+    meo.agent
+    meo.compositor
+    meo.protocol
+    std.cell
+    std.fs as files
+    std.text
+)
+
+// Package-level observability, receipts, and offscreen screenshot buffers.
+var netLog: agent.NetLog
+
+var receiptLog: agent.ReceiptLog
+
+var receiptPath: str
+
+var receiptJsonBuf: [196608]u8
+
+var shotFb: compositor.Framebuffer
+
+var shotDlBuf: [524288]u8
+
+var shotLensBuf: [131072]u8
+
+var shotLens: protocol.Lens
+
+func saveReceipt() uses /fs:rw, /rand:ro {
+    if receiptPath.len == 0 {
+        return
+    }
+    let n = agent.FormatReceiptJson(&receiptLog, receiptJsonBuf[..])
+    if n > 0 {
+        let _w = files.WriteFileAtomic(receiptPath, receiptJsonBuf[0..n])
+    }
+}
+
+func recordReceiptDecision(kind: []u8, decision: []u8, t: &agent.Trial, status: u16, method: []u8, url: []u8, body: []u8, beforeText: []u8, afterText: []u8) uses /clock:ro, /fs:rw, /rand:ro {
+    let nowSec = clock.wall_ns() / 1000000000u64
+    var siteFields: u32
+    for i in 0..t.post.count {
+        if t.post.fromSite(i) {
+            siteFields += 1u32
+        }
+    }
+    var entry = agent.MakeReceipt(kind, decision, desk.tabs[desk.active].id, t.id, t.parentId, t.count as u32, t.post.count as u32, siteFields, status, t.crossOrigin, t.vaultAuth, method, url, nowSec)
+    if body.len > 0 {
+        agent.Sha256Bytes(body, &mut entry.body_sha256)
+    }
+    if beforeText.len > 0 {
+        agent.Sha256Bytes(beforeText, &mut entry.before_sha256)
+    }
+    if afterText.len > 0 {
+        agent.Sha256Bytes(afterText, &mut entry.after_sha256)
+    }
+    agent.AppendReceipt(&mut receiptLog, &entry)
+    saveReceipt()
+}
+
+func captureCellSoftware(cellH: &mut cell.CellHandle, width: i32, annotate: bool) -> bool uses /proc:exec {
+    let reply = ipcCall(cellH, protocol.OP_RENDER, 1u8, b"", shotDlBuf[..])
+    if reply.is_none() || !compositor.RasterizeDisplayList(reply.val, &mut shotFb, width as usize, VIEW_H as usize) {
+        return false
+    }
+    if annotate {
+        let info = ipcCall(cellH, protocol.OP_PAGE_INFO, 0u8, b"", shotLensBuf[..])
+        if info.is_some() && protocol.DecodeLens(info.val, &mut shotLens) {
+            compositor.DrawRefAnnotations(&mut shotFb, &shotLens)
+        }
+    }
+    return true
+}
+
+func captureTrialThumb(idx: usize) uses /proc:exec {
+    if idx >= trialCells.len || !trialCells[idx].owned {
+        return
+    }
+    if captureCellSoftware(&mut trialCells[idx], compositor.PageWidth(&desk), false) {
+        compositor.CaptureThumbnail(&shotFb, compositor.reviewVisuals.trialThumbs[idx][..])
+        compositor.reviewVisuals.hasThumb[idx] = true
+        if compositor.reviewVisuals.hasSource {
+            desk.review.trials[idx].visualDiffPct = compositor.ThumbDiffPercent(compositor.reviewVisuals.sourceThumb[..], compositor.reviewVisuals.trialThumbs[idx][..])
+        }
+    }
+}
+
+func inspectTrialStorage(cellH: &mut cell.CellHandle, changed: &mut bool, keys: &mut u32) uses /proc:exec {
+    *changed = false
+    * keys = 0u32
+    var buf: [2 * protocol.STORE_BYTES + 8]u8
+    let resp = ipcCall(cellH, protocol.OP_STORAGE, 2u8, b"", buf[..])
+    if resp.is_none() || resp.val.len == 0 {
+        return
+    }
+    var pos: usize
+    var totalKeys: u32
+    for _j in 0..2 {
+        let mapData = protocol.ReadField(resp.val, pos, &mut pos)
+        if mapData.is_none() {
+            return
+        }
+        var mp: usize
+        while mp < mapData.val.len {
+            let k = protocol.ReadField(mapData.val, mp, &mut mp)
+            let v = protocol.ReadField(mapData.val, mp, &mut mp)
+            if k.is_none() || v.is_none() {
+                break
+            }
+            totalKeys += 1u32
+        }
+    }
+    * keys = totalKeys
+    * changed = totalKeys > 0u32
+}
+
+func buildP9Namespace() -> agent.P9Namespace {
+    var ns = agent.EmptyP9Ns()
+    for i in 0..desk.count {
+        if ns.tab_count < ns.tab_ids.len {
+            ns.tab_ids[ns.tab_count] = desk.tabs[i].id
+            ns.tab_count += 1
+        }
+    }
+    for i in 0..desk.review.count {
+        if ns.trial_count < ns.trial_ids.len {
+            ns.trial_ids[ns.trial_count] = desk.review.trials[i].id
+            ns.trial_count += 1
+        }
+    }
+    return ns
+}
+
+func formatEventsJson(mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"{\"ok\":true,\"events\":[")
+    for i in 0..desk.eventCount {
+        let ev = &desk.events[i]
+        if p + 256 > out.len {
+            break
+        }
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"source\":\"")
+        p = protocol.AppendJsonEscaped(out, p, ev.source.bytes())
+        p = text.Put(out, p, b"\",\"label\":\"")
+        p = protocol.AppendJsonEscaped(out, p, ev.label.bytes())
+        p = text.Put(out, p, b"\",\"tab\":")
+        p = protocol.appendU32Ascii(out, p, ev.tab)
+        p = text.Put(out, p, if ev.ok {
+            b",\"ok\":true}"
+        } else {
+            b",\"ok\":false}"
+        })
+    }
+    return text.Put(out, p, b"]}")
+}

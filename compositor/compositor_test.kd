@@ -406,3 +406,48 @@ test "cursor is recorded after the page and clips at the lower right" {
     pointer(&mut f, 0, 0, true)
     assert(f.pixels[65] == MINT)
 }
+
+var testFbA: Framebuffer
+
+var testFbB: Framebuffer
+
+test "thumbnails, diff percentage, ref annotations and visual review toggle preserve hitboxes" {
+    Clear(&mut testFbA, 160, 108, 0x00102030u32)
+    Clear(&mut testFbB, 160, 108, 0x00efdfcfu32)
+    var tA: [4320]u32
+    var tB: [4320]u32
+    CaptureThumbnail(&testFbA, tA[..])
+    CaptureThumbnail(&testFbB, tB[..])
+    assert(ThumbDiffPercent(tA[..], tA[..]) == 0u8)
+    assert(ThumbDiffPercent(tA[..], tB[..]) == 100u8)
+    var lens: protocol.Lens
+    lens.count = 1
+    lens.items[0].id = 42u32
+    lens.items[0].x = 20
+    lens.items[0].y = 30
+    lens.items[0].w = 60
+    lens.items[0].h = 24
+    DrawRefAnnotations(&mut testFbA, &lens)
+    assert(testFbA.pixels[30 * 160 + 20] == LILAC)
+    // Visual toggle must not interfere with Discard/Continue/Approve hitboxes.
+    var b: Browser
+    b.review.pending = true
+    b.review.count = 1
+    b.review.trials[0].id = 1u32
+    b.review.trials[0].count = 1
+    ClearReviewVisuals()
+    reviewVisuals.hasSource = true
+    reviewVisuals.hasThumb[0] = true
+    b.mx = 940
+    b.my = 252
+    assert(reviewClick(&mut b) == REDRAW && reviewVisuals.showVisual)
+    b.mx = 60
+    b.my = 665
+    assert(reviewClick(&mut b) == REJECT)
+    b.mx = 1050
+    b.my = 665
+    assert(reviewClick(&mut b) == REDRAW && b.review.confirming)
+    b.mx = 850
+    b.my = 665
+    assert(reviewClick(&mut b) == APPROVE)
+}

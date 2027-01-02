@@ -190,7 +190,7 @@ func readLens(origin: &mut cell.CellHandle) -> bool uses /proc:exec {
     return true
 }
 
-func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func windowStep(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     if action == compositor.APPROVE || action == compositor.REJECT {
         return decideTrial(action, policy, origin, broker, url, urlLen)
     }
@@ -313,7 +313,7 @@ func compareTabs(id: u32, origin: &mut cell.CellHandle, mut out: []mut u8) -> us
 
 // Window and agent share the same lifecycle, history and renderer handles.
 // The tool's ID is stable even when the tab strip compacts after a close.
-func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func workspaceTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, mut out: []mut u8, dirty: &mut bool) -> usize uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     if act.kind == agent.ACT_COMPARE && policy.allow_mutate {
         return compareTabs(act.number, origin, out)
     }

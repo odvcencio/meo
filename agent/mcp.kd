@@ -60,6 +60,11 @@ const (
     ACT_REVIEW: u8 = 30
     ACT_DISCARD: u8 = 31
     ACT_FORM: u8 = 32
+    ACT_GET_CONSOLE: u8 = 33
+    ACT_WAIT_FOR: u8 = 34
+    ACT_PAGE_TOOLS: u8 = 35
+    ACT_FORK_TRIAL: u8 = 36
+    ACT_GET_RECEIPT: u8 = 37
 )
 
 func selectionMode(args: []u8, byValue: bool) -> ?u8 {
@@ -183,7 +188,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     let name = nameBuf[0..nameOpt.val].as_str()
     if json.FindFieldValue(args, b"trial_id").is_some() {
         let id = readNumber(args, b"trial_id")
-        let eligible = name == "try_actions" || name == "find_elements" || name == "get_form" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text"
+        let eligible = name == "try_actions" || name == "find_elements" || name == "get_form" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text" || name == "get_screenshot" || name == "extract_tables" || name == "compare_tabs" || name == "list_page_tools" || name == "get_console" || name == "wait_for"
         if !eligible || id.is_none() || id.val == 0 {
             *err_out = b"expected a positive trial_id on a trial or inspection tool"
             return MCP_ERR_BAD_REQ
@@ -198,6 +203,72 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         }
         act.arg_len = text.Put(act.arg_buf[..], 0, args[steps.val.start..steps.val.end])
         act.kind = ACT_TRY
+        return MCP_OK
+    }
+    if name == "fork_trial" {
+        let id = readNumber(args, b"id")
+        if id.is_none() || id.val == 0 {
+            *err_out = b"expected a positive trial ID"
+            return MCP_ERR_BAD_REQ
+        }
+        act.number = id.val
+        act.kind = ACT_FORK_TRIAL
+        return MCP_OK
+    }
+    if name == "get_receipt" {
+        act.kind = ACT_GET_RECEIPT
+        return MCP_OK
+    }
+    if name == "get_console" {
+        act.kind = ACT_GET_CONSOLE
+        return MCP_OK
+    }
+    if name == "list_page_tools" {
+        act.kind = ACT_PAGE_TOOLS
+        return MCP_OK
+    }
+    if name == "get_net_log" {
+        let since = readNumber(args, b"since_seq")
+        let limit = readNumber(args, b"limit")
+        if (since.is_none() && json.FindFieldValue(args, b"since_seq").is_some()) || (limit.is_none() && json.FindFieldValue(args, b"limit").is_some()) {
+            *err_out = b"invalid since_seq or limit"
+            return MCP_ERR_BAD_REQ
+        }
+        let allField = json.Field(args, b"all_tabs")
+        if allField.err == 0 && args[allField.val.start..allField.val.end].as_str() == "true" {
+            act.advance = true
+        }
+        act.ref_id = since ?? 0u32
+        act.number = limit ?? 0u32
+        act.kind = ACT_GET_NET_LOG
+        return MCP_OK
+    }
+    if name == "wait_for" {
+        var txt: [256]u8
+        var role: [64]u8
+        var label: [256]u8
+        var rev: [32]u8
+        let tn = jsonFindStrField(args, b"text", txt[..])
+        let rn = jsonFindStrField(args, b"role", role[..])
+        let ln = jsonFindStrField(args, b"name", label[..])
+        let sn = jsonFindStrField(args, b"review_status", rev[..])
+        let timeout = readNumber(args, b"timeout_ms")
+        if (tn.is_none() && json.FindFieldValue(args, b"text").is_some()) || (rn.is_none() && json.FindFieldValue(args, b"role").is_some()) || (ln.is_none() && json.FindFieldValue(args, b"name").is_some()) || (sn.is_none() && json.FindFieldValue(args, b"review_status").is_some()) || (timeout.is_none() && json.FindFieldValue(args, b"timeout_ms").is_some()) {
+            *err_out = b"invalid wait_for arguments"
+            return MCP_ERR_BAD_REQ
+        }
+        let ms = timeout ?? 0u32
+        if ms > 5000u32 {
+            *err_out = b"timeout_ms must be 0..5000"
+            return MCP_ERR_BAD_REQ
+        }
+        var p = protocol.PutField(act.arg_buf[..], 0, txt[..tn ?? 0usize])
+        p = protocol.PutField(act.arg_buf[..], p, role[..rn ?? 0usize])
+        p = protocol.PutField(act.arg_buf[..], p, label[..ln ?? 0usize])
+        p = protocol.PutField(act.arg_buf[..], p, rev[..sn ?? 0usize])
+        act.arg_len = p
+        act.number = ms
+        act.kind = ACT_WAIT_FOR
         return MCP_OK
     }
     if name == "propose_trial" || name == "advance_trial" {
@@ -316,6 +387,10 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         return MCP_OK
     }
     if name == "get_screenshot" {
+        let ann = json.Field(args, b"annotate")
+        if ann.err == 0 && args[ann.val.start..ann.val.end].as_str() == "true" {
+            act.advance = true
+        }
         act.kind = ACT_SCREENSHOT
         return MCP_OK
     }
@@ -336,6 +411,28 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
         _ => ACT_NONE,
     }
     if workspace != ACT_NONE {
+        if workspace == ACT_COMPARE && (act.trial != 0 || json.FindFieldValue(args, b"other_trial_id").is_some()) {
+            if json.FindFieldValue(args, b"other_trial_id").is_some() {
+                let ot = readNumber(args, b"other_trial_id")
+                if ot.is_none() || ot.val == 0 {
+                    *err_out = b"expected a positive other_trial_id"
+                    return MCP_ERR_BAD_REQ
+                }
+                act.number = ot.val
+                act.advance = true
+            } else if json.FindFieldValue(args, b"id").is_some() {
+                let baseId = readNumber(args, b"id")
+                if baseId.is_none() {
+                    *err_out = b"expected a nonnegative integer id"
+                    return MCP_ERR_BAD_REQ
+                }
+                act.number = baseId.val
+            } else {
+                act.number = 0u32
+            }
+            act.kind = ACT_COMPARE
+            return MCP_OK
+        }
         if !policy.allow_mutate {
             *err_out = b"mutation denied (pass --allow-mutate)"
             return MCP_ERR_DENIED
@@ -505,7 +602,13 @@ func ToolsListJson() -> []u8 {
   {"name":"list_tabs","description":"List open tabs. IDs survive closing earlier tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"new_tab","description":"Open and select an isolated tab at about:meo.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"replay_tab","description":"Open a disposable offline replay of the active tab's initial page load. Requires replayable=true. Later edits are excluded. Close the new tab to discard it.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
-  {"name":"compare_tabs","description":"Compare the readable text of another tab (before) with the active tab (after). Returns bounded, untrusted excerpts and UTF-8 byte offsets without switching tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
+  {"name":"fork_trial","description":"Clone an existing local trial (including multi-page trials) into a new independent branch so alternatives can be explored from that state.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
+  {"name":"get_receipt","description":"Return the cryptographically hash-chained decision receipt log with SHA-256 chain verification status.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999}}}},
+  {"name":"get_net_log","description":"Read the sanitized network audit log (no cookies, auth headers, or bodies).","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"since_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":64},"all_tabs":{"type":"boolean"}}}},
+  {"name":"get_console","description":"Read console output from the active tab or a local trial cell.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
+  {"name":"wait_for","description":"Wait up to timeout_ms (max 5000) for page text, a matching element, or a review_status change.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"text":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},"review_status":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0,"maximum":5000}}}},
+  {"name":"list_page_tools","description":"Discover declarative data-meo-tool / meta[name=meo-tool] actions declared by the page. Purely read-only; execution still uses standard gated tools.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
+  {"name":"compare_tabs","description":"Compare the readable text of another tab or trial (before) with the active tab or trial (after). Returns bounded, untrusted excerpts and UTF-8 byte offsets.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"other_trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"switch_tab","description":"Select a tab and keep its document state.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"close_tab","description":"Close a tab by ID. The last tab stays open.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"navigate","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"url":{"type":"string"}},"required":["url"]}},
@@ -513,7 +616,7 @@ func ToolsListJson() -> []u8 {
   {"name":"go_forward","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"reload","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
   {"name":"get_viewport","description":"Read active tab ID, document height, scroll offset and viewport dimensions in pixels.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
-  {"name":"get_screenshot","description":"Capture the active page viewport as a PNG image. Excludes the browser controls and other tabs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"get_screenshot","description":"Capture the active page or trial viewport as a PNG image. Set annotate=true to overlay stable ref badges (e1, e2, ...) on visible controls.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"annotate":{"type":"boolean"}}}},
   {"name":"scroll_to","description":"Scroll to an element ref or to an absolute y coordinate in pixels.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"y":{"type":"integer","minimum":0,"maximum":999999999}},"oneOf":[{"required":["y"]},{"required":["ref"]}]}},
   {"name":"find_elements","description":"Find controls by role and name. Pass trial_id to inspect a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"role":{"type":"string"},"name":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
   {"name":"get_form","description":"Inspect a form or public control by ref. Returns the declared method, HTTPS origin and up to 24 public controls with constraints and current validation errors without field values. Use a submit button ref for its overrides. Check the staged destination before requesting review.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}},
@@ -522,7 +625,7 @@ func ToolsListJson() -> []u8 {
   {"name":"press_key","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"key":{"type":"string","enum":["Enter","Tab","Backspace"]}},"required":["key"]}},
   {"name":"get_a11y_tree","description":"Read accessible nodes and boxes. Use next_offset for more or trial_id for a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8192}}}},
   {"name":"get_page_text","description":"Read Markdown in UTF-8 byte ranges. Use next_offset for more or trial_id for a local trial.","inputSchema":{"type":"object","properties":{"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":122880}}}},
-  {"name":"extract_tables","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."}}}},
+  {"name":"extract_tables","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"click","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"}},"required":["ref"]}},
   {"name":"type_text","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},
   {"name":"eval_module","description":"Run an ES module in the page cell and return its JSON default export. Optional imports map package names to URLs.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"code":{"type":"string"},"imports":{"type":"object"}},"required":["code"]}},

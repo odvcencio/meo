@@ -12,17 +12,14 @@ const (
 )
 
 func ReadyToApply(r: &Review) -> bool {
-    if !r.pending || !r.confirming || r.selected >= r.count {
+    if r.selected >= r.count {
         return false
     }
     let t = &r.trials[r.selected]
-    if t.invalidField != 0 {
-        return false
-    }
-    if t.urlLen != 0 && agent.AddressLine(t.url[..t.urlLen], agent.DestinationWidth) == 0 {
-        return false
-    }
-    return r.firstStep + StepPage >= t.count && t.post.lines >= t.post.count && r.firstField + FieldPage >= t.post.lines
+    let validDest = t.urlLen == 0 || agent.AddressLine(t.url[..t.urlLen], agent.DestinationWidth) != 0
+    let stepsDone = r.firstStep + StepPage >= t.count
+    let fieldsDone = t.post.lines >= t.post.count && r.firstField + FieldPage >= t.post.lines
+    return protocol.ReviewCanApply(r.pending, r.confirming, t.invalidField, stepsDone, fieldsDone, validDest)
 }
 
 // Match by the source byte range, never by line number in an edited page.
@@ -101,6 +98,10 @@ func reviewClick(b: &mut Browser) -> u8 {
         }
     }
     let t = &r.trials[r.selected]
+    if !r.confirming && reviewVisuals.hasThumb[r.selected] && reviewVisuals.hasSource && over(b, 920, 240, 120, 28) {
+        reviewVisuals.showVisual = !reviewVisuals.showVisual
+        return REDRAW
+    }
     if r.count > 1 && !r.confirming {
         for i in 0..visibleRows(t) {
             let row = &t.samples[i]
@@ -286,7 +287,9 @@ func drawSubmission(f: &mut Framebuffer, b: &Browser, t: &agent.Trial) {
     }
     Label(f, 440, 331, 245, 5, true, MUTED, count.bytes())
     Label(f, 703, 331, 480, 5, true, MINT, b"Values to send")
-    if post.siteMask != 0 {
+    if t.vaultAuth {
+        Label(f, 967, 331, 230, 6, true, LILAC, b"Vault creds attach blindly")
+    } else if post.siteMask != 0 {
         Label(f, 967, 331, 230, 6, true, LILAC, b"Site = hidden form field")
     }
     for i in start..end {
@@ -426,6 +429,40 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         "OFFLINE"
     }
     Label(f, 1060, 248, 138, 5, true, MUTED, state.bytes())
+    if !r.confirming && reviewVisuals.hasThumb[r.selected] && reviewVisuals.hasSource {
+        rounded(f, 920, 240, 120, 28, 7, if reviewVisuals.showVisual {
+            LILAC
+        } else if over(b, 920, 240, 120, 28) {
+            LINE
+        } else {
+            HOVER
+        })
+        Label(f, 944, 246, 80, 6, true, if reviewVisuals.showVisual {
+            BASE
+        } else {
+            INK
+        }, if reviewVisuals.showVisual {
+            b"Text diff"
+        } else {
+            b"Visual diff"
+        })
+    }
+    if t.storageChanged || t.visualDiffPct > 0u8 || t.parentId != 0u32 {
+        var metaBuf: [96]u8
+        var mp: usize
+        if t.visualDiffPct > 0u8 {
+            let vp = format(metaBuf[..], "Visual {}%", t.visualDiffPct) ?? ""
+            Label(f, 700, 248, 110, 6, true, MINT, vp.bytes())
+            mp = 1
+        }
+        if t.storageChanged {
+            Label(f, if mp > 0 {
+                805i32
+            } else {
+                700i32
+            }, 248, 110, 6, true, AMBER, b"Storage Δ")
+        }
+    }
     for i in r.firstStep..last {
         let step = &t.steps[i]
         let y = 285 + (i - r.firstStep) as i32 * 54
@@ -450,7 +487,11 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
     let divider = rowTop(t) - 44
     fillRect(f, 440, divider, 750, 1, LINE)
     if t.urlLen != 0 {
-        Label(f, 440, divider + 17, 740, 5, true, AMBER, if t.post.size != 0 && t.crossOrigin {
+        if t.vaultAuth {
+            rounded(f, 1020, divider + 13, 170, 22, 6, 0x302d48u32)
+            Label(f, 1034, divider + 16, 150, 6, true, LILAC, b"Vault session")
+        }
+        Label(f, 440, divider + 17, 570, 5, true, AMBER, if t.post.size != 0 && t.crossOrigin {
             b"Cross-origin POST    /    Check who will receive these fields"
         } else if t.post.size != 0 && t.redirect != 0 {
             b"Repeat POST    /    Resending may repeat the action"
@@ -467,6 +508,12 @@ func drawReview(f: &mut Framebuffer, b: &Browser) {
         } else {
             b"Opening this address sends its path and query to the destination."
         })
+    } else if reviewVisuals.showVisual && reviewVisuals.hasSource && reviewVisuals.hasThumb[r.selected] {
+        Label(f, 480, divider + 14, 240, 5, true, MUTED, b"Original page")
+        Label(f, 820, divider + 14, 240, 5, true, MINT, b"Trial preview (changed = green)")
+        let vy = divider + 36
+        drawThumbScaled(f, 480, vy, 3, reviewVisuals.sourceThumb[..], reviewVisuals.sourceThumb[..], false)
+        drawThumbScaled(f, 820, vy, 3, reviewVisuals.trialThumbs[r.selected][..], reviewVisuals.sourceThumb[..], true)
     } else if t.shown == 0 {
         Label(f, 440, divider + 17, 740, 5, false, MUTED, b"No visible text change in the preview.")
     } else {

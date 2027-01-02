@@ -1,0 +1,35 @@
+pkg meo.engine
+
+import std.text
+
+test "ListPageToolsJson discovers valid declarative tools, omits private inputs and sanitizes text" {
+    var doc: Document
+    let html = """
+<html><body>
+  <form data-meo-tool="search_docs" data-meo-desc="Search docs">
+    <input type="text" name="q" placeholder="Query">
+    <input type="password" name="secret">
+    <button type="submit">Go</button>
+  </form>
+  <button data-meo-tool="refresh_view" data-meo-desc="Refresh view">Refresh</button>
+  <button data-meo-tool="../evil" data-meo-desc="Bad name">Nope</button>
+  <button data-meo-tool="hidden_btn" data-meo-desc="Hidden" style="display:none">Hide</button>
+  <div id="help-link-wrap"><a id="help-link" href="/help">Help</a></div>
+  <meta name="meo-tool" data-name="open_help" data-ref="help-link" data-desc="Open help">
+</body></html>
+""".bytes()
+    ParseHtml(&mut doc, html)
+    ApplyStylesAt(&mut doc, 960)
+    let _h = Layout(&mut doc, 960)
+    var ax: AXGraph
+    BuildAXGraph(&doc, &mut ax)
+    var out: [4096]u8
+    let n = ListPageToolsJson(&doc, &ax, out[..])
+    let s = out[0..n].as_str()
+    assert(str.contains(s, "\"name\":\"search_docs\""))
+    assert(str.contains(s, "\"name\":\"q\"") && !str.contains(s, "secret"))
+    assert(str.contains(s, "\"name\":\"refresh_view\""))
+    assert(str.contains(s, "\"name\":\"open_help\""))
+    assert(!str.contains(s, "evil") && !str.contains(s, "hidden_btn"))
+    assert(str.contains(s, "\"taint\":\"untrusted_web\""))
+}

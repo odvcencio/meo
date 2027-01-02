@@ -1,0 +1,187 @@
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.text
+)
+
+const MAX_PAGE_TOOLS: usize = 16
+
+func validToolName(name: []u8) -> bool {
+    if name.len == 0 || name.len > 48 {
+        return false
+    }
+    for i in 0..name.len {
+        let c = name[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+func sanitizeToolDesc(raw: []u8, mut out: []mut u8) -> usize {
+    var pos: usize
+    var used: usize
+    let cap = if out.len < 160 {
+        out.len
+    } else {
+        160usize
+    }
+    while pos < raw.len && used < cap {
+        let cp = text.NextCodepoint(raw, pos)
+        if cp.err != 0 {
+            break
+        }
+        let v = cp.val.value
+        let span = cp.val.next - pos
+        pos = cp.val.next
+        if v < 32 || (v >= 127 && v <= 159) || v == 173 || v == 1564 || (v >= 8203 && v <= 8207) || (v >= 8232 && v <= 8238) || (v >= 8288 && v <= 8303) || v == 65279 {
+            continue
+        }
+        if used + span > cap {
+            break
+        }
+        used = text.Put(out, used, raw[pos - span..pos])
+    }
+    return used
+}
+
+func findAxRef(graph: &AXGraph, domIdx: i32) -> u32 {
+    for i in 0..graph.count {
+        if (graph.nodes[i].dom_node as i32) == domIdx {
+            return graph.nodes[i].ref_id
+        }
+    }
+    return 0u32
+}
+
+func elementVisible(doc: &Document, idx: i32) -> bool {
+    if idx <= 0 || !connected(doc, idx) {
+        return false
+    }
+    var cur = idx
+    while cur > 0 {
+        let nd = &doc.nodes[cur as usize]
+        if nd.display == DISP_NONE || nd.ariaHidden || GetAttr(doc, cur, b"hidden").is_some() {
+            return false
+        }
+        cur = nd.parent
+    }
+    return true
+}
+
+func appendPageTool(doc: &Document, graph: &AXGraph, target: i32, name: []u8, rawDesc: []u8, kind: []u8, mut out: []mut u8, at: usize, emitted: &mut usize) -> usize {
+    if *emitted >= MAX_PAGE_TOOLS || !validToolName(name) {
+        return at
+    }
+    let refId = findAxRef(graph, target)
+    if refId == 0u32 {
+        return at
+    }
+    var descBuf: [160]u8
+    let descLen = sanitizeToolDesc(text.TrimAscii(rawDesc), descBuf[..])
+    if at + 512 + descLen * 6 > out.len {
+        return at
+    }
+    var p = at
+    if *emitted > 0 {
+        p = text.Put(out, p, b",")
+    }
+    p = text.Put(out, p, b"{\"name\":\"")
+    p = text.Put(out, p, name)
+    p = text.Put(out, p, b"\",\"description\":\"")
+    p = protocol.AppendJsonEscaped(out, p, descBuf[0..descLen])
+    p = text.Put(out, p, b"\",\"ref\":\"e")
+    p = protocol.appendU32Ascii(out, p, refId)
+    p = text.Put(out, p, b"\",\"kind\":\"")
+    p = text.Put(out, p, kind)
+    p = text.Put(out, p, b"\",\"taint\":\"untrusted_web\",\"params\":[")
+    if text.Equal(kind, b"form") {
+        var pCount: usize
+        for i in 0..graph.count {
+            if pCount >= 12 {
+                break
+            }
+            let node = &graph.nodes[i]
+            let idx = node.dom_node as i32
+            if !publicControl(doc, idx) || formOwner(doc, idx) != target || submitButton(doc, idx) {
+                continue
+            }
+            let role = graph.pool[node.role_off as usize..(node.role_off + node.role_len) as usize]
+            let key = GetAttr(doc, idx, b"name") ?? b""
+            if p + 128 + (role.len + key.len) * 6 > out.len {
+                break
+            }
+            if pCount > 0 {
+                p = text.Put(out, p, b",")
+            }
+            p = text.Put(out, p, b"{\"ref\":\"e")
+            p = protocol.appendU32Ascii(out, p, node.ref_id)
+            p = text.Put(out, p, b"\",\"name\":\"")
+            p = protocol.AppendJsonEscaped(out, p, key)
+            p = text.Put(out, p, b"\",\"role\":\"")
+            p = protocol.AppendJsonEscaped(out, p, role)
+            p = text.Put(out, p, b"\"}")
+            pCount += 1
+        }
+    }
+    p = text.Put(out, p, b"]}")
+    * emitted += 1
+    return p
+}
+
+// Purely declarative discovery of bounded page tools. Executing any tool
+// still goes through standard gated click/type_text/try_actions + policy.
+func ListPageToolsJson(doc: &Document, graph: &AXGraph, mut out: []mut u8) -> usize {
+    if out.len < 4 {
+        return 0
+    }
+    var p = text.Put(out, 0, b"[")
+    var emitted: usize
+    for i in 1..doc.node_count {
+        if emitted >= MAX_PAGE_TOOLS {
+            break
+        }
+        let idx = i as i32
+        if doc.nodes[i].kind != NODE_ELEM || !connected(doc, idx) {
+            continue
+        }
+        let tag = NodeTag(doc, idx)
+        if text.Equal(tag, b"meta") {
+            let metaName = GetAttr(doc, idx, b"name") ?? b""
+            if protocol.eqAsciiCI(metaName, b"meo-tool") {
+                let tName = GetAttr(doc, idx, b"data-name") ?? b""
+                let tRef = GetAttr(doc, idx, b"data-ref") ?? b""
+                let tDesc = GetAttr(doc, idx, b"data-desc") ?? b""
+                let target = FindById(doc, tRef)
+                if target > 0 && elementVisible(doc, target) {
+                    let tTag = NodeTag(doc, target)
+                    let kind = if text.Equal(tTag, b"form") {
+                        b"form"
+                    } else if text.Equal(tTag, b"a") {
+                        b"link"
+                    } else {
+                        b"button"
+                    }
+                    p = appendPageTool(doc, graph, target, tName, tDesc, kind, out, p, &mut emitted)
+                }
+            }
+            continue
+        }
+        let toolName = GetAttr(doc, idx, b"data-meo-tool")
+        if toolName.is_none() || !elementVisible(doc, idx) {
+            continue
+        }
+        let desc = GetAttr(doc, idx, b"data-meo-desc") ?? b""
+        if text.Equal(tag, b"form") {
+            p = appendPageTool(doc, graph, idx, toolName.val, desc, b"form", out, p, &mut emitted)
+        } else if text.Equal(tag, b"button") {
+            p = appendPageTool(doc, graph, idx, toolName.val, desc, b"button", out, p, &mut emitted)
+        } else if text.Equal(tag, b"a") {
+            p = appendPageTool(doc, graph, idx, toolName.val, desc, b"link", out, p, &mut emitted)
+        }
+    }
+    return text.Put(out, p, b"]")
+}

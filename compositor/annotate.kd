@@ -1,0 +1,212 @@
+pkg meo.compositor
+
+import meo.protocol
+
+const (
+    THUMB_W: usize = 80
+    THUMB_H: usize = 54
+    THUMB_PIXELS: usize = 4320
+)
+
+struct ReviewVisuals {
+    sourceThumb: [4320]u32,
+    trialThumbs: [3][4320]u32,
+    hasSource: bool,
+    hasThumb: [3]bool,
+    showVisual: bool,
+}
+
+var reviewVisuals: ReviewVisuals
+
+func ClearReviewVisuals() {
+    reviewVisuals.hasSource = false
+    reviewVisuals.showVisual = false
+    for i in 0..3 {
+        reviewVisuals.hasThumb[i] = false
+    }
+}
+
+func CaptureThumbnail(fb: &Framebuffer, mut dst: []mut u32) {
+    if fb.w == 0 || fb.h == 0 || dst.len < THUMB_PIXELS {
+        return
+    }
+    for ty in 0..THUMB_H {
+        let y0 = ty * fb.h / THUMB_H
+        var y1 = (ty + 1) * fb.h / THUMB_H
+        if y1 <= y0 {
+            y1 = y0 + 1
+        }
+        if y1 > fb.h {
+            y1 = fb.h
+        }
+        for tx in 0..THUMB_W {
+            let x0 = tx * fb.w / THUMB_W
+            var x1 = (tx + 1) * fb.w / THUMB_W
+            if x1 <= x0 {
+                x1 = x0 + 1
+            }
+            if x1 > fb.w {
+                x1 = fb.w
+            }
+            var rSum: u32
+            var gSum: u32
+            var bSum: u32
+            var count: u32
+            var y = y0
+            while y < y1 {
+                let row = y * fb.w
+                var x = x0
+                while x < x1 {
+                    let px = fb.pixels[row + x]
+                    rSum += (px >> 16u32) & 255u32
+                    gSum += (px >> 8u32) & 255u32
+                    bSum += px & 255u32
+                    count += 1u32
+                    x += 1
+                }
+                y += 1
+            }
+            if count == 0u32 {
+                dst[ty * THUMB_W + tx] = 0u32
+            } else {
+                dst[ty * THUMB_W + tx] = ((rSum / count) << 16u32) | ((gSum / count) << 8u32) | (bSum / count)
+            }
+        }
+    }
+}
+
+func channelDelta(a: u32, b: u32) -> u32 {
+    return if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+func ThumbDiffPercent(a: []u32, b: []u32) -> u8 {
+    if a.len < THUMB_PIXELS || b.len < THUMB_PIXELS {
+        return 0u8
+    }
+    var changed: usize
+    for i in 0..THUMB_PIXELS {
+        let pa = a[i]
+        let pb = b[i]
+        let dr = channelDelta((pa >> 16u32) & 255u32, (pb >> 16u32) & 255u32)
+        let dg = channelDelta((pa >> 8u32) & 255u32, (pb >> 8u32) & 255u32)
+        let db = channelDelta(pa & 255u32, pb & 255u32)
+        if dr > 12u32 || dg > 12u32 || db > 12u32 {
+            changed += 1
+        }
+    }
+    let pct = (changed * 100 + THUMB_PIXELS / 2) / THUMB_PIXELS
+    return if pct > 100 {
+        100u8
+    } else {
+        pct as u8
+    }
+}
+
+func drawThumbScaled(f: &mut Framebuffer, x: i32, y: i32, scale: i32, pixels: []u32, compare: []u32, highlightDiff: bool) {
+    if pixels.len < THUMB_PIXELS {
+        return
+    }
+    let w = (THUMB_W as i32) * scale
+    let h = (THUMB_H as i32) * scale
+    strokeRect(f, x - 1, y - 1, w + 2, h + 2, LINE)
+    for row in 0..THUMB_H {
+        var col: usize
+        while col < THUMB_W {
+            let px = pixels[row * THUMB_W + col]
+            var diff = false
+            if highlightDiff && compare.len >= THUMB_PIXELS {
+                let cp = compare[row * THUMB_W + col]
+                diff = channelDelta((px >> 16u32) & 255u32, (cp >> 16u32) & 255u32) > 12u32 || channelDelta((px >> 8u32) & 255u32, (cp >> 8u32) & 255u32) > 12u32 || channelDelta(px & 255u32, cp & 255u32) > 12u32
+            }
+            var end = col + 1
+            while end < THUMB_W && pixels[row * THUMB_W + end] == px {
+                if highlightDiff && compare.len >= THUMB_PIXELS {
+                    let cp2 = compare[row * THUMB_W + end]
+                    let diff2 = channelDelta((px >> 16u32) & 255u32, (cp2 >> 16u32) & 255u32) > 12u32 || channelDelta((px >> 8u32) & 255u32, (cp2 >> 8u32) & 255u32) > 12u32 || channelDelta(px & 255u32, cp2 & 255u32) > 12u32
+                    if diff2 != diff {
+                        break
+                    }
+                }
+                end += 1
+            }
+            let rx = x + (col as i32) * scale
+            let ry = y + (row as i32) * scale
+            let rw = ((end - col) as i32) * scale
+            fillRect(f, rx, ry, rw, scale, px)
+            if diff {
+                fillRect(f, rx, ry, rw, 1, MINT)
+            }
+            col = end
+        }
+    }
+}
+
+// Draw crisp ref badges (e1, e42, ...) onto a scratch software framebuffer
+// for annotated agent screenshots. Never modifies the displayed window buffer.
+func DrawRefAnnotations(fb: &mut Framebuffer, lens: &protocol.Lens) {
+    var drawn: usize
+    for i in 0..lens.count {
+        if drawn >= 64 {
+            break
+        }
+        let item = &lens.items[i]
+        if item.w <= 0 || item.h <= 0 || item.id == 0u32 {
+            continue
+        }
+        let sy = item.y - lens.scroll
+        if sy + item.h <= 0 || sy >= fb.h as i32 || item.x + item.w <= 0 || item.x >= fb.w as i32 {
+            continue
+        }
+        let bx = if item.x < 0 {
+            0i32
+        } else {
+            item.x
+        }
+        let by = if sy < 0 {
+            0i32
+        } else {
+            sy
+        }
+        let bw = if bx + item.w > fb.w as i32 {
+            fb.w as i32 - bx
+        } else {
+            item.w
+        }
+        let bh = if by + item.h > fb.h as i32 {
+            fb.h as i32 - by
+        } else {
+            item.h
+        }
+        if bw < 6 || bh < 6 {
+            continue
+        }
+        strokeRect(fb, bx, by, bw, bh, LILAC)
+        var tagBuf: [16]u8
+        let tag = format(tagBuf[..], "e{}", item.id) ?? ""
+        if tag.len == 0 {
+            continue
+        }
+        let pillW = (tag.len as i32) * 7 + 8
+        let pillH = 14i32
+        var px = bx
+        var py = if by >= pillH {
+            by - pillH
+        } else {
+            by
+        }
+        if px + pillW > fb.w as i32 {
+            px = fb.w as i32 - pillW
+        }
+        if px < 0 {
+            px = 0
+        }
+        fillRect(fb, px, py, pillW, pillH, 0x1e1b2eu32)
+        strokeRect(fb, px, py, pillW, pillH, LILAC)
+        Label(fb, px + 4, py + 2, pillW - 4, 6u8, true, MINT, tag.bytes())
+        drawn += 1
+    }
+}

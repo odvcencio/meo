@@ -55,6 +55,10 @@ func endReview(status: str, id: u32) uses /proc:exec {
         release(&mut trialCells[i])
         review.trials[i] = agent.Trial.{  }
         outcomes[i].size = 0
+        clearTrialRecording(i)
+    }
+    for i in review.count..3 {
+        clearTrialRecording(i)
     }
     initial.size = 0
     review.pending = false
@@ -110,9 +114,14 @@ func dropTrial(index: usize) uses /proc:exec {
         trialCells[r.count].owned = false
         r.trials[index] = r.trials[r.count]
         outcomes[index] = outcomes[r.count]
+        compositor.reviewVisuals.trialThumbs[index] = compositor.reviewVisuals.trialThumbs[r.count]
+        compositor.reviewVisuals.hasThumb[index] = compositor.reviewVisuals.hasThumb[r.count]
+        copyTrialRecording(index, r.count)
     }
     r.trials[r.count] = agent.Trial.{  }
     outcomes[r.count].size = 0
+    compositor.reviewVisuals.hasThumb[r.count] = false
+    clearTrialRecording(r.count)
     if r.count == 0 {
         r.status = "invalidated"
     }
@@ -166,7 +175,7 @@ func runTrial(h: &mut cell.CellHandle, t: &mut agent.Trial, start: usize, policy
     return true
 }
 
-func stageTrial(origin: &mut cell.CellHandle, a: &agent.ToolAction, policy: &protocol.PolicyEnvelope) -> str uses /fs:ro, /proc:exec {
+func stageTrial(origin: &mut cell.CellHandle, a: &agent.ToolAction, policy: &protocol.PolicyEnvelope) -> str uses /fs:ro, /proc:exec, /clock:ro {
     let r = &mut desk.review
     let fresh = a.trial == 0
     if (fresh && (r.count == r.trials.len || desk.count + r.count >= desk.tabs.len)) || r.nextId >= 999999999u32 {
@@ -191,9 +200,14 @@ func stageTrial(origin: &mut cell.CellHandle, a: &agent.ToolAction, policy: &pro
     if r.count == 0 {
         r.source = desk.tabs[desk.active].id
         r.approvedPosts = 0
+        compositor.ClearReviewVisuals()
         compositor.WriteAddress(&mut originalAddress, compositor.Current(&desk))
         if !sourceReady() || !snapshotText(origin, &mut initial) {
             return "requires a fresh replayable page with complete readable text"
+        }
+        if captureCellSoftware(origin, compositor.PageWidth(&desk), false) {
+            compositor.CaptureThumbnail(&shotFb, compositor.reviewVisuals.sourceThumb[..])
+            compositor.reviewVisuals.hasSource = true
         }
     } else if !sourceReady() || !matchesInitial(origin) {
         endReview("invalidated", 0)
@@ -208,6 +222,11 @@ func stageTrial(origin: &mut cell.CellHandle, a: &agent.ToolAction, policy: &pro
         return "trial discarded after a divergent page, blocked request or unavailable control"
     }
     if t.urlLen > 0 {
+        if vaultEnabled && !t.crossOrigin {
+            t.vaultAuth = vaultHasCredentials(t.url[..t.urlLen], false)
+        } else if vaultEnabled && t.crossOrigin {
+            t.vaultAuth = vaultHasCredentials(t.url[..t.urlLen], true)
+        }
         // Keep the cell parked for a same-origin storage snapshot. The
         // pending destination is terminal for both actions and inspection.
         outcomes[idx].size = 0
@@ -225,9 +244,79 @@ func stageTrial(origin: &mut cell.CellHandle, a: &agent.ToolAction, policy: &pro
     if fresh {
         r.count += 1
     }
+    if t.urlLen == 0 {
+        captureTrialThumb(idx)
+        var sChanged = false
+        var sKeys: u32
+        inspectTrialStorage(h, &mut sChanged, &mut sKeys)
+        r.trials[idx].storageChanged = sChanged
+        r.trials[idx].storageKeys = sKeys
+    }
     r.status = "exploring"
     r.decision = 0
     return ""
+}
+
+func forkTrial(origin: &mut cell.CellHandle, id: u32, policy: &protocol.PolicyEnvelope, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec, /clock:ro {
+    let r = &mut desk.review
+    if !r.enabled || r.pending {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"cannot fork while idle or pending review\"}")
+    }
+    if r.count >= r.trials.len || desk.count + r.count >= desk.tabs.len || r.nextId >= 999999999u32 {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"no trial slots available\"}")
+    }
+    let srcIdx = trialIndex(id)
+    if srcIdx >= r.count || !trialCells[srcIdx].owned || r.trials[srcIdx].urlLen != 0 {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"unknown or completed trial\"}")
+    }
+    if !sourceReady() || !matchesInitial(origin) {
+        endReview("invalidated", 0)
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"source page changed\"}")
+    }
+    let src = r.trials[srcIdx]
+    if src.pages > 0 && trialRecordings[srcIdx].owner == 0 {
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"multi-page trial checkpoint unavailable\"}")
+    }
+    let dstIdx = r.count
+    let h = &mut trialCells[dstIdx]
+    var forked = src
+    forked.parentId = src.id
+    if src.pages > 0 {
+        if !freshRenderer(false, h) {
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"could not spawn branched renderer\"}")
+        }
+        if !restoreTrialCheckpoint(srcIdx, h, src.page[..src.pageLen]) || !runTrial(h, &mut forked, src.pageStart, policy) {
+            dropTrial(dstIdx)
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"branch replay diverged\"}")
+        }
+        copyTrialRecording(dstIdx, srcIdx)
+    } else {
+        if !freshRenderer(true, h) {
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"could not spawn branched renderer\"}")
+        }
+        if !matchesInitial(h) || !runTrial(h, &mut forked, 0, policy) {
+            dropTrial(dstIdx)
+            return text.Put(out, 0, b"{\"ok\":false,\"error\":\"branch replay diverged\"}")
+        }
+    }
+    if !snapshotText(h, &mut outcomes[dstIdx]) {
+        dropTrial(dstIdx)
+        return text.Put(out, 0, b"{\"ok\":false,\"error\":\"branch result unavailable\"}")
+    }
+    r.nextId += 1u32
+    forked.id = r.nextId
+    r.trials[dstIdx] = forked
+    r.count += 1
+    captureTrialThumb(dstIdx)
+    var sChanged = false
+    var sKeys: u32
+    inspectTrialStorage(h, &mut sChanged, &mut sKeys)
+    r.trials[dstIdx].storageChanged = sChanged
+    r.trials[dstIdx].storageKeys = sKeys
+    r.status = "exploring"
+    r.decision = 0
+    * dirty = true
+    return trialStatus(out)
 }
 
 func trialStatus(mut out: []mut u8) -> usize {
@@ -295,6 +384,21 @@ func trialStatus(mut out: []mut u8) -> usize {
             p = protocol.AppendJsonEscaped(out, p, t.via[..t.viaLen])
             p = text.Put(out, p, b"\"")
         }
+        if t.vaultAuth {
+            p = text.Put(out, p, b",\"vault_auth\":true")
+        }
+        if t.parentId != 0u32 {
+            p = text.Put(out, p, b",\"parent_id\":")
+            p = protocol.appendU32Ascii(out, p, t.parentId)
+        }
+        if t.visualDiffPct != 0u8 {
+            p = text.Put(out, p, b",\"visual_diff_pct\":")
+            p = protocol.appendU32Ascii(out, p, t.visualDiffPct as u32)
+        }
+        if t.storageChanged {
+            p = text.Put(out, p, b",\"storage_changed\":true,\"storage_keys\":")
+            p = protocol.appendU32Ascii(out, p, t.storageKeys)
+        }
         if t.urlLen != 0 {
             p = text.Put(out, p, if t.crossOrigin {
                 b",\"cross_origin\":true"
@@ -328,7 +432,7 @@ func trialStatus(mut out: []mut u8) -> usize {
     return text.Put(out, p, b"]}")
 }
 
-func trialTool(a: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec {
+func trialTool(a: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, mut out: []mut u8, dirty: &mut bool) -> usize uses /fs:ro, /proc:exec, /clock:ro {
     let r = &mut desk.review
     if !r.enabled {
         return text.Put(out, 0, b"{\"ok\":false,\"error\":\"start Mèo with --review\"}")
@@ -383,7 +487,7 @@ func trialTool(a: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origin: &
 
 // The caller supplies a frozen URL and body. This path never selects a
 // certificate, grants loopback access, retries a POST or follows Location.
-func reviewedExchange(t: &agent.Trial, policy: &protocol.PolicyEnvelope, broker: &mut cell.CellHandle, mut next: []mut u8, length: &mut usize, size: &mut usize) -> u16 uses /proc:exec {
+func reviewedExchange(t: &agent.Trial, policy: &protocol.PolicyEnvelope, broker: &mut cell.CellHandle, mut next: []mut u8, length: &mut usize, size: &mut usize) -> u16 uses /proc:exec, /clock:ro {
     let target = t.url[..t.urlLen]
     let page = t.page[..t.pageLen]
     let source = protocol.CheckNavigation(policy, page)
@@ -406,17 +510,53 @@ func reviewedExchange(t: &agent.Trial, policy: &protocol.PolicyEnvelope, broker:
         }
         n = text.Put(data[..], n, t.post.wire[..t.post.size])
     }
-    var req: [24576]u8
-    let count = fetchMessage(policy, target, b"", data[..n], req[..])
+    var req: [32768]u8
+    var cLen: usize
+    var aLen: usize
+    var hasVault = false
+    if vaultEnabled {
+        vaultGetCredentials(target, t.crossOrigin, vaultCookieScratch[..], vaultAuthScratch[..], &mut cLen, &mut aLen)
+        if cLen > 0 || aLen > 0 {
+            hasVault = true
+        }
+    }
+    let count = fetchMessageAuth(policy, target, b"", data[..n], vaultCookieScratch[0..cLen], vaultAuthScratch[0..aLen], hasVault, req[..])
+    if hasVault {
+        wipeBytes(vaultCookieScratch[..])
+        wipeBytes(vaultAuthScratch[..])
+    }
     if count == 0 {
         return 0
     }
-    let reply = ipcCall(broker, protocol.OP_NET_FETCH, kind << 1u8, req[..count], fetchReply[..protocol.DOCUMENT_BYTES + 4096])
+    var flags = kind << 1u8
+    if hasVault {
+        flags |= 128u8
+    }
+    let reply = ipcCall(broker, protocol.OP_NET_FETCH, flags, req[..count], fetchReply[..protocol.DOCUMENT_BYTES + 4096])
+    if hasVault {
+        wipeBytes(req[..count])
+    }
     if reply.is_none() || reply.val.len < 2 {
         return 0
     }
     let status = protocol.GetU16Le(reply.val, 0)
-    let body = unpackFetch(policy, reply.val, resourceBody[..protocol.DOCUMENT_BYTES], next, length)
+    vaultSetCookieLen = 0
+    let body = unpackFetchCookies(policy, reply.val, resourceBody[..protocol.DOCUMENT_BYTES], next, length, vaultSetCookieBuf[..], &mut vaultSetCookieLen)
+    let rMethod = if t.post.size > 0 {
+        agent.NET_METHOD_POST
+    } else {
+        agent.NET_METHOD_GET
+    }
+    agent.RecordNet(&mut netLog, desk.tabs[desk.active].id, rMethod, kind, target, status, if body.is_some() {
+        body.val.len
+    } else {
+        0usize
+    }, body.is_some(), false, hasVault)
+    if vaultEnabled && vaultSetCookieLen > 0 {
+        vaultStoreSetCookies(target, vaultSetCookieBuf[0..vaultSetCookieLen])
+        wipeBytes(vaultSetCookieBuf[0..vaultSetCookieLen])
+        vaultSetCookieLen = 0
+    }
     if body.is_none() {
         return 0
     }
@@ -460,7 +600,10 @@ func advancePage(index: usize, policy: &protocol.PolicyEnvelope, broker: &mut ce
         session = second.val
     }
     release(h)
-    if !freshRenderer(false, h) || !startPage(h, body, target, broker, policy, false, true, shared, session) {
+    activeTrialSlot = index as i32
+    let started = freshRenderer(false, h) && startPage(h, body, target, broker, policy, false, true, shared, session)
+    activeTrialSlot = -1
+    if !started {
         return false
     }
     let hash = text.FindByte(target, 35)
@@ -470,6 +613,7 @@ func advancePage(index: usize, policy: &protocol.PolicyEnvelope, broker: &mut ce
     }
     agent.Arrive(t)
     agent.SampleChanges(t, initial.bytes[4..initial.size], result.bytes[4..result.size])
+    captureTrialThumb(index)
     r.decision = t.id
     r.nextId += 1u32
     t.id = r.nextId
@@ -493,7 +637,7 @@ func openReviewedPage(t: &agent.Trial, body: []u8, policy: &protocol.PolicyEnvel
 
 // Only WindowAction can emit these two decisions. Adopt the selected
 // renderer intact so no page handler runs a second time on approval.
-func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec {
+func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize) -> bool uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec {
     let r = &mut desk.review
     if !r.enabled || !r.pending || r.selected >= r.count {
         return false
@@ -502,6 +646,7 @@ func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell
     let id = t.id
     let sent = r.approvedPosts > 0
     if action == compositor.REJECT {
+        recordReceiptDecision(b"review_reject", b"rejected", t, 0u16, b"", t.page[..t.pageLen], b"", initial.bytes[4..initial.size], b"")
         endReview("rejected", id)
         desk.note = if sent {
             "Stopped. Discarding a trial cannot undo an earlier POST."
@@ -536,6 +681,11 @@ func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell
             t.posts += 1
         }
         if protocol.RedirectStatus(status) && agent.ReviewRedirect(t, &public, status, next[..length]) {
+            recordReceiptDecision(b"review_redirect", b"paused", t, status, if t.post.size > 0 {
+                b"POST"
+            } else {
+                b"GET"
+            }, next[..length], t.post.wire[..t.post.size], initial.bytes[4..initial.size], b"")
             r.pending = true
             r.recommended = r.selected
             r.status = "redirect"
@@ -546,13 +696,28 @@ func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell
         if status == 200 {
             let body = resourceBody[..size]
             if r.advancing && advancePage(r.selected, &public, broker, body) {
+                recordReceiptDecision(b"review_advance", b"applied", t, status, if t.posts > 0 {
+                    b"POST"
+                } else {
+                    b"GET"
+                }, t.page[..t.pageLen], b"", initial.bytes[4..initial.size], body)
                 return true
             }
             if !r.advancing {
                 ok = openReviewedPage(t, body, &public, origin, broker, url, urlLen)
+                recordReceiptDecision(b"review_navigate", if ok {
+                    b"applied"
+                } else {
+                    b"failed"
+                }, t, status, if t.posts > 0 {
+                    b"POST"
+                } else {
+                    b"GET"
+                }, t.url[..t.urlLen], t.post.wire[..t.post.size], initial.bytes[4..initial.size], body)
             }
         }
         if !ok && (t.redirectedPost || t.post.size > 0) {
+            recordReceiptDecision(b"review_post", b"unconfirmed", t, status, b"POST", t.url[..t.urlLen], t.post.wire[..t.post.size], initial.bytes[4..initial.size], b"")
             endReview("unconfirmed", id)
             desk.note = "POST outcome uncertain. Check the site before retrying."
             return true
@@ -580,6 +745,18 @@ func decideTrial(action: u8, policy: &protocol.PolicyEnvelope, origin: &mut cell
             resetPanel()
             ok = true
         }
+    }
+    if t.urlLen == 0 {
+        let afterBytes = if ok {
+            observed.bytes[4..observed.size].as_str().bytes()
+        } else {
+            b""
+        }
+        recordReceiptDecision(b"review_apply", if ok {
+            b"applied"
+        } else {
+            b"failed"
+        }, t, 0u16, b"LOCAL", t.page[..t.pageLen], b"", initial.bytes[4..initial.size], afterBytes)
     }
     endReview(if ok {
         "applied"

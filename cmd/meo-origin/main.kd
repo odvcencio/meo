@@ -340,7 +340,10 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_QUERY_A11Y {
-            if hdr.flags == 5 {
+            if hdr.flags == 6 {
+                let n = engine.ListPageToolsJson(visible, &ax, tx[..])
+                sendResp(protocol.OP_RESP_OK, tx[0..n])
+            } else if hdr.flags == 5 {
                 var n: usize
                 if !builtin && !editor.active {
                     n = engine.inspectForm(visible, &ax, load.base[..load.baseLen], pay, tx[..])

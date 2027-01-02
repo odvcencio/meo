@@ -1,0 +1,812 @@
+pkg main
+
+// Live end-to-end integration test exercising Mèo's frontier enhancements:
+// 1. Sealed meo-vault cookies, cross-origin redirect stripping, MEO3 encrypted profile round-trip
+// 2. list_page_tools, wait_for, get_console, get_net_log, full 9P2000.L (TGETATTR/TREADDIR/events/receipt)
+// 3. Origin-partitioned subresource cache honoring Cache-Control: no-store & ASSET_PAIR
+// 4. Speculative trials, fork_trial, trial-vs-trial compare_tabs, annotated screenshots, 9P /trials/<id>/, SHA-256 receipts
+import (
+    std.base64
+    std.fs as files
+    std.http
+    std.plan9
+    std.text
+)
+
+var httpResp: [3145728]u8
+
+var pngBuf: [2000000]u8
+
+var p9Rx: [16384]u8
+
+var p9All: [262144]u8
+
+var listenerA: i32
+
+var listenerB: i32
+
+var portA: u16
+
+var portB: u16
+
+var crossLeak: bool
+
+var reqCssA: usize
+
+var reqCssB: usize
+
+var serverAAddrBuf: [64]u8
+
+var serverBAddrBuf: [64]u8
+
+var serverAAddr: str
+
+var serverBAddr: str
+
+var loginUrlBuf: [128]u8
+
+var loginUrl: str
+
+var dashUrlBuf: [128]u8
+
+var dashUrl: str
+
+var redirUrlBuf: [128]u8
+
+var redirUrl: str
+
+var storageUrlBuf: [128]u8
+
+var storageUrl: str
+
+var cached1UrlBuf: [128]u8
+
+var cached1Url: str
+
+var cached2UrlBuf: [128]u8
+
+var cached2Url: str
+
+func readyLine(fd: i32, prefix: str, mut line: []mut u8) -> str uses /fs:ro {
+    for i in 0..line.len {
+        let n = fs.read_fd(fd, line[i..i + 1])
+        if n.err != 0 || n.val == 0 {
+            return ""
+        }
+        if line[i] == 10u8 {
+            if str.starts_with(line[..i].as_str(), prefix) {
+                return line[prefix.len..i].as_str()
+            }
+            break
+        }
+    }
+    return ""
+}
+
+func writeHttp(fd: i32, status: str, contentType: str, extraHdrs: str, body: []u8) uses /net:rw {
+    var pkt: [4096]u8
+    let h = format(pkt[..], "HTTP/1.1 {}\r\nConnection: close\r\nContent-Type: {}\r\n{}Content-Length: {}\r\n\r\n", status, contentType, extraHdrs, body.len) ?? ""
+    if h.len == 0 || h.len + body.len > pkt.len {
+        return
+    }
+    let total = text.Put(pkt[..], h.len, body)
+    var sent: usize
+    while sent < total {
+        let w = net.write_timeout(fd, pkt[sent..total], 3000)
+        if w.err != 0 || w.val == 0 {
+            return
+        }
+        sent += w.val
+    }
+}
+
+func readHttpReq(fd: i32, mut req: []mut u8) -> usize uses /net:rw {
+    var total: usize
+    while total < req.len {
+        let r = net.read_timeout(fd, req[total..], 3000)
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        total += r.val
+        if text.Find(req[..total], b"\r\n\r\n").is_some() {
+            break
+        }
+    }
+    return total
+}
+
+func serveA() uses /net:rw {
+    var req: [8192]u8
+    while true {
+        let acc = net.accept_timeout(listenerA, 30000)
+        if acc.err != 0 {
+            return
+        }
+        let fd = acc.val
+        let rLen = readHttpReq(fd, req[..])
+        if rLen == 0 {
+            net.close(fd)
+            continue
+        }
+        let raw = req[0..rLen].as_str()
+        if str.starts_with(raw, "GET /__stop ") {
+            writeHttp(fd, "200 OK", "text/plain", "", b"bye")
+            net.close(fd)
+            return
+        }
+        if str.starts_with(raw, "GET /login ") {
+            let body = b"<html><head><link rel=\"stylesheet\" href=\"/a.css\"><link rel=\"stylesheet\" href=\"/b.css\"></head><body><form data-meo-tool=\"greet\" data-meo-description=\"Send greeting\"><input name=\"msg\"><input type=\"password\" name=\"secret\" value=\"pw-canary\"><button>Go</button></form><p>Login ready</p><script>localStorage.setItem('theme','dark');console.log('boot-ok');</script></body></html>"
+            writeHttp(fd, "200 OK", "text/html", "Set-Cookie: sid=vault-canary-999; HttpOnly; Path=/\r\n", body)
+        } else if str.starts_with(raw, "GET /a.css ") {
+            reqCssA += 1
+            writeHttp(fd, "200 OK", "text/css", "Cache-Control: max-age=60\r\n", b"body{color:#222}")
+        } else if str.starts_with(raw, "GET /b.css ") {
+            reqCssB += 1
+            writeHttp(fd, "200 OK", "text/css", "Cache-Control: no-store\r\n", b"p{color:#333}")
+        } else if str.starts_with(raw, "GET /dashboard ") {
+            if str.contains(raw, "sid=vault-canary-999") {
+                writeHttp(fd, "200 OK", "text/html", "", b"<h1>Vault Dashboard</h1><p>Authenticated OK</p>")
+            } else {
+                writeHttp(fd, "200 OK", "text/html", "", b"<h1>Unauthorized</h1>")
+            }
+        } else if str.starts_with(raw, "GET /redir-cross ") {
+            var locBuf: [128]u8
+            let loc = format(locBuf[..], "Location: http://127.0.0.1:{}/leak-check\r\n", portB) ?? ""
+            writeHttp(fd, "302 Found", "text/plain", loc, b"redirect")
+        } else if str.starts_with(raw, "GET /check-storage ") {
+            let body = b"<html><body><p id=\"st\">none</p><script>document.getElementById('st').textContent='stored:'+(localStorage.getItem('theme')||'missing');</script></body></html>"
+            writeHttp(fd, "200 OK", "text/html", "", body)
+        } else if str.starts_with(raw, "GET /cached1 ") || str.starts_with(raw, "GET /cached2 ") {
+            let body = b"<html><head><link rel=\"stylesheet\" href=\"/a.css\"><link rel=\"stylesheet\" href=\"/b.css\"></head><body><p>Cache page</p></body></html>"
+            writeHttp(fd, "200 OK", "text/html", "", body)
+        } else {
+            writeHttp(fd, "404 Not Found", "text/plain", "", b"missing")
+        }
+        net.close(fd)
+    }
+}
+
+func serveB() -> bool uses /net:rw {
+    var leaked = false
+    var req: [8192]u8
+    while true {
+        let acc = net.accept_timeout(listenerB, 30000)
+        if acc.err != 0 {
+            return leaked
+        }
+        let fd = acc.val
+        let rLen = readHttpReq(fd, req[..])
+        if rLen == 0 {
+            net.close(fd)
+            continue
+        }
+        let raw = req[0..rLen].as_str()
+        if str.starts_with(raw, "GET /__stop ") {
+            writeHttp(fd, "200 OK", "text/plain", "", b"bye")
+            net.close(fd)
+            return leaked
+        }
+        if str.contains(raw, "vault-canary-999") {
+            leaked = true
+        }
+        writeHttp(fd, "200 OK", "text/html", "", b"<h1>Cross-origin clean</h1>")
+        net.close(fd)
+    }
+}
+
+func stopServers() uses /net:rw {
+    let _a = http.Do(serverAAddr, b"GET", b"/__stop", b"", b"", httpResp[..], 2000)
+    let _b = http.Do(serverBAddr, b"GET", b"/__stop", b"", b"", httpResp[..], 2000)
+}
+
+func mcpPost(addr: str, body: []u8) -> []u8 uses /net:rw {
+    let reply = http.Do(addr, b"POST", b"/mcp", b"Content-Type: application/json\r\n", body, httpResp[..], 10000)
+    if reply.err != 0 || reply.val.status != 200 {
+        return b""
+    }
+    return reply.val.body
+}
+
+func shutdownBrowser(addr: str) uses /net:rw {
+    let _r = http.Do(addr, b"POST", b"/shutdown", b"", b"", httpResp[..], 3000)
+}
+
+func p9Ex(fd: i32, req: []u8, expected: u8) -> !usize uses /net:rw {
+    var sent: usize
+    while sent < req.len {
+        let w = net.write_timeout(fd, req[sent..req.len], 5000)?
+        if w == 0 {
+            fail 1
+        }
+        sent += w
+    }
+    var need = 4usize
+    var have: usize
+    while have < need {
+        let r = net.read_timeout(fd, p9Rx[have..need], 5000)?
+        if r == 0 {
+            fail 2
+        }
+        have += r
+        if have == 4 {
+            var pos: usize
+            need = plan9.GetU32(p9Rx[..], 0, &mut pos)? as usize
+            if need < 7 || need > p9Rx.len {
+                fail 3
+            }
+        }
+    }
+    if p9Rx[4] != expected {
+        fail 4
+    }
+    return need
+}
+
+func p9Walk(fd: i32, tag: u16, fid: u32, newfid: u32, names: []str) -> !void uses /net:rw {
+    var tx: [512]u8
+    let n = plan9.EncodeTwalk(tx[..], tag, fid, newfid, names)?
+    let _r = p9Ex(fd, tx[..n], plan9.P9_RWALK)?
+}
+
+func p9ReadAll(fd: i32, fid: u32, mut out: []mut u8) -> !usize uses /net:rw {
+    var tx: [128]u8
+    var offset: usize
+    while offset < out.len {
+        let ask = if out.len - offset < 8181 {
+            (out.len - offset) as u32
+        } else {
+            8181u32
+        }
+        let n = plan9.EncodeTread(tx[..], 10u16, fid, offset as u64, ask)?
+        let r = p9Ex(fd, tx[..n], plan9.P9_RREAD)?
+        let chunk = plan9.DecodeRread(p9Rx[..r])?
+        if chunk.len == 0 {
+            break
+        }
+        offset = text.Put(out, offset, chunk)
+    }
+    return offset
+}
+
+func p9ReaddirNames(fd: i32, fid: u32, mut out: []mut u8) -> !usize uses /net:rw {
+    var tx: [128]u8
+    let n = plan9.EncodeTreaddir(tx[..], 11u16, fid, 0u64, 4096u32)?
+    let r = p9Ex(fd, tx[..n], plan9.P9_RREADDIR)?
+    let data = plan9.DecodeRreaddir(p9Rx[..r])?
+    return text.Put(out, 0, data)
+}
+
+func browserEnv(mut devBuf: []mut u8, mut drvBuf: []mut u8, out: &mut [2]str) -> usize uses /env:ro {
+    let drv = os.env("VK_DRIVER_FILES") ?? os.env("VK_ICD_FILENAMES") ?? ""
+    let dev = os.env("KUDA_VULKAN_DEVICE") ?? ""
+    var n: usize
+    if dev.len > 0 {
+        out[n] = format(devBuf, "KUDA_VULKAN_DEVICE={}", dev) ?? ""
+        n += 1
+    }
+    if drv.len > 0 {
+        out[n] = format(drvBuf, "VK_DRIVER_FILES={}", drv) ?? ""
+        n += 1
+    }
+    return n
+}
+
+func waitChild(pid: i32) -> bool uses /clock:ro, /proc:exec {
+    var code: i32
+    for _i in 0..300 {
+        let w = proc.wait_nb(pid, &mut code)
+        if w.err != 0 {
+            return false
+        }
+        if w.val {
+            return code == 0
+        }
+        clock.sleep_ms(10)
+    }
+    return false
+}
+
+func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo {
+    var vDirBuf: [256]u8
+    var profBuf: [256]u8
+    var recBuf: [256]u8
+    let vDir = format(vDirBuf[..], "{}/vault", tmpDir) ?? ""
+    let profPath = format(profBuf[..], "{}/profile.bin", tmpDir) ?? ""
+    let recPath = format(recBuf[..], "{}/receipt1.json", tmpDir) ?? ""
+    var devBuf: [256]u8
+    var drvBuf: [256]u8
+    var env: [2]str
+    let envN = browserEnv(devBuf[..], drvBuf[..], &mut env)
+    let args = ["--vault", "--vault-dir", vDir, "--profile", profPath, "--receipt", recPath, "--allow-local", "--allow-origin", "127.0.0.1", "--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", loginUrl]
+    var inp: i32
+    var outp: i32
+    let child = proc.start_pipes("./dist/meo", args[..], env[..envN], "", &mut inp, &mut outp)
+    guard child.err == 0 else {
+        fail 20
+    }
+    defer fs.close(inp)
+    defer fs.close(outp)
+    var done = false
+    defer {
+        if !done {
+            let _k = proc.cell_kill_wait(child.val)
+        }
+    }
+    var mcpBuf: [128]u8
+    var p9Buf: [128]u8
+    let mcpAddr = readyLine(outp, "MEO_MCP_READY ", mcpBuf[..])
+    let p9Addr = readyLine(outp, "MEO_PLAN9_READY ", p9Buf[..])
+    guard mcpAddr.len > 0 && p9Addr.len > 0 else {
+        fail 21
+    }
+
+    // 1. Console, page tools, wait_for
+    let con = mcpPost(mcpAddr, b"{\"name\":\"get_console\"}").as_str()
+    guard str.contains(con, "boot-ok") else {
+        println("FAIL get_console: {}", con)
+        fail 22
+    }
+    let tools = mcpPost(mcpAddr, b"{\"name\":\"list_page_tools\"}").as_str()
+    guard str.contains(tools, "\"greet\"") && str.contains(tools, "\"msg\"") && !str.contains(tools, "secret") && !str.contains(tools, "pw-canary") else {
+        println("FAIL list_page_tools: {}", tools)
+        fail 23
+    }
+    let wf = mcpPost(mcpAddr, b"{\"name\":\"wait_for\",\"arguments\":{\"text\":\"Login ready\",\"timeout_ms\":500}}").as_str()
+    guard str.contains(wf, "\"matched\":true") else {
+        println("FAIL wait_for: {}", wf)
+        fail 24
+    }
+
+    // 2. Navigate to /dashboard (same-origin vault cookie attached blindly)
+    var navBuf: [256]u8
+    let navDash = format(navBuf[..], "{{\"name\":\"navigate\",\"arguments\":{{\"url\":\"{}\"}}}}", dashUrl) ?? ""
+    let nr = mcpPost(mcpAddr, navDash.bytes()).as_str()
+    guard str.contains(nr, "\"navigated\":true") else {
+        println("FAIL nav dashboard: {}", nr)
+        fail 25
+    }
+    let dashTxt = mcpPost(mcpAddr, b"{\"name\":\"get_page_text\"}").as_str()
+    guard str.contains(dashTxt, "Authenticated OK") && !str.contains(dashTxt, "vault-canary-999") && !str.contains(dashTxt, "pw-canary") else {
+        println("FAIL dashboard text: {}", dashTxt)
+        fail 26
+    }
+
+    // 3. Cross-origin redirect strips vault cookie
+    let navRedir = format(navBuf[..], "{{\"name\":\"navigate\",\"arguments\":{{\"url\":\"{}\"}}}}", redirUrl) ?? ""
+    let rr = mcpPost(mcpAddr, navRedir.bytes()).as_str()
+    guard str.contains(rr, "\"navigated\":true") else {
+        println("FAIL nav redir: {}", rr)
+        fail 27
+    }
+    let redirTxt = mcpPost(mcpAddr, b"{\"name\":\"get_page_text\"}").as_str()
+    guard str.contains(redirTxt, "Cross-origin clean") && !str.contains(redirTxt, "vault-canary-999") else {
+        println("FAIL redir text: {}", redirTxt)
+        fail 28
+    }
+
+    // 4. Verify secrets absent from a11y, console, net_log, receipt
+    let a11y = mcpPost(mcpAddr, b"{\"name\":\"get_a11y_tree\"}").as_str()
+    guard !str.contains(a11y, "vault-canary-999") && !str.contains(a11y, "pw-canary") else {
+        fail 29
+    }
+    let netLog = mcpPost(mcpAddr, b"{\"name\":\"get_net_log\"}").as_str()
+    guard !str.contains(netLog, "vault-canary-999") && !str.contains(netLog, "pw-canary") && str.contains(netLog, "\"vault_auth\":true") else {
+        println("FAIL net_log: {}", netLog)
+        fail 30
+    }
+    let receipt = mcpPost(mcpAddr, b"{\"name\":\"get_receipt\"}").as_str()
+    guard str.contains(receipt, "\"verified\":true") && !str.contains(receipt, "vault-canary-999") else {
+        println("FAIL receipt: {}", receipt)
+        fail 31
+    }
+
+    // 5. Full 9P2000.L checks (TREADDIR, TGETATTR, /events, /receipt, /tabs/0/net)
+    let fd = net.dial_timeout(p9Addr, 3000)?
+    defer net.close(fd)
+    var tx: [256]u8
+    let vn = plan9.EncodeTversion(tx[..], 1u16, 8192u32, b"9P2000.L")?
+    let _vr = p9Ex(fd, tx[..vn], plan9.P9_RVERSION)?
+    let an = plan9.EncodeTattach(tx[..], 2u16, 1u32, plan9.P9_NOFID, b"meo", b"", 0u32)?
+    let _ar = p9Ex(fd, tx[..an], plan9.P9_RATTACH)?
+
+    let rootDirLen = p9ReaddirNames(fd, 1u32, p9All[..])?
+    let rootDir = p9All[..rootDirLen].as_str()
+    guard str.contains(rootDir, "tabs") && str.contains(rootDir, "trials") && str.contains(rootDir, "events") && str.contains(rootDir, "receipt") else {
+        println("FAIL 9P root readdir")
+        fail 32
+    }
+    p9Walk(fd, 3u16, 1u32, 2u32, ["tabs", "0"])?
+    let tabDirLen = p9ReaddirNames(fd, 2u32, p9All[..])?
+    let tabDir = p9All[..tabDirLen].as_str()
+    guard str.contains(tabDir, "tools") && str.contains(tabDir, "net") && str.contains(tabDir, "tables") && str.contains(tabDir, "forms") else {
+        println("FAIL 9P /tabs/0 readdir")
+        fail 33
+    }
+    p9Walk(fd, 4u16, 2u32, 3u32, ["url"])?
+    let gn = plan9.EncodeTgetattr(tx[..], 5u16, 3u32, 0x7ffu64)?
+    let gr = p9Ex(fd, tx[..gn], plan9.P9_RGETATTR)?
+    let attr = plan9.DecodeRgetattr(p9Rx[..gr])?
+    guard attr.size > 0u64 else {
+        fail 34
+    }
+    p9Walk(fd, 6u16, 1u32, 4u32, ["events"])?
+    let evLen = p9ReadAll(fd, 4u32, p9All[..])?
+    guard str.contains(p9All[..evLen].as_str(), "\"Open address\"") else {
+        fail 35
+    }
+    p9Walk(fd, 7u16, 1u32, 5u32, ["receipt"])?
+    let rcLen = p9ReadAll(fd, 5u32, p9All[..])?
+    guard str.contains(p9All[..rcLen].as_str(), "\"verified\":true") else {
+        fail 36
+    }
+    p9Walk(fd, 8u16, 2u32, 6u32, ["net"])?
+    let ntLen = p9ReadAll(fd, 6u32, p9All[..])?
+    guard str.contains(p9All[..ntLen].as_str(), "/dashboard") else {
+        fail 37
+    }
+
+    shutdownBrowser(mcpAddr)
+    done = waitChild(child.val)
+    guard done else {
+        fail 38
+    }
+
+    // 6. Verify MEO3 encrypted profile on disk (no plaintext theme/dark)
+    let profMap = fs.mmap_ro(profPath)
+    guard profMap.err == 0 && profMap.val.len > 40 else {
+        println("FAIL profile missing or empty")
+        fail 39
+    }
+    defer fs.munmap(profMap.val)
+    let rawProf = profMap.val.as_str()
+    guard str.starts_with(rawProf, "MEO3") && !str.contains(rawProf, "theme") && !str.contains(rawProf, "dark") else {
+        println("FAIL profile not MEO3 encrypted")
+        fail 40
+    }
+
+    // 7. Relaunch with same vault-dir & profile and confirm localStorage survived
+    let args2 = ["--vault", "--vault-dir", vDir, "--profile", profPath, "--allow-local", "--allow-origin", "127.0.0.1", "--mcp-stdio", storageUrl]
+    var out2: [65536]u8
+    var n2: usize
+    let run2 = proc.run("./dist/meo", args2[..], b"{\"name\":\"get_page_text\"}\n", out2[..], &mut n2, 10000)
+    guard run2.err == 0 && run2.val == 0 && str.contains(out2[..n2].as_str(), "stored:dark") else {
+        println("FAIL MEO3 restore: {}", out2[..n2].as_str())
+        fail 41
+    }
+    println("PASS vault cookies, cross-origin strip, MEO3 profile round-trip, page tools, wait_for, get_console and 9P2000.L")
+}
+
+func suite2Cache() -> !void uses /proc:exec, /io/stdout:wo {
+    let args = ["--allow-local", "--allow-origin", "127.0.0.1", "--mcp-stdio", "--allow-mutate", cached1Url]
+    var inpBuf: [512]u8
+    let inp = format(inpBuf[..], "{{\"name\":\"navigate\",\"arguments\":{{\"url\":\"{}\"}}}}\n{{\"name\":\"get_net_log\",\"arguments\":{{\"limit\":64}}}}\n", cached2Url) ?? ""
+    var out: [65536]u8
+    var n: usize
+    let rc = proc.run("./dist/meo", args[..], inp.bytes(), out[..], &mut n, 10000)
+    guard rc.err == 0 && rc.val == 0 else {
+        fail 50
+    }
+    let log = out[..n].as_str()
+    var sawACached = false
+    var sawBCached = false
+    var sawB = false
+    var pos: usize
+    while pos < n {
+        let idxOpt = text.Find(out[pos..n], b"{\"seq\":")
+        if idxOpt.is_none() {
+            break
+        }
+        let start = pos + idxOpt.val
+        let endOpt = text.FindByte(out[start..n], 125u8)
+        if endOpt.is_none() {
+            break
+        }
+        let entry = out[start..start + endOpt.val + 1].as_str()
+        if str.contains(entry, "/a.css") && str.contains(entry, "\"cached\":true") {
+            sawACached = true
+        }
+        if str.contains(entry, "/b.css") {
+            sawB = true
+            if str.contains(entry, "\"cached\":true") {
+                sawBCached = true
+            }
+        }
+        pos = start + endOpt.val + 1
+    }
+    guard sawACached && sawB && !sawBCached else {
+        println("FAIL cache check: aCached={} sawB={} bCached={} log={}", sawACached, sawB, sawBCached, log)
+        fail 51
+    }
+    println("PASS origin-partitioned cache hit /a.css and honored Cache-Control: no-store on /b.css")
+}
+
+func suite3TrialsAndReceipts(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo {
+    var recBuf: [256]u8
+    let recPath = format(recBuf[..], "{}/review.json", tmpDir) ?? ""
+    var devBuf: [256]u8
+    var drvBuf: [256]u8
+    var env: [2]str
+    let envN = browserEnv(devBuf[..], drvBuf[..], &mut env)
+    let args = ["--review", "--receipt", recPath, "--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "about:meo"]
+    var inp: i32
+    var outp: i32
+    let child = proc.start_pipes("./dist/meo", args[..], env[..envN], "", &mut inp, &mut outp)
+    guard child.err == 0 else {
+        fail 60
+    }
+    defer fs.close(inp)
+    defer fs.close(outp)
+    var done = false
+    defer {
+        if !done {
+            let _k = proc.cell_kill_wait(child.val)
+        }
+    }
+    var mcpBuf: [128]u8
+    var p9Buf: [128]u8
+    let mcpAddr = readyLine(outp, "MEO_MCP_READY ", mcpBuf[..])
+    let p9Addr = readyLine(outp, "MEO_PLAN9_READY ", p9Buf[..])
+    guard mcpAddr.len > 0 && p9Addr.len > 0 else {
+        fail 61
+    }
+
+    let tree = mcpPost(mcpAddr, b"{\"name\":\"get_a11y_tree\"}")
+    var fieldBuf: [16]u8
+    var sendBuf: [16]u8
+    var fieldLen: usize
+    var sendLen: usize
+    for i in 0..tree.len {
+        if !tree[i..].as_str().starts_with("{\"ref\":\"e") {
+            continue
+        }
+        let first = i + 8
+        let end = text.Find(tree[first..], b"\"")
+        if end.is_none() || end.val > 12 {
+            continue
+        }
+        let tail = tree[first + end.val..].as_str()
+        if tail.starts_with("\",\"role\":\"textbox\",\"name\":\"Call sign\"") {
+            fieldLen = text.Put(fieldBuf[..], 0, tree[first..first + end.val])
+        }
+        if tail.starts_with("\",\"role\":\"button\",\"name\":\"Send signal\"") {
+            sendLen = text.Put(sendBuf[..], 0, tree[first..first + end.val])
+        }
+    }
+    guard fieldLen > 1 && sendLen > 1 else {
+        fail 62
+    }
+    let field = fieldBuf[0..fieldLen].as_str()
+    let send = sendBuf[0..sendLen].as_str()
+
+    var cmdBuf: [512]u8
+    let s1 = format(cmdBuf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"steps\":[{{\"name\":\"type_text\",\"ref\":\"{}\",\"text\":\"Alpha\"}}]}}}}", field) ?? ""
+    let r1 = mcpPost(mcpAddr, s1.bytes()).as_str()
+    guard str.contains(r1, "\"latest_id\":1") else {
+        println("FAIL trial 1: {}", r1)
+        fail 63
+    }
+    let rf = mcpPost(mcpAddr, b"{\"name\":\"fork_trial\",\"arguments\":{\"id\":1}}").as_str()
+    guard str.contains(rf, "\"parent_id\":1") && str.contains(rf, "\"latest_id\":2") else {
+        println("FAIL fork_trial: {}", rf)
+        fail 64
+    }
+    let s3 = format(cmdBuf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"trial_id\":1,\"steps\":[{{\"name\":\"click\",\"ref\":\"{}\"}}]}}}}", send) ?? ""
+    let r3 = mcpPost(mcpAddr, s3.bytes()).as_str()
+    guard str.contains(r3, "Signal received from Alpha") else {
+        println("FAIL trial 3: {}", r3)
+        fail 65
+    }
+    let s4 = format(cmdBuf[..], "{{\"name\":\"try_actions\",\"arguments\":{{\"trial_id\":2,\"steps\":[{{\"name\":\"type_text\",\"ref\":\"{}\",\"text\":\"Beta\"}},{{\"name\":\"click\",\"ref\":\"{}\"}}]}}}}", field, send) ?? ""
+    let r4 = mcpPost(mcpAddr, s4.bytes()).as_str()
+    guard str.contains(r4, "Signal received from Beta") else {
+        println("FAIL trial 4: {}", r4)
+        fail 66
+    }
+
+    // Compare trial 3 vs trial 4 directly
+    let cmp = mcpPost(mcpAddr, b"{\"name\":\"compare_tabs\",\"arguments\":{\"trial_id\":3,\"other_trial_id\":4}}").as_str()
+    guard str.contains(cmp, "Alpha") && str.contains(cmp, "Beta") else {
+        println("FAIL compare_tabs trials: {}", cmp)
+        fail 67
+    }
+
+    // Annotated trial screenshot
+    let shot = mcpPost(mcpAddr, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"get_screenshot\",\"arguments\":{\"trial_id\":3,\"annotate\":true}}}")
+    let marker = b"\"data\":\""
+    let mStart = text.Find(shot, marker)
+    guard mStart.is_some() else {
+        fail 68
+    }
+    let bStart = mStart.val + marker.len
+    let bEnd = text.Find(shot[bStart..], b"\"")
+    guard bEnd.is_some() else {
+        fail 69
+    }
+    let dec = base64.Decode(shot[bStart..bStart + bEnd.val], pngBuf[..])
+    guard dec.err == 0 && dec.val > 64 && pngBuf[0] == 137u8 && pngBuf[1] == 80u8 && pngBuf[2] == 78u8 && pngBuf[3] == 71u8 else {
+        fail 70
+    }
+
+    // 9P /trials/<id>/ checks
+    let fd = net.dial_timeout(p9Addr, 3000)?
+    defer net.close(fd)
+    var tx: [256]u8
+    let vn = plan9.EncodeTversion(tx[..], 1u16, 8192u32, b"9P2000.L")?
+    let _vr = p9Ex(fd, tx[..vn], plan9.P9_RVERSION)?
+    let an = plan9.EncodeTattach(tx[..], 2u16, 1u32, plan9.P9_NOFID, b"meo", b"", 0u32)?
+    let _ar = p9Ex(fd, tx[..an], plan9.P9_RATTACH)?
+    p9Walk(fd, 3u16, 1u32, 2u32, ["trials"])?
+    let trLen = p9ReaddirNames(fd, 2u32, p9All[..])?
+    let trDir = p9All[..trLen].as_str()
+    guard str.contains(trDir, "3") && str.contains(trDir, "4") else {
+        println("FAIL /trials readdir")
+        fail 71
+    }
+    p9Walk(fd, 4u16, 2u32, 3u32, ["3", "markdown"])?
+    let mdLen = p9ReadAll(fd, 3u32, p9All[..])?
+    guard str.contains(p9All[..mdLen].as_str(), "Signal received from Alpha") else {
+        fail 72
+    }
+    p9Walk(fd, 5u16, 2u32, 4u32, ["3", "diff"])?
+    let dfLen = p9ReadAll(fd, 4u32, p9All[..])?
+    guard str.contains(p9All[..dfLen].as_str(), "Alpha") else {
+        fail 73
+    }
+    p9Walk(fd, 6u16, 2u32, 5u32, ["3", "status"])?
+    let stLen = p9ReadAll(fd, 5u32, p9All[..])?
+    guard str.contains(p9All[..stLen].as_str(), "\"status\":\"exploring\"") else {
+        fail 74
+    }
+    p9Walk(fd, 7u16, 2u32, 6u32, ["3", "shot.png"])?
+    let shLen = p9ReadAll(fd, 6u32, pngBuf[..])?
+    guard shLen > 64 && pngBuf[0] == 137u8 && pngBuf[1] == 80u8 && pngBuf[2] == 78u8 && pngBuf[3] == 71u8 else {
+        fail 75
+    }
+    let rec = mcpPost(mcpAddr, b"{\"name\":\"get_receipt\"}").as_str()
+    guard str.contains(rec, "\"verified\":true") else {
+        fail 76
+    }
+
+    shutdownBrowser(mcpAddr)
+    done = waitChild(child.val)
+    guard done else {
+        fail 77
+    }
+    println("PASS fork_trial, trial compare_tabs, annotated screenshot, 9P /trials/<id>/ and verified SHA-256 receipts")
+}
+
+func parsePortStr(s: str) -> u16 {
+    var v: u32
+    for b in s.bytes() {
+        if b < 48u8 || b > 57u8 {
+            return 0u16
+        }
+        v = v * 10u32 + (b - 48u8) as u32
+    }
+    return v as u16
+}
+
+func runClients(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:ro, /clock:ro, /env:ro, /io/stdout:wo {
+    defer stopServers()
+    suite1VaultAndObs(tmpDir)?
+    suite2Cache()?
+    suite3TrialsAndReceipts(tmpDir)?
+}
+
+func main() -> i32 uses /net:rw, /clock:ro, /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() >= 3 && os.argv(1) == "--serve-a" {
+        portB = parsePortStr(os.argv(2))
+        let lA = net.listen("127.0.0.1:0")
+        if lA.err != 0 {
+            return 1
+        }
+        listenerA = lA.val
+        defer net.close(listenerA)
+        portA = net.local_port(listenerA).val
+        println("READY_A {}", portA)
+        serveA()
+        return 0
+    }
+    if os.argc() >= 2 && os.argv(1) == "--serve-b" {
+        let lB = net.listen("127.0.0.1:0")
+        if lB.err != 0 {
+            return 1
+        }
+        listenerB = lB.val
+        defer net.close(listenerB)
+        portB = net.local_port(listenerB).val
+        println("READY_B {}", portB)
+        if serveB() {
+            return 2
+        }
+        return 0
+    }
+
+    var selfBuf: [4096]u8
+    let selfExe = os.self_exe(selfBuf[..])
+    guard selfExe.len > 0 else {
+        eprintln("cannot resolve self_exe")
+        return 1
+    }
+    var emptyEnv: [0]str
+    var inB: i32
+    var outB: i32
+    let pB = proc.start_pipes(selfExe, ["--serve-b"], emptyEnv[..], "", &mut inB, &mut outB)
+    guard pB.err == 0 else {
+        eprintln("cannot spawn serve-b")
+        return 1
+    }
+    defer fs.close(inB)
+    defer fs.close(outB)
+    var bDone = false
+    defer {
+        if !bDone {
+            let _k = proc.cell_kill_wait(pB.val)
+        }
+    }
+    var pbLine: [64]u8
+    let pbStr = readyLine(outB, "READY_B ", pbLine[..])
+    portB = parsePortStr(pbStr)
+    guard portB > 0u16 else {
+        eprintln("serve-b did not report port")
+        return 1
+    }
+
+    var inA: i32
+    var outA: i32
+    let pA = proc.start_pipes(selfExe, ["--serve-a", pbStr], emptyEnv[..], "", &mut inA, &mut outA)
+    guard pA.err == 0 else {
+        eprintln("cannot spawn serve-a")
+        return 1
+    }
+    defer fs.close(inA)
+    defer fs.close(outA)
+    var aDone = false
+    defer {
+        if !aDone {
+            let _k = proc.cell_kill_wait(pA.val)
+        }
+    }
+    var paLine: [64]u8
+    let paStr = readyLine(outA, "READY_A ", paLine[..])
+    portA = parsePortStr(paStr)
+    guard portA > 0u16 else {
+        eprintln("serve-a did not report port")
+        return 1
+    }
+
+    serverAAddr = format(serverAAddrBuf[..], "127.0.0.1:{}", portA) ?? ""
+    serverBAddr = format(serverBAddrBuf[..], "127.0.0.1:{}", portB) ?? ""
+    loginUrl = format(loginUrlBuf[..], "http://127.0.0.1:{}/login", portA) ?? ""
+    dashUrl = format(dashUrlBuf[..], "http://127.0.0.1:{}/dashboard", portA) ?? ""
+    redirUrl = format(redirUrlBuf[..], "http://127.0.0.1:{}/redir-cross", portA) ?? ""
+    storageUrl = format(storageUrlBuf[..], "http://127.0.0.1:{}/check-storage", portA) ?? ""
+    cached1Url = format(cached1UrlBuf[..], "http://127.0.0.1:{}/cached1", portA) ?? ""
+    cached2Url = format(cached2UrlBuf[..], "http://127.0.0.1:{}/cached2", portA) ?? ""
+
+    var tmpBuf: [128]u8
+    let tmpDir = format(tmpBuf[..], "dist/frontier-{}", clock.mono_ns()) ?? ""
+    guard files.EnsureDir(tmpDir).err == 0 else {
+        eprintln("cannot create scratch dir")
+        return 1
+    }
+    defer {
+        let _rm = fs.remove_all(tmpDir)
+    }
+
+    let res = runClients(tmpDir)
+    let okA = waitChild(pA.val)
+    aDone = true
+    let okB = waitChild(pB.val)
+    bDone = true
+    if !okB {
+        eprintln("SECURITY FAIL: vault cookie leaked across origin redirect!")
+        return 1
+    }
+    if res.err != 0 || !okA {
+        eprintln("frontier integration test failed ({})", res.err)
+        return 1
+    }
+    println("MEO_FRONTIER_OK")
+    return 0
+}

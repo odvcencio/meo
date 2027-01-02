@@ -87,7 +87,7 @@ var answer: [196608]u8
 
 // Only the test entry point can interleave trial requests with simulated
 // native input. The actor gets neither a renderer handle nor page content.
-func requestTrial(origin: &mut cell.CellHandle, call: str) -> str uses /fs:ro, /proc:exec {
+func requestTrial(origin: &mut cell.CellHandle, call: str) -> str uses /fs:rw, /clock:ro, /proc:exec {
     var a: agent.ToolAction
     var error: []u8 = b""
     let policy = protocol.DefaultPolicy()
@@ -159,7 +159,7 @@ func fixedSearch(t: &agent.Trial) -> bool {
     return reviewWeb && url == "https://html.duckduckgo.com/html/" && t.redirect == 0 && body == "q=Kuda%20programming%20language&b="
 }
 
-func propose(origin: &mut cell.CellHandle, name: str) uses /fs:ro, /proc:exec, /io/stdout:wo {
+func propose(origin: &mut cell.CellHandle, name: str) uses /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     var buf: [320]u8
     if name == "try-english" {
         var link: u32
@@ -473,7 +473,7 @@ func checkpoint(name: str) -> bool uses /gpu:rw, /window:rw, /io/stderr:wo, /io/
     return true
 }
 
-func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:ro, /proc:exec, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
+func nextAction(ev: &mut window.WindowEvent, origin: &mut cell.CellHandle) -> u8 uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /fs:rw, /proc:exec, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo {
     *ev = window.WindowEvent.{ focused: true, draw_cursor: true, pointer_x: desk.mx, pointer_y: desk.my }
     if releaseInput {
         releaseInput = false

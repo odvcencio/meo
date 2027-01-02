@@ -23,7 +23,7 @@ var taskClient: cell.CellHandle
 // The test client sends ordinary JSON-RPC over a framed pipe. It has no
 // route to the scripted input channel. Only the native event loop gets a
 // connected broker for these page transitions.
-func runClient(origin: &mut cell.CellHandle, first: bool, last: bool) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:ro, /proc:exec {
+func runClient(origin: &mut cell.CellHandle, first: bool, last: bool) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /fs:rw, /proc:exec {
     var policy = protocol.DefaultPolicy()
     var broker: cell.CellHandle
     var url: [2048]u8
@@ -93,7 +93,7 @@ func checkDestination() {
     }
 }
 
-func calculationStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo, /fs:ro, /proc:exec {
+func calculationStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /gpu:rw, /window:rw, /io/stderr:wo, /io/stdout:wo, /fs:rw, /proc:exec {
     let r = &desk.review
     let t = &r.trials[0]
     println("Calculation {} review={} approved_posts={}", name, r.status, r.approvedPosts)
@@ -121,7 +121,7 @@ func calculationStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl
     frame()
 }
 
-func forecastStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /io/stdout:wo, /fs:ro, /proc:exec {
+func forecastStep(origin: &mut cell.CellHandle, name: str) uses /factotum:ctl, /rand:ro, /net:rw, /clock:ro, /io/stderr:wo, /gpu:rw, /window:rw, /io/stdout:wo, /fs:rw, /proc:exec {
     let r = &desk.review
     let url = compositor.Current(&desk).as_str()
     let t = &r.trials[0]

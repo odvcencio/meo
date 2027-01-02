@@ -67,6 +67,10 @@ var cached2UrlBuf: [128]u8
 
 var cached2Url: str
 
+var deflateUrlBuf: [128]u8
+
+var deflateUrl: str
+
 func readyLine(fd: i32, prefix: str, mut line: []mut u8) -> str uses /fs:ro {
     for i in 0..line.len {
         let n = fs.read_fd(fd, line[i..i + 1])
@@ -159,6 +163,30 @@ func serveA() uses /net:rw {
         } else if str.starts_with(raw, "GET /cached1 ") || str.starts_with(raw, "GET /cached2 ") {
             let body = b"<html><head><link rel=\"stylesheet\" href=\"/a.css\"><link rel=\"stylesheet\" href=\"/b.css\"></head><body><p>Cache page</p></body></html>"
             writeHttp(fd, "200 OK", "text/html", "", body)
+        } else if str.starts_with(raw, "GET /deflate ") {
+            let plain = b"<p>Deflate decoded OK</p>"
+            var zbuf: [64]u8
+            zbuf[0] = 0x78u8
+            zbuf[1] = 0x9cu8
+            zbuf[2] = 0x01u8
+            zbuf[3] = (plain.len & 255) as u8
+            zbuf[4] = ((plain.len >> 8) & 255) as u8
+            zbuf[5] = ((65535 - plain.len) & 255) as u8
+            zbuf[6] = (((65535 - plain.len) >> 8) & 255) as u8
+            var zp = text.Put(zbuf[..], 7, plain)
+            var s1: u32 = 1u32
+            var s2: u32
+            for b in plain {
+                s1 = (s1 + (b as u32)) % 65521u32
+                s2 = (s2 + s1) % 65521u32
+            }
+            let ad = (s2 << 16u32) | s1
+            zbuf[zp] = ((ad >> 24u32) & 255u32) as u8
+            zbuf[zp + 1] = ((ad >> 16u32) & 255u32) as u8
+            zbuf[zp + 2] = ((ad >> 8u32) & 255u32) as u8
+            zbuf[zp + 3] = (ad & 255u32) as u8
+            zp += 4
+            writeHttp(fd, "200 OK", "text/html", "Content-Encoding: deflate\r\n", zbuf[0..zp])
         } else {
             writeHttp(fd, "404 Not Found", "text/plain", "", b"missing")
         }
@@ -310,14 +338,16 @@ func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /
     var vDirBuf: [256]u8
     var profBuf: [256]u8
     var recBuf: [256]u8
+    var trBuf: [256]u8
     let vDir = format(vDirBuf[..], "{}/vault", tmpDir) ?? ""
     let profPath = format(profBuf[..], "{}/profile.bin", tmpDir) ?? ""
     let recPath = format(recBuf[..], "{}/receipt1.json", tmpDir) ?? ""
+    let trPath = format(trBuf[..], "{}/trace1.json", tmpDir) ?? ""
     var devBuf: [256]u8
     var drvBuf: [256]u8
     var env: [2]str
     let envN = browserEnv(devBuf[..], drvBuf[..], &mut env)
-    let args = ["--vault", "--vault-dir", vDir, "--profile", profPath, "--receipt", recPath, "--allow-local", "--allow-origin", "127.0.0.1", "--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", loginUrl]
+    let args = ["--vault", "--vault-dir", vDir, "--profile", profPath, "--receipt", recPath, "--trace-out", trPath, "--allow-local", "--allow-origin", "127.0.0.1", "--mcp", "127.0.0.1:0", "--plan9", "127.0.0.1:0", "--allow-mutate", loginUrl]
     var inp: i32
     var outp: i32
     let child = proc.start_pipes("./dist/meo", args[..], env[..envN], "", &mut inp, &mut outp)
@@ -354,6 +384,56 @@ func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /
     let meta = mcpPost(mcpAddr, b"{\"name\":\"get_metadata\"}").as_str()
     guard str.contains(meta, "\"Vault Login\"") && str.contains(meta, "\"og:title\"") && str.contains(meta, "\"Meo Portal\"") && str.contains(meta, "\"@type\":\"WebPage\"") && str.contains(meta, "http://127.0.0.1/login") else {
         println("FAIL get_metadata: {}", meta)
+        fail 23
+    }
+    let recLive = mcpPost(mcpAddr, b"{\"name\":\"get_receipt\"}").as_str()
+    guard str.contains(recLive, "\"signature_alg\":\"ML-DSA-65\"") && str.contains(recLive, "\"public_key\":\"") && str.contains(recLive, "\"signature\":\"") else {
+        println("FAIL get_receipt ML-DSA-65 missing")
+        fail 23
+    }
+    let trLive = mcpPost(mcpAddr, b"{\"name\":\"get_trace\"}").as_str()
+    guard str.contains(trLive, "\"get_metadata\"") && str.contains(trLive, "\"steps\":[") else {
+        println("FAIL get_trace: {}", trLive)
+        fail 23
+    }
+    // Live concurrent SSE /events stream + concurrent MCP call on a second socket
+    let sseFd = net.dial_timeout(mcpAddr, 3000)?
+    defer net.close(sseFd)
+    let sseReq = b"GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    guard net.write_timeout(sseFd, sseReq, 3000).err == 0 else {
+        fail 23
+    }
+    var sseBuf: [4096]u8
+    var sseLen: usize
+    for _t in 0..10 {
+        let sr = net.read_timeout(sseFd, sseBuf[sseLen..], 500)
+        if sr.err == 0 && sr.val > 0 {
+            sseLen += sr.val
+            if str.contains(sseBuf[..sseLen].as_str(), "\"type\":\"ready\"") {
+                break
+            }
+        }
+    }
+    guard str.contains(sseBuf[..sseLen].as_str(), "text/event-stream") && str.contains(sseBuf[..sseLen].as_str(), "\"type\":\"ready\"") else {
+        println("FAIL SSE ready: {}", sseBuf[..sseLen].as_str())
+        fail 23
+    }
+    let meta2 = mcpPost(mcpAddr, b"{\"name\":\"get_metadata\"}").as_str()
+    guard str.contains(meta2, "\"Vault Login\"") else {
+        fail 23
+    }
+    sseLen = 0
+    for _t in 0..10 {
+        let sr = net.read_timeout(sseFd, sseBuf[sseLen..], 500)
+        if sr.err == 0 && sr.val > 0 {
+            sseLen += sr.val
+            if str.contains(sseBuf[..sseLen].as_str(), "Read metadata") {
+                break
+            }
+        }
+    }
+    guard str.contains(sseBuf[..sseLen].as_str(), "Read metadata") else {
+        println("FAIL SSE live event: {}", sseBuf[..sseLen].as_str())
         fail 23
     }
     let wf = mcpPost(mcpAddr, b"{\"name\":\"wait_for\",\"arguments\":{\"text\":\"Login ready\",\"timeout_ms\":500}}").as_str()
@@ -454,6 +534,11 @@ func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /
     guard str.contains(p9All[..mtLen].as_str(), "\"title\":") else {
         fail 37
     }
+    p9Walk(fd, 10u16, 1u32, 8u32, ["trace"])?
+    let trpLen = p9ReadAll(fd, 8u32, p9All[..])?
+    guard str.contains(p9All[..trpLen].as_str(), "\"steps\":[") else {
+        fail 37
+    }
 
     shutdownBrowser(mcpAddr)
     done = waitChild(child.val)
@@ -461,13 +546,35 @@ func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /
         fail 38
     }
 
-    // 5b. Offline cryptographic verification of receipt chain (valid + tampered)
+    // 5b. Offline cryptographic verification of receipt chain + ML-DSA-65 signature & pinning
     let vrArgs = ["--verify-receipt", recPath]
     var vrOut: [4096]u8
     var vrLen: usize
     let vrOk = proc.run("./dist/meo", vrArgs[..], b"", vrOut[..], &mut vrLen, 5000)
-    guard vrOk.err == 0 && vrOk.val == 0 && str.contains(vrOut[..vrLen].as_str(), "MEO_RECEIPT_OK") else {
-        println("FAIL --verify-receipt valid: {}", vrOut[..vrLen].as_str())
+    let vrStr = vrOut[..vrLen].as_str()
+    guard vrOk.err == 0 && vrOk.val == 0 && str.contains(vrStr, "MEO_RECEIPT_OK") && str.contains(vrStr, "signed=true") && str.contains(vrStr, "alg=ML-DSA-65") else {
+        println("FAIL --verify-receipt valid: {}", vrStr)
+        fail 38
+    }
+    let pkMarker = b"pubkey_sha256="
+    let pkPos = text.Find(vrOut[..vrLen], pkMarker)
+    guard pkPos.is_some() && pkPos.val + pkMarker.len + 64 <= vrLen else {
+        println("FAIL missing pubkey_sha256: {}", vrStr)
+        fail 38
+    }
+    let pkHex = vrOut[pkPos.val + pkMarker.len..pkPos.val + pkMarker.len + 64].as_str()
+    let pinOkArgs = ["--verify-receipt", recPath, "--pubkey-sha256", pkHex]
+    var pinOut: [4096]u8
+    var pinLen: usize
+    let pinOk = proc.run("./dist/meo", pinOkArgs[..], b"", pinOut[..], &mut pinLen, 5000)
+    guard pinOk.err == 0 && pinOk.val == 0 && str.contains(pinOut[..pinLen].as_str(), "signed=true") else {
+        println("FAIL --pubkey-sha256 matching pin rejected")
+        fail 38
+    }
+    let pinBadArgs = ["--verify-receipt", recPath, "--pubkey-sha256", "0000000000000000000000000000000000000000000000000000000000000000"]
+    let pinBad = proc.run("./dist/meo", pinBadArgs[..], b"", pinOut[..], &mut pinLen, 5000)
+    guard pinBad.err == 0 && pinBad.val != 0 else {
+        println("FAIL --pubkey-sha256 wrong pin accepted")
         fail 38
     }
     let recMap = fs.mmap_ro(recPath)
@@ -488,9 +595,29 @@ func suite1VaultAndObs(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /
         fail 38
     }
     let badArgs = ["--verify-receipt", badPath]
-    let vrBad = proc.run("./dist/meo", badArgs[..], b"", vrOut[..], &mut vrLen, 5000)
+    let vrBad = proc.run("./dist/meo", badArgs[..], b"", pinOut[..], &mut pinLen, 5000)
     guard vrBad.err == 0 && vrBad.val != 0 else {
         println("FAIL --verify-receipt accepted tampered file")
+        fail 38
+    }
+    // Tamper 1 byte inside ML-DSA-65 signature while keeping hash chain intact
+    badBuf[hHit.val + 1] = 112u8
+    let sigHit = text.Find(badBuf[0..bLen], b"\"signature\":\"")
+    guard sigHit.is_some() else {
+        fail 38
+    }
+    let sAt = sigHit.val + 20
+    badBuf[sAt] = if badBuf[sAt] == 65u8 {
+        66u8
+    } else {
+        65u8
+    }
+    guard files.WriteFileAtomic(badPath, badBuf[0..bLen]).err == 0 else {
+        fail 38
+    }
+    let vrSigBad = proc.run("./dist/meo", badArgs[..], b"", pinOut[..], &mut pinLen, 5000)
+    guard vrSigBad.err == 0 && vrSigBad.val != 0 else {
+        println("FAIL --verify-receipt accepted tampered ML-DSA-65 signature")
         fail 38
     }
 
@@ -729,11 +856,68 @@ func parsePortStr(s: str) -> u16 {
     return v as u16
 }
 
+func suite4Wave5(tmpDir: str) -> !void uses /proc:exec, /io/stdout:wo {
+    // 1. HTTP Content-Encoding: deflate (zlib-wrapped with Adler-32 check)
+    let defArgs = ["--allow-local", "--allow-origin", "127.0.0.1", "--mcp-stdio", deflateUrl]
+    var outBuf: [65536]u8
+    var outLen: usize
+    let rDef = proc.run("./dist/meo", defArgs[..], b"{\"name\":\"get_page_text\"}\n", outBuf[..], &mut outLen, 10000)
+    guard rDef.err == 0 && rDef.val == 0 && str.contains(outBuf[..outLen].as_str(), "Deflate decoded OK") else {
+        println("FAIL deflate: {}", outBuf[..outLen].as_str())
+        fail 80
+    }
+
+    // 2. Policy action budget (--max-actions 2 --max-mutations 1; get_policy stays exempt)
+    let budArgs = ["--allow-mutate", "--max-actions", "2", "--max-mutations", "1", "--mcp-stdio", "about:meo"]
+    let budIn = b"{\"name\":\"get_page_text\"}\n{\"name\":\"scroll_to\",\"arguments\":{\"y\":10}}\n{\"name\":\"scroll_to\",\"arguments\":{\"y\":20}}\n{\"name\":\"get_policy\"}\n"
+    let rBud = proc.run("./dist/meo", budArgs[..], budIn, outBuf[..], &mut outLen, 10000)
+    let budOut = outBuf[..outLen].as_str()
+    guard rBud.err == 0 && rBud.val == 0 && str.contains(budOut, "action budget exhausted") && str.contains(budOut, "\"max_actions\":2,\"max_mutations\":1") else {
+        println("FAIL action budget: {}", budOut)
+        fail 81
+    }
+
+    // 3. Policy mutation budget (--max-actions 5 --max-mutations 1; reads keep working)
+    let mBudArgs = ["--allow-mutate", "--max-actions", "5", "--max-mutations", "1", "--mcp-stdio", "about:meo"]
+    let mBudIn = b"{\"name\":\"scroll_to\",\"arguments\":{\"y\":10}}\n{\"name\":\"scroll_to\",\"arguments\":{\"y\":20}}\n{\"name\":\"get_page_text\"}\n"
+    let rMBud = proc.run("./dist/meo", mBudArgs[..], mBudIn, outBuf[..], &mut outLen, 10000)
+    let mBudOut = outBuf[..outLen].as_str()
+    guard rMBud.err == 0 && rMBud.val == 0 && str.contains(mBudOut, "mutation budget exhausted") && str.contains(mBudOut, "Signal") == false && str.contains(mBudOut, "\"ok\":true") else {
+        println("FAIL mutation budget: {}", mBudOut)
+        fail 82
+    }
+
+    // 4. Deterministic trace record + --replay-trace under active policy (and fail-closed without --allow-mutate)
+    var tPathBuf: [256]u8
+    let tPath = format(tPathBuf[..], "{}/replay-trace.json", tmpDir) ?? ""
+    let recArgs = ["--allow-mutate", "--trace-out", tPath, "--mcp-stdio", "about:meo"]
+    let recIn = b"{\"name\":\"get_page_text\"}\n{\"name\":\"type_text\",\"arguments\":{\"ref\":\"e356\",\"text\":\"Wave5\"}}\n{\"name\":\"click\",\"arguments\":{\"ref\":\"e357\"}}\n{\"name\":\"get_page_text\"}\n"
+    let rRec = proc.run("./dist/meo", recArgs[..], recIn, outBuf[..], &mut outLen, 10000)
+    guard rRec.err == 0 && rRec.val == 0 && str.contains(outBuf[..outLen].as_str(), "Signal received from Wave5") else {
+        println("FAIL trace record: {}", outBuf[..outLen].as_str())
+        fail 83
+    }
+    let repArgs = ["--allow-mutate", "--replay-trace", tPath, "about:meo"]
+    let rRep = proc.run("./dist/meo", repArgs[..], b"", outBuf[..], &mut outLen, 10000)
+    guard rRep.err == 0 && rRep.val == 0 && str.contains(outBuf[..outLen].as_str(), "MEO_TRACE_REPLAY_OK steps=4 matched=4") else {
+        println("FAIL trace replay: {}", outBuf[..outLen].as_str())
+        fail 84
+    }
+    let repDenyArgs = ["--replay-trace", tPath, "about:meo"]
+    let rDeny = proc.run("./dist/meo", repDenyArgs[..], b"", outBuf[..], &mut outLen, 10000)
+    guard rDeny.err == 0 && rDeny.val != 0 else {
+        println("FAIL trace replay bypassed policy without --allow-mutate")
+        fail 85
+    }
+    println("PASS HTTP deflate, policy budgets, live SSE, ML-DSA-65 signed receipts and deterministic trace replay")
+}
+
 func runClients(tmpDir: str) -> !void uses /proc:exec, /net:rw, /fs:rw, /rand:ro, /clock:ro, /env:ro, /io/stdout:wo {
     defer stopServers()
     suite1VaultAndObs(tmpDir)?
     suite2Cache()?
     suite3TrialsAndReceipts(tmpDir)?
+    suite4Wave5(tmpDir)?
 }
 
 func main() -> i32 uses /net:rw, /clock:ro, /fs:rw, /rand:ro, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
@@ -826,6 +1010,7 @@ func main() -> i32 uses /net:rw, /clock:ro, /fs:rw, /rand:ro, /proc:exec, /env:r
     storageUrl = format(storageUrlBuf[..], "http://127.0.0.1:{}/check-storage", portA) ?? ""
     cached1Url = format(cached1UrlBuf[..], "http://127.0.0.1:{}/cached1", portA) ?? ""
     cached2Url = format(cached2UrlBuf[..], "http://127.0.0.1:{}/cached2", portA) ?? ""
+    deflateUrl = format(deflateUrlBuf[..], "http://127.0.0.1:{}/deflate", portA) ?? ""
 
     var tmpBuf: [128]u8
     let tmpDir = format(tmpBuf[..], "dist/frontier-{}", clock.mono_ns()) ?? ""

@@ -441,6 +441,15 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         vm.keep = true
         return fd
     }
+    if receiver.kind == JCanvasCtx {
+        return canvasCall(vm, doc, receiver.n, method, args)
+    }
+    if global && method == "Headers" {
+        return newHeaders(vm, args)
+    }
+    if receiver.kind == JHeaders {
+        return headersCall(st, doc, receiver, method, args)
+    }
     if receiver.kind == JFormData {
         return formDataCall(vm, receiver, method, args)
     }
@@ -1492,6 +1501,142 @@ func formDataCall(vm: &mut Runtime, receiver: Value, method: str, args: []Value)
             }
         }
         return out
+    }
+    return jsFail(vm)
+}
+
+func headerLowerKey(vm: &mut Runtime, raw: []u8) -> Value {
+    var buf: [256]u8
+    let capLen = if raw.len < buf.len {
+        raw.len
+    } else {
+        buf.len
+    }
+    for i in 0..capLen {
+        buf[i] = protocol.asciiLower(raw[i])
+    }
+    return jsString(vm, buf[0..capLen])
+}
+
+func headersSetEntry(vm: &mut Runtime, hdr: Value, key: Value, val: Value, append: bool) {
+    let keys = readMember(vm, hdr.n as usize, jsString(vm, b"_k"))
+    let vals = readMember(vm, hdr.n as usize, jsString(vm, b"_v"))
+    if keys.kind != JArray || vals.kind != JArray {
+        return
+    }
+    let n = sequenceLength(vm, keys)
+    for i in 0..n {
+        if same(vm, readMember(vm, keys.n as usize, num(i as i32)), key) {
+            if append {
+                let prev = rawValue(vm, readMember(vm, vals.n as usize, num(i as i32)))
+                let next = rawValue(vm, val)
+                var joined: [1024]u8
+                var p = text.Put(joined[..], 0, prev)
+                p = text.Put(joined[..], p, b", ")
+                p = text.Put(joined[..], p, next)
+                putMember(vm, vals.n as usize, num(i as i32), jsString(vm, joined[0..p]))
+            } else {
+                putMember(vm, vals.n as usize, num(i as i32), val)
+            }
+            return
+        }
+    }
+    jsPush(vm, keys, key)
+    jsPush(vm, vals, val)
+}
+
+func newHeaders(vm: &mut Runtime, args: []Value) -> Value {
+    let hdr = allocObject(vm, JHeaders, 0)
+    putMember(vm, hdr.n as usize, jsString(vm, b"_k"), allocObject(vm, JArray, 0))
+    putMember(vm, hdr.n as usize, jsString(vm, b"_v"), allocObject(vm, JArray, 0))
+    if args.len > 0 {
+        let init = args[0]
+        if init.kind == JHeaders {
+            let ks = readMember(vm, init.n as usize, jsString(vm, b"_k"))
+            let vs = readMember(vm, init.n as usize, jsString(vm, b"_v"))
+            let n = sequenceLength(vm, ks)
+            for i in 0..n {
+                headersSetEntry(vm, hdr, readMember(vm, ks.n as usize, num(i as i32)), readMember(vm, vs.n as usize, num(i as i32)), false)
+            }
+        } else if init.kind == JArray {
+            let n = sequenceLength(vm, init)
+            for i in 0..n {
+                let pair = readMember(vm, init.n as usize, num(i as i32))
+                if pair.kind == JArray && sequenceLength(vm, pair) >= 2 {
+                    let k = headerLowerKey(vm, jsText(vm, readMember(vm, pair.n as usize, num(0))))
+                    let v = jsString(vm, jsText(vm, readMember(vm, pair.n as usize, num(1))))
+                    headersSetEntry(vm, hdr, k, v, true)
+                }
+            }
+        } else if init.kind == JObject {
+            var idx = vm.objects[init.n as usize].head
+            while idx != 0 {
+                let m = vm.props[idx]
+                if m.key.kind == JString {
+                    let k = headerLowerKey(vm, rawValue(vm, m.key))
+                    let v = jsString(vm, jsText(vm, m.value))
+                    headersSetEntry(vm, hdr, k, v, false)
+                }
+                idx = m.prev
+            }
+        }
+    }
+    vm.keep = true
+    return hdr
+}
+
+func headersCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, method: str, args: []Value) -> Value {
+    let vm = &mut st.vm
+    let keys = readMember(vm, receiver.n as usize, jsString(vm, b"_k"))
+    let vals = readMember(vm, receiver.n as usize, jsString(vm, b"_v"))
+    if keys.kind != JArray || vals.kind != JArray {
+        return jsFail(vm)
+    }
+    let n = sequenceLength(vm, keys)
+    if method == "forEach" && args.len >= 1 {
+        for i in 0..n {
+            let cbArgs = [readMember(vm, vals.n as usize, num(i as i32)), readMember(vm, keys.n as usize, num(i as i32)), receiver]
+            let _r = invokeJs(st, doc, args[0], cbArgs[..], receiver)
+        }
+        return Value.{  }
+    }
+    if args.len == 0 {
+        return jsFail(vm)
+    }
+    let key = headerLowerKey(vm, jsText(vm, args[0]))
+    if (method == "set" || method == "append") && args.len >= 2 {
+        headersSetEntry(vm, receiver, key, jsString(vm, jsText(vm, args[1])), method == "append")
+        return Value.{  }
+    }
+    if method == "delete" {
+        let newKeys = allocObject(vm, JArray, 0)
+        let newVals = allocObject(vm, JArray, 0)
+        for i in 0..n {
+            let k = readMember(vm, keys.n as usize, num(i as i32))
+            if !same(vm, k, key) {
+                jsPush(vm, newKeys, k)
+                jsPush(vm, newVals, readMember(vm, vals.n as usize, num(i as i32)))
+            }
+        }
+        putMember(vm, receiver.n as usize, jsString(vm, b"_k"), newKeys)
+        putMember(vm, receiver.n as usize, jsString(vm, b"_v"), newVals)
+        return Value.{  }
+    }
+    if method == "has" {
+        for i in 0..n {
+            if same(vm, readMember(vm, keys.n as usize, num(i as i32)), key) {
+                return boolean(true)
+            }
+        }
+        return boolean(false)
+    }
+    if method == "get" {
+        for i in 0..n {
+            if same(vm, readMember(vm, keys.n as usize, num(i as i32)), key) {
+                return readMember(vm, vals.n as usize, num(i as i32))
+            }
+        }
+        return Value.{ kind: JNull }
     }
     return jsFail(vm)
 }

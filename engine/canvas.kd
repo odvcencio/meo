@@ -1,0 +1,1050 @@
+// meo.engine — zero-capability bounded 2D <canvas> rasterizer and semantic
+// scene graph extractor. Writes pixels in-place into Document.rgba and emits
+// structured primitives/labels/palette for agent-native chart inspection.
+pkg meo.engine
+
+import (
+    meo.protocol
+    std.base64
+    std.math
+    std.text
+)
+
+const (
+    MAX_CANVASES: usize = 8
+    MAX_CANVAS_LABELS: usize = 24
+    MAX_CANVAS_SHAPES: usize = 24
+    CSHAPE_RECT: u8 = 1u8
+    CSHAPE_STROKE_RECT: u8 = 2u8
+    CSHAPE_ARC: u8 = 3u8
+    CSHAPE_PATH: u8 = 4u8
+)
+
+struct CanvasLabel {
+    x: i32,
+    y: i32,
+    color: u32,
+    scale: u8,
+    bold: bool,
+    align: u8,
+    text: [64]u8,
+    text_len: usize,
+}
+
+struct CanvasShape {
+    kind: u8,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+}
+
+struct CanvasState {
+    fill: u32,
+    stroke: u32,
+    alpha: u8,
+    line_w: f64,
+    font_scale: u8,
+    bold: bool,
+    align: u8,
+    tx: f64,
+    ty: f64,
+    sx: f64,
+    sy: f64,
+}
+
+struct CanvasScene {
+    node: i32,
+    width: i32,
+    height: i32,
+    sample_w: usize,
+    sample_h: usize,
+    rgba_off: usize,
+    allocated: bool,
+    rect_count: u32,
+    path_count: u32,
+    arc_count: u32,
+    text_count: u32,
+    clear_count: u32,
+    palette: [8]u32,
+    palette_count: usize,
+    labels: [24]CanvasLabel,
+    label_count: usize,
+    shapes: [24]CanvasShape,
+    shape_count: usize,
+    state: CanvasState,
+    stack: [6]CanvasState,
+    stack_len: usize,
+    path_buf: [768]u8,
+    path_len: usize,
+    path_has_arc: bool,
+    cur_x: f64,
+    cur_y: f64,
+}
+
+var canvasPngTmp: [80000]u8
+
+var canvasDataUrlTmp: [110000]u8
+
+func defaultCanvasState() -> CanvasState {
+    return CanvasState.{ fill: 0x000000u32, stroke: 0x000000u32, alpha: 255u8, line_w: 1.0, font_scale: 1u8, bold: false, align: 0u8, tx: 0.0, ty: 0.0, sx: 1.0, sy: 1.0 }
+}
+
+func findCanvasScene(doc: &Document, idx: i32) -> i32 {
+    for i in 0..doc.canvasCount {
+        if doc.canvases[i].node == idx {
+            return i as i32
+        }
+    }
+    return -1i32
+}
+
+func clampCanvasDim(raw: i32, fallback: i32) -> i32 {
+    if raw <= 0i32 {
+        return fallback
+    }
+    if raw > 512i32 {
+        return 512i32
+    }
+    return raw
+}
+
+func resetCanvasPixels(doc: &mut Document, slot: usize, w: i32, h: i32) -> bool {
+    let cw = clampCanvasDim(w, 300i32)
+    let ch = clampCanvasDim(h, 150i32)
+    var sw = cw as usize
+    var sh = ch as usize
+    while sw * sh > MaxSamples {
+        sw = (sw + 1) / 2
+        sh = (sh + 1) / 2
+    }
+    let need = sw * sh * 4
+    let nodeIdx = doc.canvases[slot].node
+    var off = doc.canvases[slot].rgba_off
+    let canReuse = doc.canvases[slot].allocated && sw == doc.canvases[slot].sample_w && sh == doc.canvases[slot].sample_h && off + need <= doc.rgba.len
+    if !canReuse {
+        if need > doc.rgba.len - doc.usedPixels {
+            return false
+        }
+        off = doc.usedPixels
+        doc.usedPixels += need
+    }
+    for i in 0..need {
+        doc.rgba[off + i] = 0u8
+    }
+    let sc = &mut doc.canvases[slot]
+    sc.width = cw
+    sc.height = ch
+    sc.sample_w = sw
+    sc.sample_h = sh
+    sc.rgba_off = off
+    sc.allocated = true
+    sc.rect_count = 0u32
+    sc.path_count = 0u32
+    sc.arc_count = 0u32
+    sc.text_count = 0u32
+    sc.clear_count = 0u32
+    sc.palette_count = 0
+    sc.label_count = 0
+    sc.shape_count = 0
+    sc.state = defaultCanvasState()
+    sc.stack_len = 0
+    sc.path_len = 0
+    sc.path_has_arc = false
+    sc.cur_x = 0.0
+    sc.cur_y = 0.0
+    let nd = &mut doc.nodes[nodeIdx as usize]
+    nd.imageOffset = off
+    nd.imageWidth = cw
+    nd.imageHeight = ch
+    nd.samples = ((sh as u32) << 16u32) | (sw as u32)
+    return true
+}
+
+func ensureCanvas(doc: &mut Document, idx: i32) -> i32 {
+    if idx <= 0 || idx as usize >= doc.node_count || !text.Equal(NodeTag(doc, idx), b"canvas") {
+        return -1i32
+    }
+    let existing = findCanvasScene(doc, idx)
+    if existing >= 0i32 {
+        return existing
+    }
+    if doc.canvasCount >= MAX_CANVASES {
+        return -1i32
+    }
+    let slot = doc.canvasCount
+    doc.canvasCount += 1
+    doc.canvases[slot] = CanvasScene.{ node: idx, state: defaultCanvasState() }
+    let w = clampCanvasDim(parsePx(GetAttr(doc, idx, b"width") ?? b""), 300i32)
+    let h = clampCanvasDim(parsePx(GetAttr(doc, idx, b"height") ?? b""), 150i32)
+    if !resetCanvasPixels(doc, slot, w, h) {
+        doc.canvasCount -= 1
+        return -1i32
+    }
+    return slot as i32
+}
+
+func recordCanvasColor(sc: &mut CanvasScene, col: u32) {
+    let rgb = col & 0x00ffffffu32
+    for i in 0..sc.palette_count {
+        if sc.palette[i] == rgb {
+            return
+        }
+    }
+    if sc.palette_count < sc.palette.len {
+        sc.palette[sc.palette_count] = rgb
+        sc.palette_count += 1
+    }
+}
+
+func recordCanvasShape(sc: &mut CanvasScene, kind: u8, x: i32, y: i32, w: i32, h: i32, col: u32) {
+    if sc.shape_count < sc.shapes.len {
+        sc.shapes[sc.shape_count] = CanvasShape.{ kind: kind, x: x, y: y, w: w, h: h, color: col & 0x00ffffffu32 }
+        sc.shape_count += 1
+    }
+}
+
+func blendCanvasPixel(doc: &mut Document, off: usize, col: u32, srcA: u8) {
+    if srcA == 0u8 {
+        return
+    }
+    let sr = ((col >> 16u32) & 255u32) as u32
+    let sg = ((col >> 8u32) & 255u32) as u32
+    let sb = (col & 255u32) as u32
+    let sa = srcA as u32
+    let da = doc.rgba[off + 3] as u32
+    if sa == 255u32 || da == 0u32 {
+        doc.rgba[off] = sr as u8
+        doc.rgba[off + 1] = sg as u8
+        doc.rgba[off + 2] = sb as u8
+        doc.rgba[off + 3] = sa as u8
+        return
+    }
+    let inv = 255u32 - sa
+    let outA = sa + (da * inv + 127u32) / 255u32
+    if outA == 0u32 {
+        return
+    }
+    let dr = doc.rgba[off] as u32
+    let dg = doc.rgba[off + 1] as u32
+    let db = doc.rgba[off + 2] as u32
+    doc.rgba[off] = ((sr * sa + (dr * da * inv + 127u32) / 255u32 + outA / 2u32) / outA) as u8
+    doc.rgba[off + 1] = ((sg * sa + (dg * da * inv + 127u32) / 255u32 + outA / 2u32) / outA) as u8
+    doc.rgba[off + 2] = ((sb * sa + (db * da * inv + 127u32) / 255u32 + outA / 2u32) / outA) as u8
+    doc.rgba[off + 3] = outA as u8
+}
+
+func fillCanvasRectRaw(doc: &mut Document, slot: usize, x0: i32, y0: i32, x1: i32, y1: i32, col: u32, alpha: u8, clearMode: bool) {
+    let sc = &doc.canvases[slot]
+    let sw = sc.sample_w as i32
+    let sh = sc.sample_h as i32
+    var sx0 = (x0 * sw) / sc.width
+    var sy0 = (y0 * sh) / sc.height
+    var sx1 = (x1 * sw + sc.width - 1) / sc.width
+    var sy1 = (y1 * sh + sc.height - 1) / sc.height
+    if sx0 < 0 {
+        sx0 = 0
+    }
+    if sy0 < 0 {
+        sy0 = 0
+    }
+    if sx1 > sw {
+        sx1 = sw
+    }
+    if sy1 > sh {
+        sy1 = sh
+    }
+    let base = sc.rgba_off
+    var y = sy0
+    while y < sy1 {
+        var x = sx0
+        while x < sx1 {
+            let p = base + ((y * sw + x) * 4) as usize
+            if clearMode {
+                doc.rgba[p] = 0u8
+                doc.rgba[p + 1] = 0u8
+                doc.rgba[p + 2] = 0u8
+                doc.rgba[p + 3] = 0u8
+            } else {
+                blendCanvasPixel(doc, p, col, alpha)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+func canvasArgNum(args: []Value, i: usize, fallback: f64) -> f64 {
+    if i >= args.len {
+        return fallback
+    }
+    if isNumeric(args[i]) {
+        return realValue(args[i])
+    }
+    return fallback
+}
+
+func appendCanvasCmd(sc: &mut CanvasScene, cmd: []u8) {
+    if sc.path_len + cmd.len < sc.path_buf.len {
+        sc.path_len = text.Put(sc.path_buf[..], sc.path_len, cmd)
+    }
+}
+
+func appendCanvasCoord(sc: &mut CanvasScene, v: f64) {
+    var tmp: [24]u8
+    let n = appendF64(tmp[..], 0, v)
+    appendCanvasCmd(sc, tmp[0..n])
+    appendCanvasCmd(sc, b" ")
+}
+
+func compositeVectorCanvas(doc: &mut Document, slot: usize, alpha: u8) {
+    let sc = &doc.canvases[slot]
+    let sw = sc.sample_w
+    let sh = sc.sample_h
+    reduceVector(sw, sh)
+    let base = sc.rgba_off
+    for i in 0..(sw * sh) {
+        let px = canvas[i]
+        let pa = (px >> 24u32) & 255u32
+        if pa > 0u32 {
+            let eff = ((pa * (alpha as u32) + 127u32) / 255u32) as u8
+            blendCanvasPixel(doc, base + i * 4, px & 0x00ffffffu32, eff)
+        }
+    }
+}
+
+func parseCanvasColor(s: []u8, fallback: u32) -> u32 {
+    let c = ParseColor(s)
+    if c.is_some() {
+        return c.val
+    }
+    return fallback
+}
+
+func parseCanvasFont(sc: &mut CanvasScene, spec: []u8) {
+    sc.state.bold = text.Find(spec, b"bold").is_some() || text.Find(spec, b"700").is_some() || text.Find(spec, b"600").is_some()
+    var i: usize
+    while i < spec.len {
+        if spec[i] >= 48u8 && spec[i] <= 57u8 {
+            var px: i32
+            let start = i
+            while i < spec.len && spec[i] >= 48u8 && spec[i] <= 57u8 {
+                px = px * 10i32 + ((spec[i] - 48u8) as i32)
+                i += 1
+            }
+            if i + 2 <= spec.len && protocol.eqAsciiCI(spec[i..i + 2], b"px") && i > start {
+                sc.state.font_scale = if px >= 28 {
+                    3u8
+                } else if px >= 19 {
+                    2u8
+                } else if px <= 11 {
+                    6u8
+                } else if px <= 14 {
+                    5u8
+                } else {
+                    1u8
+                }
+                return
+            }
+        }
+        i += 1
+    }
+}
+
+func hexRgb(col: u32, mut out: []mut u8, at: usize) -> usize {
+    let digits = b"0123456789abcdef"
+    if at + 7 > out.len {
+        return at
+    }
+    out[at] = 35u8
+    out[at + 1] = digits[((col >> 20u32) & 15u32) as usize]
+    out[at + 2] = digits[((col >> 16u32) & 15u32) as usize]
+    out[at + 3] = digits[((col >> 12u32) & 15u32) as usize]
+    out[at + 4] = digits[((col >> 8u32) & 15u32) as usize]
+    out[at + 5] = digits[((col >> 4u32) & 15u32) as usize]
+    out[at + 6] = digits[(col & 15u32) as usize]
+    return at + 7
+}
+
+func canvasGetProp(vm: &mut Runtime, doc: &mut Document, idx: i32, name: str) -> Value {
+    let slotI = ensureCanvas(doc, idx)
+    if slotI < 0i32 {
+        return Value.{  }
+    }
+    let sc = &doc.canvases[slotI as usize]
+    if name == "canvas" {
+        return element(idx)
+    }
+    if name == "fillStyle" {
+        var h: [7]u8
+        let _n = hexRgb(sc.state.fill, h[..], 0)
+        return jsString(vm, h[..])
+    }
+    if name == "strokeStyle" {
+        var h: [7]u8
+        let _n = hexRgb(sc.state.stroke, h[..], 0)
+        return jsString(vm, h[..])
+    }
+    if name == "globalAlpha" {
+        return realNumber(vm, sc.state.alpha as f64 / 255.0)
+    }
+    if name == "lineWidth" {
+        return realNumber(vm, sc.state.line_w)
+    }
+    if name == "textAlign" {
+        return jsString(vm, match sc.state.align {
+            1u8 => b"center",
+            2u8 => b"right",
+            _ => b"left",
+        })
+    }
+    return Value.{  }
+}
+
+func canvasSetProp(vm: &mut Runtime, doc: &mut Document, idx: i32, name: str, value: Value) {
+    let slotI = ensureCanvas(doc, idx)
+    if slotI < 0i32 {
+        return
+    }
+    let sc = &mut doc.canvases[slotI as usize]
+    if name == "fillStyle" {
+        sc.state.fill = parseCanvasColor(jsText(vm, value), sc.state.fill)
+    } else if name == "strokeStyle" {
+        sc.state.stroke = parseCanvasColor(jsText(vm, value), sc.state.stroke)
+    } else if name == "globalAlpha" && isNumeric(value) {
+        var a = realValue(value)
+        if a < 0.0 {
+            a = 0.0
+        } else if a > 1.0 {
+            a = 1.0
+        }
+        sc.state.alpha = (a * 255.0 + 0.5) as u8
+    } else if name == "lineWidth" && isNumeric(value) {
+        let lw = realValue(value)
+        if lw > 0.0 && lw <= 64.0 {
+            sc.state.line_w = lw
+        }
+    } else if name == "font" {
+        parseCanvasFont(sc, jsText(vm, value))
+    } else if name == "textAlign" {
+        let al = jsText(vm, value)
+        sc.state.align = if protocol.eqAsciiCI(al, b"center") {
+            1u8
+        } else if protocol.eqAsciiCI(al, b"right") || protocol.eqAsciiCI(al, b"end") {
+            2u8
+        } else {
+            0u8
+        }
+    }
+}
+
+func sanitizeCanvasText(raw: []u8, mut out: []mut u8) -> usize {
+    var pos: usize
+    var used: usize
+    let capLen = if out.len < 64 {
+        out.len
+    } else {
+        64usize
+    }
+    while pos < raw.len && used < capLen {
+        let cp = text.NextCodepoint(raw, pos)
+        if cp.err != 0 {
+            break
+        }
+        let v = cp.val.value
+        let span = cp.val.next - pos
+        pos = cp.val.next
+        if v < 32 || (v >= 127 && v <= 159) || v == 173 || v == 1564 || (v >= 8203 && v <= 8207) || (v >= 8232 && v <= 8238) || (v >= 8288 && v <= 8303) || v == 65279 {
+            continue
+        }
+        if used + span > capLen {
+            break
+        }
+        used = text.Put(out, used, raw[pos - span..pos])
+    }
+    return used
+}
+
+func canvasCall(vm: &mut Runtime, doc: &mut Document, idx: i32, method: str, args: []Value) -> Value {
+    let slotI = ensureCanvas(doc, idx)
+    if slotI < 0i32 {
+        return Value.{  }
+    }
+    let slot = slotI as usize
+    if method == "save" {
+        let sc = &mut doc.canvases[slot]
+        if sc.stack_len < sc.stack.len {
+            sc.stack[sc.stack_len] = sc.state
+            sc.stack_len += 1
+        }
+        return Value.{  }
+    }
+    if method == "restore" {
+        let sc = &mut doc.canvases[slot]
+        if sc.stack_len > 0 {
+            sc.stack_len -= 1
+            sc.state = sc.stack[sc.stack_len]
+        }
+        return Value.{  }
+    }
+    if method == "translate" && args.len >= 2 {
+        let sc = &mut doc.canvases[slot]
+        sc.state.tx += canvasArgNum(args, 0, 0.0) * sc.state.sx
+        sc.state.ty += canvasArgNum(args, 1, 0.0) * sc.state.sy
+        return Value.{  }
+    }
+    if method == "scale" && args.len >= 2 {
+        let sx = canvasArgNum(args, 0, 1.0)
+        let sy = canvasArgNum(args, 1, 1.0)
+        if sx != 0.0 && sy != 0.0 {
+            let sc = &mut doc.canvases[slot]
+            sc.state.sx *= sx
+            sc.state.sy *= sy
+        }
+        return Value.{  }
+    }
+    if method == "setTransform" && args.len >= 6 {
+        let a = canvasArgNum(args, 0, 1.0)
+        let d = canvasArgNum(args, 3, 1.0)
+        let e = canvasArgNum(args, 4, 0.0)
+        let f = canvasArgNum(args, 5, 0.0)
+        let sc = &mut doc.canvases[slot]
+        if a != 0.0 {
+            sc.state.sx = a
+        }
+        if d != 0.0 {
+            sc.state.sy = d
+        }
+        sc.state.tx = e
+        sc.state.ty = f
+        return Value.{  }
+    }
+    if method == "resetTransform" {
+        let sc = &mut doc.canvases[slot]
+        sc.state.tx = 0.0
+        sc.state.ty = 0.0
+        sc.state.sx = 1.0
+        sc.state.sy = 1.0
+        return Value.{  }
+    }
+    if (method == "clearRect" || method == "fillRect" || method == "strokeRect") && args.len >= 4 {
+        let st = doc.canvases[slot].state
+        let x0 = (canvasArgNum(args, 0, 0.0) * st.sx + st.tx) as i32
+        let y0 = (canvasArgNum(args, 1, 0.0) * st.sy + st.ty) as i32
+        let w = (canvasArgNum(args, 2, 0.0) * st.sx) as i32
+        let h = (canvasArgNum(args, 3, 0.0) * st.sy) as i32
+        if w <= 0 || h <= 0 {
+            return Value.{  }
+        }
+        if method == "clearRect" {
+            doc.canvases[slot].clear_count += 1u32
+            fillCanvasRectRaw(doc, slot, x0, y0, x0 + w, y0 + h, 0u32, 0u8, true)
+        } else if method == "fillRect" {
+            doc.canvases[slot].rect_count += 1u32
+            recordCanvasColor(&mut doc.canvases[slot], st.fill)
+            recordCanvasShape(&mut doc.canvases[slot], CSHAPE_RECT, x0, y0, w, h, st.fill)
+            fillCanvasRectRaw(doc, slot, x0, y0, x0 + w, y0 + h, st.fill, st.alpha, false)
+        } else {
+            let lw = if st.line_w < 1.0 {
+                1i32
+            } else {
+                st.line_w as i32
+            }
+            doc.canvases[slot].rect_count += 1u32
+            recordCanvasColor(&mut doc.canvases[slot], st.stroke)
+            recordCanvasShape(&mut doc.canvases[slot], CSHAPE_STROKE_RECT, x0, y0, w, h, st.stroke)
+            fillCanvasRectRaw(doc, slot, x0, y0, x0 + w, y0 + lw, st.stroke, st.alpha, false)
+            fillCanvasRectRaw(doc, slot, x0, y0 + h - lw, x0 + w, y0 + h, st.stroke, st.alpha, false)
+            fillCanvasRectRaw(doc, slot, x0, y0, x0 + lw, y0 + h, st.stroke, st.alpha, false)
+            fillCanvasRectRaw(doc, slot, x0 + w - lw, y0, x0 + w, y0 + h, st.stroke, st.alpha, false)
+        }
+        return Value.{  }
+    }
+    if method == "beginPath" {
+        let sc = &mut doc.canvases[slot]
+        sc.path_len = 0
+        sc.path_has_arc = false
+        return Value.{  }
+    }
+    if method == "closePath" {
+        appendCanvasCmd(&mut doc.canvases[slot], b" Z ")
+        return Value.{  }
+    }
+    if method == "moveTo" && args.len >= 2 {
+        let sc = &mut doc.canvases[slot]
+        let x = canvasArgNum(args, 0, 0.0) * sc.state.sx + sc.state.tx
+        let y = canvasArgNum(args, 1, 0.0) * sc.state.sy + sc.state.ty
+        appendCanvasCmd(sc, b"M ")
+        appendCanvasCoord(sc, x)
+        appendCanvasCoord(sc, y)
+        sc.cur_x = x
+        sc.cur_y = y
+        return Value.{  }
+    }
+    if method == "lineTo" && args.len >= 2 {
+        let sc = &mut doc.canvases[slot]
+        let x = canvasArgNum(args, 0, 0.0) * sc.state.sx + sc.state.tx
+        let y = canvasArgNum(args, 1, 0.0) * sc.state.sy + sc.state.ty
+        appendCanvasCmd(sc, b"L ")
+        appendCanvasCoord(sc, x)
+        appendCanvasCoord(sc, y)
+        sc.cur_x = x
+        sc.cur_y = y
+        return Value.{  }
+    }
+    if method == "quadraticCurveTo" && args.len >= 4 {
+        let sc = &mut doc.canvases[slot]
+        let cpx = canvasArgNum(args, 0, 0.0) * sc.state.sx + sc.state.tx
+        let cpy = canvasArgNum(args, 1, 0.0) * sc.state.sy + sc.state.ty
+        let x = canvasArgNum(args, 2, 0.0) * sc.state.sx + sc.state.tx
+        let y = canvasArgNum(args, 3, 0.0) * sc.state.sy + sc.state.ty
+        appendCanvasCmd(sc, b"Q ")
+        appendCanvasCoord(sc, cpx)
+        appendCanvasCoord(sc, cpy)
+        appendCanvasCoord(sc, x)
+        appendCanvasCoord(sc, y)
+        sc.cur_x = x
+        sc.cur_y = y
+        return Value.{  }
+    }
+    if method == "bezierCurveTo" && args.len >= 6 {
+        let sc = &mut doc.canvases[slot]
+        let x1 = canvasArgNum(args, 0, 0.0) * sc.state.sx + sc.state.tx
+        let y1 = canvasArgNum(args, 1, 0.0) * sc.state.sy + sc.state.ty
+        let x2 = canvasArgNum(args, 2, 0.0) * sc.state.sx + sc.state.tx
+        let y2 = canvasArgNum(args, 3, 0.0) * sc.state.sy + sc.state.ty
+        let x = canvasArgNum(args, 4, 0.0) * sc.state.sx + sc.state.tx
+        let y = canvasArgNum(args, 5, 0.0) * sc.state.sy + sc.state.ty
+        appendCanvasCmd(sc, b"C ")
+        appendCanvasCoord(sc, x1)
+        appendCanvasCoord(sc, y1)
+        appendCanvasCoord(sc, x2)
+        appendCanvasCoord(sc, y2)
+        appendCanvasCoord(sc, x)
+        appendCanvasCoord(sc, y)
+        sc.cur_x = x
+        sc.cur_y = y
+        return Value.{  }
+    }
+    if method == "rect" && args.len >= 4 {
+        let sc = &mut doc.canvases[slot]
+        let x = canvasArgNum(args, 0, 0.0) * sc.state.sx + sc.state.tx
+        let y = canvasArgNum(args, 1, 0.0) * sc.state.sy + sc.state.ty
+        let w = canvasArgNum(args, 2, 0.0) * sc.state.sx
+        let h = canvasArgNum(args, 3, 0.0) * sc.state.sy
+        appendCanvasCmd(sc, b"M ")
+        appendCanvasCoord(sc, x)
+        appendCanvasCoord(sc, y)
+        appendCanvasCmd(sc, b"L ")
+        appendCanvasCoord(sc, x + w)
+        appendCanvasCoord(sc, y)
+        appendCanvasCmd(sc, b"L ")
+        appendCanvasCoord(sc, x + w)
+        appendCanvasCoord(sc, y + h)
+        appendCanvasCmd(sc, b"L ")
+        appendCanvasCoord(sc, x)
+        appendCanvasCoord(sc, y + h)
+        appendCanvasCmd(sc, b"Z ")
+        return Value.{  }
+    }
+    if method == "arc" && args.len >= 5 {
+        let sc = &mut doc.canvases[slot]
+        let cx = canvasArgNum(args, 0, 0.0) * sc.state.sx + sc.state.tx
+        let cy = canvasArgNum(args, 1, 0.0) * sc.state.sy + sc.state.ty
+        let r = canvasArgNum(args, 2, 0.0)
+        if r <= 0.0 {
+            return Value.{  }
+        }
+        let rx = r * (if sc.state.sx < 0.0 {
+            -sc.state.sx
+        } else {
+            sc.state.sx
+        })
+        let ry = r * (if sc.state.sy < 0.0 {
+            -sc.state.sy
+        } else {
+            sc.state.sy
+        })
+        let a0 = canvasArgNum(args, 3, 0.0)
+        let a1 = canvasArgNum(args, 4, 0.0)
+        let ccw = args.len >= 6 && truth(args[5])
+        var delta = a1 - a0
+        let pi2 = 6.283185307179586
+        if !ccw && delta < 0.0 {
+            while delta < 0.0 {
+                delta += pi2
+            }
+        } else if ccw && delta > 0.0 {
+            while delta > 0.0 {
+                delta -= pi2
+            }
+        }
+        let sxp = cx + rx * math.CosF64(a0)
+        let syp = cy + ry * math.SinF64(a0)
+        appendCanvasCmd(sc, if sc.path_len == 0 {
+            b"M "
+        } else {
+            b"L "
+        })
+        appendCanvasCoord(sc, sxp)
+        appendCanvasCoord(sc, syp)
+        let absD = if delta < 0.0 {
+            -delta
+        } else {
+            delta
+        }
+        let sweep: []u8 = if ccw {
+            b"0 "
+        } else {
+            b"1 "
+        }
+        if absD >= 6.28 {
+            let mxp = cx - rx * math.CosF64(a0)
+            let myp = cy - ry * math.SinF64(a0)
+            appendCanvasCmd(sc, b"A ")
+            appendCanvasCoord(sc, rx)
+            appendCanvasCoord(sc, ry)
+            appendCanvasCmd(sc, b"0 1 ")
+            appendCanvasCmd(sc, sweep)
+            appendCanvasCoord(sc, mxp)
+            appendCanvasCoord(sc, myp)
+            appendCanvasCmd(sc, b"A ")
+            appendCanvasCoord(sc, rx)
+            appendCanvasCoord(sc, ry)
+            appendCanvasCmd(sc, b"0 1 ")
+            appendCanvasCmd(sc, sweep)
+            appendCanvasCoord(sc, sxp)
+            appendCanvasCoord(sc, syp)
+        } else {
+            let exp = cx + rx * math.CosF64(a1)
+            let eyp = cy + ry * math.SinF64(a1)
+            let large: []u8 = if absD > 3.141592653589793 {
+                b"1 "
+            } else {
+                b"0 "
+            }
+            appendCanvasCmd(sc, b"A ")
+            appendCanvasCoord(sc, rx)
+            appendCanvasCoord(sc, ry)
+            appendCanvasCmd(sc, b"0 ")
+            appendCanvasCmd(sc, large)
+            appendCanvasCmd(sc, sweep)
+            appendCanvasCoord(sc, exp)
+            appendCanvasCoord(sc, eyp)
+        }
+        sc.path_has_arc = true
+        sc.arc_count += 1u32
+        recordCanvasShape(sc, CSHAPE_ARC, cx as i32, cy as i32, (rx * 2.0) as i32, (ry * 2.0) as i32, sc.state.fill)
+        return Value.{  }
+    }
+    if method == "fill" || method == "stroke" {
+        if doc.canvases[slot].path_len == 0 {
+            return Value.{  }
+        }
+        let sampleW = doc.canvases[slot].sample_w
+        let sampleH = doc.canvases[slot].sample_h
+        let cw = doc.canvases[slot].width
+        let ch = doc.canvases[slot].height
+        let col = if method == "fill" {
+            doc.canvases[slot].state.fill
+        } else {
+            doc.canvases[slot].state.stroke
+        }
+        let alpha = doc.canvases[slot].state.alpha
+        let lineW = doc.canvases[slot].state.line_w
+        var pCopy: [768]u8
+        let pLen = text.Put(pCopy[..], 0, doc.canvases[slot].path_buf[0..doc.canvases[slot].path_len])
+        var raster = PathRaster.{ left: 0.0, top: 0.0, sx: sampleW as f64 * 2.0 / cw as f64, sy: sampleH as f64 * 2.0 / ch as f64, width: 2 * sampleW, height: 2 * sampleH, remaining: 1048576 }
+        for i in 0..(raster.width * raster.height) {
+            canvas[i] = 0u32
+        }
+        let drawn = if method == "fill" {
+            fillPath(&mut raster, pCopy[0..pLen], col, false)
+        } else {
+            strokePath(&mut raster, pCopy[0..pLen], col, lineW)
+        }
+        if drawn {
+            compositeVectorCanvas(doc, slot, alpha)
+        }
+        let scMut = &mut doc.canvases[slot]
+        recordCanvasColor(scMut, col)
+        scMut.path_count += 1u32
+        if !scMut.path_has_arc {
+            recordCanvasShape(scMut, CSHAPE_PATH, 0, 0, scMut.width, scMut.height, col)
+        }
+        return Value.{  }
+    }
+    if (method == "fillText" || method == "strokeText") && args.len >= 3 {
+        let sc = &mut doc.canvases[slot]
+        let raw = jsText(vm, args[0])
+        var lbl: CanvasLabel
+        lbl.text_len = sanitizeCanvasText(raw, lbl.text[..])
+        lbl.x = (canvasArgNum(args, 1, 0.0) * sc.state.sx + sc.state.tx) as i32
+        lbl.y = (canvasArgNum(args, 2, 0.0) * sc.state.sy + sc.state.ty) as i32
+        lbl.color = if method == "fillText" {
+            sc.state.fill
+        } else {
+            sc.state.stroke
+        }
+        lbl.scale = sc.state.font_scale
+        lbl.bold = sc.state.bold
+        lbl.align = sc.state.align
+        recordCanvasColor(sc, lbl.color)
+        sc.text_count += 1u32
+        if sc.label_count < sc.labels.len && lbl.text_len > 0 {
+            sc.labels[sc.label_count] = lbl
+            sc.label_count += 1
+        }
+        return Value.{  }
+    }
+    if method == "measureText" && args.len >= 1 {
+        let sc = &doc.canvases[slot]
+        let txt = jsText(vm, args[0])
+        let obj = allocObject(vm, JObject, 0)
+        putMember(vm, obj.n as usize, jsString(vm, b"width"), num(protocol.Measure(txt, sc.state.font_scale, sc.state.bold)))
+        return obj
+    }
+    return Value.{  }
+}
+
+func putU32Be(mut out: []mut u8, off: usize, v: u32) {
+    out[off] = ((v >> 24u32) & 255u32) as u8
+    out[off + 1] = ((v >> 16u32) & 255u32) as u8
+    out[off + 2] = ((v >> 8u32) & 255u32) as u8
+    out[off + 3] = (v & 255u32) as u8
+}
+
+func writePngChunk(mut out: []mut u8, at: usize, tag: []u8, data: []u8) -> usize {
+    putU32Be(out, at, data.len as u32)
+    var p = text.Put(out, at + 4, tag)
+    p = text.Put(out, p, data)
+    let crc = protocol.Crc32(out[at + 4..p])
+    putU32Be(out, p, crc)
+    return p + 4
+}
+
+func canvasToDataUrl(vm: &mut Runtime, doc: &mut Document, idx: i32) -> Value {
+    let slotI = ensureCanvas(doc, idx)
+    if slotI < 0i32 {
+        return jsString(vm, b"data:,")
+    }
+    let sc = &doc.canvases[slotI as usize]
+    let w = sc.sample_w
+    let h = sc.sample_h
+    let rowBytes = w * 4 + 1
+    let rawLen = rowBytes * h
+    if rawLen > 70000 {
+        return jsString(vm, b"data:,")
+    }
+    // Build zlib-wrapped stored DEFLATE stream in canvasPngTmp[0..zLen].
+    var zPos: usize
+    canvasPngTmp[0] = 0x78u8
+    canvasPngTmp[1] = 0x01u8
+    zPos = 2
+    var s1: u32 = 1u32
+    var s2: u32
+    var rem = rawLen
+    var rowIdx: usize
+    var rowOff: usize
+    while rem > 0 {
+        let blockLen = if rem > 65535 {
+            65535usize
+        } else {
+            rem
+        }
+        let isFinal: u8 = if blockLen == rem {
+            1u8
+        } else {
+            0u8
+        }
+        canvasPngTmp[zPos] = isFinal
+        canvasPngTmp[zPos + 1] = (blockLen & 255) as u8
+        canvasPngTmp[zPos + 2] = ((blockLen >> 8) & 255) as u8
+        let nlen = 65535 - blockLen
+        canvasPngTmp[zPos + 3] = (nlen & 255) as u8
+        canvasPngTmp[zPos + 4] = ((nlen >> 8) & 255) as u8
+        zPos += 5
+        var k: usize
+        while k < blockLen {
+            let b: u8 = if rowOff == 0 {
+                0u8
+            } else {
+                doc.rgba[sc.rgba_off + rowIdx * w * 4 + (rowOff - 1)]
+            }
+            canvasPngTmp[zPos] = b
+            zPos += 1
+            s1 = (s1 + (b as u32)) % 65521u32
+            s2 = (s2 + s1) % 65521u32
+            rowOff += 1
+            if rowOff == rowBytes {
+                rowOff = 0
+                rowIdx += 1
+            }
+            k += 1
+        }
+        rem -= blockLen
+    }
+    putU32Be(canvasPngTmp[..], zPos, (s2 << 16u32) | s1)
+    zPos += 4
+    // Assemble PNG into canvasDataUrlTmp[0..pLen].
+    var p = text.Put(canvasDataUrlTmp[..], 0, b"\x89PNG\r\n\x1a\n")
+    var ihdr: [13]u8
+    putU32Be(ihdr[..], 0, w as u32)
+    putU32Be(ihdr[..], 4, h as u32)
+    ihdr[8] = 8u8
+    ihdr[9] = 6u8
+    ihdr[10] = 0u8
+    ihdr[11] = 0u8
+    ihdr[12] = 0u8
+    p = writePngChunk(canvasDataUrlTmp[..], p, b"IHDR", ihdr[..])
+    p = writePngChunk(canvasDataUrlTmp[..], p, b"IDAT", canvasPngTmp[0..zPos])
+    p = writePngChunk(canvasDataUrlTmp[..], p, b"IEND", b"")
+    // Encode base64 into canvasPngTmp? Use base64 after checking capacity.
+    let encLen = base64.EncodedLen(p)
+    let prefix = b"data:image/png;base64,"
+    if prefix.len + encLen > canvasPngTmp.len {
+        return jsString(vm, b"data:,")
+    }
+    let bp = text.Put(canvasPngTmp[..], 0, prefix)
+    let enc = base64.Encode(canvasDataUrlTmp[0..p], canvasPngTmp[bp..])
+    if enc.err != 0 {
+        return jsString(vm, b"data:,")
+    }
+    return jsString(vm, canvasPngTmp[0..bp + enc.val])
+}
+
+func ToggleDetails(st: &mut ScriptState, doc: &mut Document, target: i32) -> i32 {
+    var cur = target
+    while cur > 0 {
+        if text.Equal(NodeTag(doc, cur), b"summary") {
+            let parent = doc.nodes[cur as usize].parent
+            if parent > 0 && text.Equal(NodeTag(doc, parent), b"details") {
+                let isOpen = GetAttr(doc, parent, b"open").is_some()
+                let _ok = changeAttr(doc, parent, "open", b"", isOpen)
+                let _ev = fireEvent(st, doc, parent, "toggle")
+                return parent
+            }
+        }
+        cur = doc.nodes[cur as usize].parent
+    }
+    return -1i32
+}
+
+// ExtractCanvasSceneJson exports a bounded, sanitized semantic representation
+// of every active <canvas> on the page (primitives, palette, shapes, labels).
+func ExtractCanvasSceneJson(doc: &Document, ax: &AXGraph, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"{\"ok\":true,\"taint\":\"untrusted_web\",\"canvases\":[")
+    for i in 0..doc.canvasCount {
+        let sc = &doc.canvases[i]
+        if p + 512 > out.len {
+            break
+        }
+        if i > 0 {
+            p = text.Put(out, p, b",")
+        }
+        let refId = findAxRef(ax, sc.node)
+        let idAttr = GetAttr(doc, sc.node, b"id") ?? b""
+        p = text.Put(out, p, b"{\"ref\":\"e")
+        p = protocol.appendU32Ascii(out, p, refId)
+        p = text.Put(out, p, b"\",\"id\":\"")
+        p = protocol.AppendJsonEscaped(out, p, idAttr)
+        p = text.Put(out, p, b"\",\"width\":")
+        p = protocol.appendU32Ascii(out, p, sc.width as u32)
+        p = text.Put(out, p, b",\"height\":")
+        p = protocol.appendU32Ascii(out, p, sc.height as u32)
+        p = text.Put(out, p, b",\"primitives\":{\"rects\":")
+        p = protocol.appendU32Ascii(out, p, sc.rect_count)
+        p = text.Put(out, p, b",\"paths\":")
+        p = protocol.appendU32Ascii(out, p, sc.path_count)
+        p = text.Put(out, p, b",\"arcs\":")
+        p = protocol.appendU32Ascii(out, p, sc.arc_count)
+        p = text.Put(out, p, b",\"texts\":")
+        p = protocol.appendU32Ascii(out, p, sc.text_count)
+        p = text.Put(out, p, b",\"clears\":")
+        p = protocol.appendU32Ascii(out, p, sc.clear_count)
+        p = text.Put(out, p, b"},\"palette\":[")
+        for c in 0..sc.palette_count {
+            if c > 0 {
+                p = text.Put(out, p, b",")
+            }
+            p = text.Put(out, p, b"\"")
+            p = hexRgb(sc.palette[c], out, p)
+            p = text.Put(out, p, b"\"")
+        }
+        p = text.Put(out, p, b"],\"shapes\":[")
+        for s in 0..sc.shape_count {
+            let sh = &sc.shapes[s]
+            if p + 128 > out.len {
+                break
+            }
+            if s > 0 {
+                p = text.Put(out, p, b",")
+            }
+            let kindStr: []u8 = match sh.kind {
+                CSHAPE_RECT => b"rect",
+                CSHAPE_STROKE_RECT => b"stroke_rect",
+                CSHAPE_ARC => b"arc",
+                _ => b"path",
+            }
+            p = text.Put(out, p, b"{\"kind\":\"")
+            p = text.Put(out, p, kindStr)
+            p = text.Put(out, p, b"\",\"x\":")
+            p = protocol.appendU32Ascii(out, p, (if sh.x < 0 {
+                0
+            } else {
+                sh.x
+            }) as u32)
+            p = text.Put(out, p, b",\"y\":")
+            p = protocol.appendU32Ascii(out, p, (if sh.y < 0 {
+                0
+            } else {
+                sh.y
+            }) as u32)
+            p = text.Put(out, p, b",\"w\":")
+            p = protocol.appendU32Ascii(out, p, (if sh.w < 0 {
+                0
+            } else {
+                sh.w
+            }) as u32)
+            p = text.Put(out, p, b",\"h\":")
+            p = protocol.appendU32Ascii(out, p, (if sh.h < 0 {
+                0
+            } else {
+                sh.h
+            }) as u32)
+            p = text.Put(out, p, b",\"color\":\"")
+            p = hexRgb(sh.color, out, p)
+            p = text.Put(out, p, b"\"}")
+        }
+        p = text.Put(out, p, b"],\"labels\":[")
+        for l in 0..sc.label_count {
+            let lb = &sc.labels[l]
+            if p + 256 > out.len {
+                break
+            }
+            if l > 0 {
+                p = text.Put(out, p, b",")
+            }
+            p = text.Put(out, p, b"{\"text\":\"")
+            p = protocol.AppendJsonEscaped(out, p, lb.text[0..lb.text_len])
+            p = text.Put(out, p, b"\",\"x\":")
+            p = protocol.appendU32Ascii(out, p, (if lb.x < 0 {
+                0
+            } else {
+                lb.x
+            }) as u32)
+            p = text.Put(out, p, b",\"y\":")
+            p = protocol.appendU32Ascii(out, p, (if lb.y < 0 {
+                0
+            } else {
+                lb.y
+            }) as u32)
+            p = text.Put(out, p, b",\"color\":\"")
+            p = hexRgb(lb.color, out, p)
+            p = text.Put(out, p, b"\"}")
+        }
+        p = text.Put(out, p, b"]}")
+    }
+    return text.Put(out, p, b"]}")
+}

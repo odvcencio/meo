@@ -109,6 +109,10 @@ struct DomNode {
     margin: i32,
     gap: i32,
     flex_row: bool,
+    flexWrap: bool,
+    sticky: bool,
+    aspectNum: u16,
+    aspectDen: u16,
     grid_cols: u8,
     gridKey: u8,
     gridArea: u8,
@@ -177,6 +181,8 @@ struct Document {
     gridCount: usize,
     areaNames: [128]AreaName,
     areaCount: usize,
+    canvases: [8]CanvasScene,
+    canvasCount: usize,
 }
 
 func poolAdd(doc: &mut Document, src: []u8, off_out: &mut u32, len_out: &mut u32) -> bool {
@@ -394,6 +400,7 @@ func NewDocument(doc: &mut Document) {
     doc.backgroundCount = 0
     doc.gridCount = 0
     doc.areaCount = 0
+    doc.canvasCount = 0
     doc.node_count = 1
     doc.edit.target = 0
     doc.invalidField = 0

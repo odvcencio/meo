@@ -120,6 +120,28 @@ func domGet(vm: &mut Runtime, doc: &Document, obj: Value, key: str) -> Value {
         if key == "isConnected" {
             return boolean(connected(doc, idx))
         }
+        if key == "open" && (text.Equal(NodeTag(doc, idx), b"details") || text.Equal(NodeTag(doc, idx), b"dialog")) {
+            return boolean(GetAttr(doc, idx, b"open").is_some())
+        }
+        if key == "returnValue" && text.Equal(NodeTag(doc, idx), b"dialog") {
+            return jsString(vm, GetAttr(doc, idx, b"data-return-value") ?? b"")
+        }
+        if (key == "width" || key == "height") && text.Equal(NodeTag(doc, idx), b"canvas") {
+            let slot = findCanvasScene(doc, idx)
+            if slot >= 0 {
+                return num(if key == "width" {
+                    doc.canvases[slot as usize].width
+                } else {
+                    doc.canvases[slot as usize].height
+                })
+            }
+            let raw = parsePx(GetAttr(doc, idx, key.bytes()) ?? b"")
+            return num(clampCanvasDim(raw, if key == "width" {
+                300i32
+            } else {
+                150i32
+            }))
+        }
         if key == "childElementCount" {
             var count: i32
             var c = node.first_child
@@ -437,7 +459,7 @@ func changeScriptAttr(doc: &mut Document, idx: i32, name: str, val: []u8, remove
                 return false
             }
         }
-    } else if !attrWritable(name) && !(name == "target" && text.Equal(tag, b"a")) && !(name == "name" && doc.nodes[idx as usize].inertResource) {
+    } else if !attrWritable(name) && !(name == "target" && text.Equal(tag, b"a")) && !(name == "open" && (text.Equal(tag, b"details") || text.Equal(tag, b"dialog"))) && !(name == "name" && doc.nodes[idx as usize].inertResource) {
         return false
     }
     if name == "value" {
@@ -545,7 +567,7 @@ func domField(name: str) -> bool {
     if attrWritable(name) {
         return true
     }
-    let fields = ["className", "href", "innerHTML", "src", "style", "textContent", "innerText", "action", "name", "data", "nodeValue", "media", "text", "selectedIndex", "outerHTML", "srcdoc", "formAction"]
+    let fields = ["className", "href", "innerHTML", "src", "style", "textContent", "innerText", "action", "name", "data", "nodeValue", "media", "text", "selectedIndex", "outerHTML", "srcdoc", "formAction", "open", "returnValue", "width", "height"]
     for field in fields {
         if name == field {
             return true
@@ -652,6 +674,10 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
         if !vm.failed && obj.kind == JArray && key.kind == JNumber && key.n >= 0 && key.n < 2048 && key.n as usize >= vm.objects[obj.n as usize].length {
             vm.objects[obj.n as usize].length = key.n as usize + 1
         }
+        return
+    }
+    if obj.kind == JCanvasCtx {
+        canvasSetProp(vm, doc, obj.n, jsText(vm, key).as_str(), value)
         return
     }
     if (obj.kind != JElement && obj.kind != JStyle && obj.kind != JDataset) || obj.n < 0 || doc.nodes[obj.n as usize].privateInput {
@@ -773,6 +799,30 @@ func jsSet(vm: &mut Runtime, doc: &mut Document, obj: Value, key: Value, value: 
             return
         }
         ok = changeAttr(doc, obj.n, name, b"", !truth(value))
+    } else if name == "open" && (text.Equal(NodeTag(doc, obj.n), b"details") || text.Equal(NodeTag(doc, obj.n), b"dialog")) {
+        ok = changeAttr(doc, obj.n, "open", b"", !truth(value))
+        if ok {
+            attrChange(vm, doc, obj.n, b"open")
+        }
+    } else if name == "returnValue" && text.Equal(NodeTag(doc, obj.n), b"dialog") {
+        ok = changeAttr(doc, obj.n, "data-return-value", val, false)
+    } else if (name == "width" || name == "height") && text.Equal(NodeTag(doc, obj.n), b"canvas") {
+        let slotI = ensureCanvas(doc, obj.n)
+        if slotI >= 0 {
+            let slot = slotI as usize
+            let parsed = parsePx(val)
+            let nw = if name == "width" {
+                parsed
+            } else {
+                doc.canvases[slot].width
+            }
+            let nh = if name == "height" {
+                parsed
+            } else {
+                doc.canvases[slot].height
+            }
+            ok = resetCanvasPixels(doc, slot, nw, nh) && SetAttr(doc, obj.n, name.bytes(), val)
+        }
     } else if name == "hidden" || name == "checked" || name == "disabled" || name == "required" {
         if name == "checked" && truth(value) && toggleKind(doc, obj.n) == Radio {
             let peer = radioPeer(doc, obj.n)
@@ -1097,6 +1147,35 @@ func clientRect(vm: &mut Runtime, doc: &mut Document, idx: i32) -> Value {
 
 func domCall(st: &mut ScriptState, doc: &mut Document, idx: i32, method: str, args: []Value) -> Value {
     let vm = &mut st.vm
+    if idx > 0 && text.Equal(NodeTag(doc, idx), b"canvas") {
+        if method == "getContext" {
+            if args.len > 0 && jsText(vm, args[0]).as_str() == "2d" {
+                if ensureCanvas(doc, idx) >= 0 {
+                    return Value.{ kind: JCanvasCtx, n: idx }
+                }
+            }
+            return Value.{ kind: JNull }
+        }
+        if method == "toDataURL" {
+            return canvasToDataUrl(vm, doc, idx)
+        }
+    }
+    if idx > 0 && text.Equal(NodeTag(doc, idx), b"dialog") {
+        if method == "showModal" || method == "show" {
+            let _ok = changeAttr(doc, idx, "open", b"", false)
+            attrChange(vm, doc, idx, b"open")
+            return Value.{  }
+        }
+        if method == "close" {
+            if args.len > 0 {
+                let _rv = changeAttr(doc, idx, "data-return-value", jsText(vm, args[0]), false)
+            }
+            let _ok = changeAttr(doc, idx, "open", b"", true)
+            attrChange(vm, doc, idx, b"open")
+            let _ev = fireEvent(st, doc, idx, "close")
+            return Value.{  }
+        }
+    }
     if idx > 0 && !doc.nodes[idx as usize].privateInput {
         if method == "setCustomValidity" && args.len > 0 {
             let message = jsText(vm, args[0])

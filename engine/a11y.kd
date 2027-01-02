@@ -36,11 +36,14 @@ func roleForTag(tag: []u8) -> ?[]u8 {
     if text.Equal(tag, b"a") {
         return some(b"link")
     }
-    if text.Equal(tag, b"img") {
+    if text.Equal(tag, b"img") || text.Equal(tag, b"canvas") {
         return some(b"img")
     }
-    if text.Equal(tag, b"button") {
+    if text.Equal(tag, b"button") || text.Equal(tag, b"summary") {
         return some(b"button")
+    }
+    if text.Equal(tag, b"dialog") {
+        return some(b"dialog")
     }
     if text.Equal(tag, b"textarea") || text.Equal(tag, b"input") {
         return some(b"textbox")
@@ -117,6 +120,11 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
                 if fallback.is_some() && fallback.val.len <= nameBuf.len {
                     nameLen = text.Put(nameBuf[..], 0, fallback.val)
                 }
+            } else if text.Equal(tag, b"canvas") {
+                let fallback = GetAttr(doc, idx, b"title") ?? b"canvas"
+                if fallback.len <= nameBuf.len {
+                    nameLen = text.Put(nameBuf[..], 0, fallback)
+                }
             } else if text.Equal(tag, b"input") || text.Equal(tag, b"select") || multilineField(doc, idx) {
                 nameLen = controlLabel(doc, idx, nameBuf[..])
                 let ph = GetAttr(doc, idx, if submitButton(doc, idx) {
@@ -127,13 +135,13 @@ func buildAxWalk(doc: &Document, idx: i32, depth: u16, g: &mut AXGraph) {
                 if nameLen == 0 && ph.is_some() && ph.val.len <= nameBuf.len {
                     nameLen = text.Put(nameBuf[..], 0, ph.val)
                 }
-            } else if text.Equal(role, b"tab") || text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"p") || text.Equal(tag, b"th") || text.Equal(tag, b"td") || text.Equal(tag, b"li") {
+            } else if text.Equal(role, b"tab") || text.Equal(tag, b"h1") || text.Equal(tag, b"h2") || text.Equal(tag, b"h3") || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"summary") || text.Equal(tag, b"p") || text.Equal(tag, b"th") || text.Equal(tag, b"td") || text.Equal(tag, b"li") {
                 nameLen = collectLabel(doc, idx, nameBuf[..], 0, true)
             }
             let valAttr = GetAttr(doc, idx, b"value")
             let hrefAttr = GetAttr(doc, idx, b"href")
             let multiline = nd.codeEditor || multilineField(doc, idx)
-            let focusable = multiline || selectControl(doc, idx) || text.Equal(role, b"button") || text.Equal(role, b"tab") || nd.codeEditor || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"input")
+            let focusable = multiline || selectControl(doc, idx) || text.Equal(role, b"button") || text.Equal(role, b"tab") || nd.codeEditor || text.Equal(tag, b"a") || text.Equal(tag, b"button") || text.Equal(tag, b"summary") || text.Equal(tag, b"input")
             var ro: u32
             var rl: u32
             var no: u32

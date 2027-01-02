@@ -340,7 +340,10 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             continue
         }
         if hdr.op == protocol.OP_QUERY_A11Y {
-            if hdr.flags == 7 {
+            if hdr.flags == 8 {
+                let n = engine.ExtractCanvasSceneJson(visible, &ax, tx[..])
+                sendResp(protocol.OP_RESP_OK, tx[0..n])
+            } else if hdr.flags == 7 {
                 let n = engine.ExtractMetadataJson(visible, tx[..])
                 sendResp(protocol.OP_RESP_OK, tx[0..n])
             } else if hdr.flags == 6 {
@@ -487,6 +490,9 @@ func main() -> i32 uses /io/stdin:ro, /io/stdout:wo {
             }
             if !builtin && (activate || selectionChanged || hdr.op == protocol.OP_ACT_TYPE || (hdr.op == protocol.OP_KEY && pay[0] != 9)) {
                 ok = engine.DispatchInput(&mut script, &mut doc, target, activate, hdr.flags == 1) && ok
+                if activate && !script.vm.prevented {
+                    let _dt = engine.ToggleDetails(&mut script, &mut doc, target)
+                }
                 if hdr.op == protocol.OP_KEY && pay[0] == 13 {
                     engine.fieldEvent(&mut script, &mut doc, target, "keyup")
                 }

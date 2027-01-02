@@ -386,6 +386,19 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
     if obj.kind == JResponse && name == "status" {
         return num(obj.status as i32)
     }
+    if obj.kind == JResponse && name == "statusText" {
+        return jsString(vm, if obj.status >= 200 && obj.status < 300 {
+            b"OK"
+        } else {
+            b""
+        })
+    }
+    if obj.kind == JResponse && name == "headers" {
+        let h = allocObject(vm, JHeaders, 0)
+        putMember(vm, h.n as usize, jsString(vm, b"_k"), allocObject(vm, JArray, 0))
+        putMember(vm, h.n as usize, jsString(vm, b"_v"), allocObject(vm, JArray, 0))
+        return h
+    }
     if obj.kind == JJson {
         let data = rawValue(vm, obj)
         let field = json.Field(data, name.bytes())
@@ -421,6 +434,9 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
         if name == "type" || name == "detail" || name == "bubbles" || name == "cancelable" || name == "defaultPrevented" || name == "target" || name == "currentTarget" {
             return readMember(vm, obj.n as usize, jsString(vm, name.bytes()))
         }
+    }
+    if obj.kind == JCanvasCtx {
+        return canvasGetProp(vm, doc, obj.n, name)
     }
     if obj.kind == JParams && name == "size" {
         return num((sequenceLength(vm, vm.objects[obj.n as usize].bound) / 2) as i32)

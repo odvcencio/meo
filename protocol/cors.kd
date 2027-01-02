@@ -25,6 +25,19 @@ func corsAllowed(source: []u8, target: []u8, page: []u8, url: []u8) -> bool {
     return corsPair(source, target) && ClientOrigin(source, page) && ClientOrigin(target, url)
 }
 
+func CorsModeAllowed(mode: u8, bodyLen: u32) -> bool {
+    return mode <= 7u8 && bodyLen <= 2048u32 && (mode != 0u8 || bodyLen == 0u32) && (mode != 4u8 || bodyLen == 0u32)
+}
+
+verify "JSON POST modes always require preflight"(mode: u8) {
+    verify.invariant((mode != 3u8 && mode != 7u8) || needsPreflight(mode), "JSON POST must preflight")
+}
+
+verify "GET modes never preflight and reject bodies"(mode: u8, bodyLen: u32) {
+    verify.invariant((mode != 0u8 && mode != 4u8) || !needsPreflight(mode), "GET modes must not preflight")
+    verify.invariant((mode != 0u8 && mode != 4u8) || bodyLen == 0u32 || !CorsModeAllowed(mode, bodyLen), "GET modes reject non-empty bodies")
+}
+
 // The supervisor supplies the Origin. No free-form header names or
 // values cross the cell boundary. JSON POST requires a preflight.
 func corsFields(data: []u8, offset: &mut usize) -> ?[]u8 {
@@ -34,8 +47,8 @@ func corsFields(data: []u8, offset: &mut usize) -> ?[]u8 {
     }
     // Bit 2 requests application/json. The lower bits select GET,
     // form, text or JSON POST. No other flags are accepted.
-    let mode = data[*offset] & 3u8
-    if data[*offset] > 7 || data.len - *offset > 2049 || (mode == 0 && data.len - *offset != 1) {
+    let bodyLen = data.len - *offset - 1
+    if bodyLen > 2048 || !CorsModeAllowed(data[*offset], bodyLen as u32) {
         return none
     }
     return origin

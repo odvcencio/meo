@@ -200,11 +200,15 @@ func ParseUrl(raw: []u8, out: &mut UrlParts) -> bool {
 }
 
 func IsPrivateOrMetaIPv4(a: u8, b: u8, c: u8, d: u8) -> bool {
-    return a == 0u8 || a == 10u8 || a == 127u8 || (a == 169u8 && b == 254u8) || (a == 172u8 && b >= 16u8 && b <= 31u8) || (a == 192u8 && b == 168u8) || (a == 100u8 && b >= 64u8 && b <= 127u8)
+    return a == 0u8 || a == 10u8 || a == 127u8 || (a == 169u8 && b == 254u8) || (a == 172u8 && b >= 16u8 && b <= 31u8) || (a == 192u8 && b == 168u8) || (a == 100u8 && b >= 64u8 && b <= 127u8) || a >= 224u8
 }
 
 verify "loopback 127/8 always blocked"(b: u8, c: u8, d: u8) {
     verify.invariant(IsPrivateOrMetaIPv4(127u8, b, c, d), "127.0.0.0/8 must be blocked")
+}
+
+verify "unspecified 0/8 always blocked"(b: u8, c: u8, d: u8) {
+    verify.invariant(IsPrivateOrMetaIPv4(0u8, b, c, d), "0.0.0.0/8 must be blocked")
 }
 
 verify "cloud metadata 169.254/16 always blocked"(c: u8, d: u8) {
@@ -215,25 +219,51 @@ verify "rfc1918 10/8 and 192.168/16 always blocked"(b: u8, c: u8, d: u8) {
     verify.invariant(IsPrivateOrMetaIPv4(10u8, b, c, d) && IsPrivateOrMetaIPv4(192u8, 168u8, c, d), "10.0.0.0/8 and 192.168.0.0/16 must be blocked")
 }
 
-verify "public IPv4 93.184.216.34 allowed"(x: u8) {
-    verify.invariant(!IsPrivateOrMetaIPv4(93u8, 184u8, 216u8, 34u8), "example.com IP must pass")
+verify "rfc1918 172.16/12 always blocked"(b: u8, c: u8, d: u8) {
+    verify.invariant(b < 16u8 || b > 31u8 || IsPrivateOrMetaIPv4(172u8, b, c, d), "172.16.0.0/12 must be blocked")
+}
+
+verify "cgnat 100.64/10 always blocked"(b: u8, c: u8, d: u8) {
+    verify.invariant(b < 64u8 || b > 127u8 || IsPrivateOrMetaIPv4(100u8, b, c, d), "100.64.0.0/10 must be blocked")
+}
+
+verify "multicast and reserved 224+ always blocked"(a: u8, b: u8, c: u8, d: u8) {
+    verify.invariant(a < 224u8 || IsPrivateOrMetaIPv4(a, b, c, d), "224.0.0.0/4+ must be blocked")
+}
+
+verify "public IPv4 93.184.216.34, 1.1.1.1, and 8.8.8.8 allowed"(x: u8) {
+    verify.invariant(!IsPrivateOrMetaIPv4(93u8, 184u8, 216u8, 34u8) && !IsPrivateOrMetaIPv4(1u8, 1u8, 1u8, 1u8) && !IsPrivateOrMetaIPv4(8u8, 8u8, 8u8, 8u8), "public DNS/example IPs must pass")
+}
+
+func isAsciiDigit(ch: u8) -> bool {
+    return ch >= 48u8 && ch <= 57u8
+}
+
+func isHexDigit(ch: u8) -> bool {
+    let lo = asciiLower(ch)
+    return isAsciiDigit(ch) || (lo >= 97u8 && lo <= 102u8)
 }
 
 func parseIPv4(host: []u8, octets: &mut [4]u8) -> bool {
     var part: usize
     var val: u32
     var digits: usize
+    var leadZero = false
     for i in 0..host.len {
         let ch = host[i]
         if ch == 46u8 {
-            if digits == 0 || part >= 3 || val > 255u32 {
+            if digits == 0 || (digits > 1 && leadZero) || part >= 3 || val > 255u32 {
                 return false
             }
             octets[part] = val as u8
             part += 1
             val = 0u32
             digits = 0
-        } else if ch >= 48u8 && ch <= 57u8 {
+            leadZero = false
+        } else if isAsciiDigit(ch) {
+            if digits == 0 && ch == 48u8 {
+                leadZero = true
+            }
             val = val * 10u32 + ((ch - 48u8) as u32)
             digits += 1
             if digits > 3 || val > 255u32 {
@@ -243,28 +273,123 @@ func parseIPv4(host: []u8, octets: &mut [4]u8) -> bool {
             return false
         }
     }
-    if part != 3 || digits == 0 || val > 255u32 {
+    if part != 3 || digits == 0 || (digits > 1 && leadZero) || val > 255u32 {
         return false
     }
     octets[3] = val as u8
     return true
 }
 
-func IsPrivateOrMetaHost(host: []u8) -> bool {
+func isNumericSegment(seg: []u8) -> bool {
+    if seg.len == 0 {
+        return false
+    }
+    if seg.len >= 3 && seg[0] == 48u8 && asciiLower(seg[1]) == 120u8 {
+        for i in 2..seg.len {
+            if !isHexDigit(seg[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..seg.len {
+        if !isAsciiDigit(seg[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func isAmbiguousNumericHost(host: []u8) -> bool {
     if host.len == 0 {
+        return false
+    }
+    var parts: usize = 1
+    var start: usize
+    var allNumeric = true
+    for i in 0..host.len {
+        if host[i] == 46u8 {
+            if !isNumericSegment(host[start..i]) {
+                allNumeric = false
+                break
+            }
+            parts += 1
+            start = i + 1
+        }
+    }
+    if allNumeric && !isNumericSegment(host[start..host.len]) {
+        allNumeric = false
+    }
+    return allNumeric && parts >= 1 && parts <= 4
+}
+
+func isExpandedIPv6LoopbackOrZero(host: []u8) -> bool {
+    var hasColon = false
+    var groups: usize
+    var pos: usize
+    while pos < host.len {
+        var end = pos
+        while end < host.len && host[end] != 58u8 {
+            end += 1
+        }
+        if end < host.len {
+            hasColon = true
+        }
+        let seg = host[pos..end]
+        if seg.len > 4 {
+            return false
+        }
+        let isLast = end == host.len
+        for i in 0..seg.len {
+            let ch = seg[i]
+            if !isHexDigit(ch) {
+                return false
+            }
+            if isLast && i + 1 == seg.len {
+                if ch != 48u8 && ch != 49u8 {
+                    return false
+                }
+            } else if ch != 48u8 {
+                return false
+            }
+        }
+        groups += 1
+        if end == host.len {
+            break
+        }
+        pos = end + 1
+    }
+    return hasColon && groups >= 2
+}
+
+func IsPrivateOrMetaHost(host: []u8) -> bool {
+    var clean = host
+    while clean.len > 0 && clean[clean.len - 1] == 46u8 {
+        clean = clean[0..clean.len - 1]
+    }
+    if clean.len == 0 {
         return true
     }
-    if eqAsciiCI(host, b"localhost") || endsWithCI(host, b".localhost") || endsWithCI(host, b".local") || endsWithCI(host, b".internal") {
+    if eqAsciiCI(clean, b"localhost") || endsWithCI(clean, b".localhost") || endsWithCI(clean, b".local") || endsWithCI(clean, b".internal") {
         return true
     }
-    if eqAsciiCI(host, b"::1") || eqAsciiCI(host, b"::") || eqAsciiCI(host, b"0") {
+    if eqAsciiCI(clean, b"::1") || eqAsciiCI(clean, b"::") || eqAsciiCI(clean, b"0") {
         return true
     }
-    if host.len >= 4 {
-        let p0 = asciiLower(host[0])
-        let p1 = asciiLower(host[1])
-        let p2 = asciiLower(host[2])
-        let p3 = asciiLower(host[3])
+    if isExpandedIPv6LoopbackOrZero(clean) {
+        return true
+    }
+    if clean.len >= 3 && clean[0] == 58u8 && clean[1] == 58u8 && isAsciiDigit(clean[2]) {
+        return true
+    }
+    if clean.len >= 2 && asciiLower(clean[0]) == 102u8 && asciiLower(clean[1]) == 102u8 && text.FindByte(clean, 58u8).is_some() {
+        return true
+    }
+    if clean.len >= 4 {
+        let p0 = asciiLower(clean[0])
+        let p1 = asciiLower(clean[1])
+        let p2 = asciiLower(clean[2])
+        let p3 = asciiLower(clean[3])
         // IPv6 ULA fc00::/7 or link-local fe80::/10 or IPv4-mapped ::ffff:
         if (p0 == 102u8 && (p1 == 99u8 || p1 == 100u8)) || (p0 == 102u8 && p1 == 101u8 && (p2 == 56u8 || p2 == 57u8 || p2 == 97u8 || p2 == 98u8)) {
             return true
@@ -274,10 +399,10 @@ func IsPrivateOrMetaHost(host: []u8) -> bool {
         }
     }
     var oct: [4]u8
-    if parseIPv4(host, &mut oct) {
+    if parseIPv4(clean, &mut oct) {
         return IsPrivateOrMetaIPv4(oct[0], oct[1], oct[2], oct[3])
     }
-    return false
+    return isAmbiguousNumericHost(clean)
 }
 
 func IsHostAllowed(p: &PolicyEnvelope, host: []u8) -> bool {

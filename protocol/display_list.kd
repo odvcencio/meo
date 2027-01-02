@@ -181,6 +181,10 @@ verify "DrawCmd rejects negative dimensions"(kind: u8, x: i32, y: i32, w: i32, h
     verify.invariant(!IsValidDrawCmdBounds(kind, x, y, w, h, tlen) || (w >= 0i32 && h >= 0i32), "negative dimensions refused")
 }
 
+verify "DrawCmd enforces kind, coordinate, dimension, and text bounds"(kind: u8, x: i32, y: i32, w: i32, h: i32, tlen: u32) {
+    verify.invariant(!IsValidDrawCmdBounds(kind, x, y, w, h, tlen) || (kind >= 1u8 && kind <= 6u8 && x >= -16384i32 && x <= 32768i32 && y >= -16384i32 && y <= 32768i32 && w <= 8192i32 && h <= 8192i32 && (kind != 3u8 || tlen <= 4096u32)), "draw command bounds enforced")
+}
+
 // The origin and the rasterizer must agree on the bitmap font metrics.
 func GlyphAdvance(scale: u8) -> i32 {
     if scale == 1u8 {

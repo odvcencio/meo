@@ -54,6 +54,21 @@ func (m: &WebMap) Find(key: []u8, index: i32) -> ?[]u8 {
     return none
 }
 
+func WebMapTransitionValid(used: i32, removed: i32, added: i32) -> bool {
+    return used >= 0i32 && removed >= 0i32 && added >= 0i32 && used <= 12288i32 && removed <= used && added <= 12288i32 && used - removed <= 12288i32 - added
+}
+
+func WebMapNextSize(used: usize, removed: usize, added: usize) -> ?usize {
+    if used > STORE_BYTES || removed > used || added > STORE_BYTES || !WebMapTransitionValid(used as i32, removed as i32, added as i32) {
+        return none
+    }
+    return some((used - removed) + added)
+}
+
+verify "WebMapTransitionValid never exceeds STORE_BYTES"(used: i32, removed: i32, added: i32) {
+    verify.invariant(!WebMapTransitionValid(used, removed, added) || (used >= removed && added <= 12288i32 && used - removed <= 12288i32 - added), "storage transition must stay bounded")
+}
+
 func (m: &mut WebMap) Change(key: []u8, val: []u8, remove: bool) -> bool {
     if !text.ValidUTF8(key) || !text.ValidUTF8(val) {
         return false

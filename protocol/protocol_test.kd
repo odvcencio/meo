@@ -378,3 +378,37 @@ test "JSON preflight withholds the body and identifies only the required header"
     form[n] = 1
     assert(buildRequest(url, &parts, WEB_DATA, form[..end], true, req[..]) == 0)
 }
+
+test "hardened SSRF blocks trailing dots, octal/hex/shorthand IPs, expanded IPv6 and multicast" {
+    let blocked = ["localhost.", "LOCALHOST..", "app.local.", "svc.internal.", ".", "..", "0x7f000001", "0x7f.1", "2130706433", "127.1", "127.0.1", "0177.0.0.1", "0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0000", "::127.0.0.1", "ff02::1", "224.0.0.1", "240.0.0.1", "255.255.255.255"]
+    for host in blocked {
+        assert(IsPrivateOrMetaHost(host.bytes()))
+    }
+    let allowed = ["example.com", "example.com.", "93.184.216.34", "1.1.1.1", "8.8.8.8", "2606:2800:220:1:248:1893:25c8:1946"]
+    for host in allowed {
+        assert(!IsPrivateOrMetaHost(host.bytes()))
+    }
+}
+
+test "formal security gates enforce redirect, review and CORS invariants" {
+    assert(RedirectStripsBody(301) && RedirectStripsBody(302) && RedirectStripsBody(303))
+    assert(RedirectPreservesBody(307) && RedirectPreservesBody(308))
+    assert(!RedirectSiteFieldsAllowed(307, true, true))
+    assert(!RedirectSiteFieldsAllowed(308, true, true))
+    assert(RedirectSiteFieldsAllowed(307, false, true))
+    assert(RedirectSiteFieldsAllowed(302, true, true))
+    assert(ReviewCanApply(true, true, 0, true, true, true))
+    assert(!ReviewCanApply(false, true, 0, true, true, true))
+    assert(!ReviewCanApply(true, false, 0, true, true, true))
+    assert(!ReviewCanApply(true, true, 1, true, true, true))
+    assert(!ReviewCanApply(true, true, 0, false, true, true))
+    assert(!ReviewCanApply(true, true, 0, true, false, true))
+    assert(!ReviewCanApply(true, true, 0, true, true, false))
+    assert(CorsModeAllowed(0, 0) && !CorsModeAllowed(0, 1))
+    assert(CorsModeAllowed(4, 0) && !CorsModeAllowed(4, 1))
+    assert(CorsModeAllowed(3, 128) && !CorsModeAllowed(3, 2049))
+    assert(!CorsModeAllowed(8, 0))
+    assert(WebMapNextSize(100, 20, 40).is_some())
+    assert(WebMapNextSize(100, 101, 0).is_none())
+    assert(WebMapNextSize(STORE_BYTES, 0, 1).is_none())
+}

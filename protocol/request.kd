@@ -63,7 +63,56 @@ func RedirectStatus(code: u16) -> bool {
     return code == 301 || code == 302 || code == 303 || code == 307 || code == 308
 }
 
+func RedirectStripsBody(code: u16) -> bool {
+    return code == 301u16 || code == 302u16 || code == 303u16
+}
+
+func RedirectPreservesBody(code: u16) -> bool {
+    return code == 307u16 || code == 308u16
+}
+
+func RedirectSiteFieldsAllowed(code: u16, crossOrigin: bool, hasSiteFields: bool) -> bool {
+    return !RedirectPreservesBody(code) || !crossOrigin || !hasSiteFields
+}
+
+func ReviewCanApply(pending: bool, confirming: bool, invalidField: u32, stepsDone: bool, fieldsDone: bool, validDest: bool) -> bool {
+    return pending && confirming && invalidField == 0u32 && stepsDone && fieldsDone && validDest
+}
+
+verify "redirect body rules partition RedirectStatus"(code: u16) {
+    verify.invariant(RedirectStatus(code) == (RedirectStripsBody(code) || RedirectPreservesBody(code)) && !(RedirectStripsBody(code) && RedirectPreservesBody(code)), "redirect body rules must partition redirect statuses")
+}
+
+verify "cross-origin 307 and 308 never forward site hidden fields"(code: u16) {
+    verify.invariant((code != 307u16 && code != 308u16) || !RedirectSiteFieldsAllowed(code, true, true), "307/308 cross-origin must block site fields")
+}
+
+verify "review approval requires every confirmation gate"(pending: bool, confirming: bool, invalidField: u32, stepsDone: bool, fieldsDone: bool, validDest: bool) {
+    verify.invariant(!ReviewCanApply(pending, confirming, invalidField, stepsDone, fieldsDone, validDest) || (pending && confirming && invalidField == 0u32 && stepsDone && fieldsDone && validDest), "all review gates must hold before approval")
+}
+
+func SafeHeaderValue(v: []u8) -> bool {
+    if v.len > 4096 {
+        return false
+    }
+    for i in 0..v.len {
+        let c = v[i]
+        if c == 0u8 || c == 10u8 || c == 13u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func HttpRequestWithAuth(url: []u8, parts: &UrlParts, kind: u8, form: []u8, cookie: []u8, auth: []u8, mut req: []mut u8) -> usize {
+    return buildRequestWithAuth(url, parts, kind, form, false, cookie, auth, false, req)
+}
+
 func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: bool, mut req: []mut u8) -> usize {
+    return buildRequestWithAuth(url, parts, kind, form, preflight, b"", b"", false, req)
+}
+
+func buildRequestWithAuth(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: bool, cookie: []u8, auth: []u8, keepAlive: bool, mut req: []mut u8) -> usize {
     let cors = corsResource(kind)
     var offset: usize
     var origin: []u8
@@ -98,10 +147,21 @@ func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: 
     } else if form.len != 0 {
         return 0
     }
-    guard url.len <= 2048 && parts.host_len <= 253 && req.len >= 4096 else {
+    let encrypted = eqAsciiCI(url[..parts.scheme_len], b"https")
+    let allowCreds = !cors && !preflight && kind != ANONYMOUS_GET
+    let sendCookie = if allowCreds && cookie.len > 0 && SafeHeaderValue(cookie) {
+        cookie
+    } else {
+        b""
+    }
+    let sendAuth = if allowCreds && encrypted && auth.len > 0 && SafeHeaderValue(auth) {
+        auth
+    } else {
+        b""
+    }
+    guard url.len <= 2048 && parts.host_len <= 253 && req.len >= 4096 + form.len + sendCookie.len + sendAuth.len else {
         return 0
     }
-    let encrypted = eqAsciiCI(url[..parts.scheme_len], b"https")
     let host = url[parts.host_off..parts.host_off + parts.host_len]
     var rawPath = if parts.path_len > 0 {
         url[parts.path_off..parts.path_off + parts.path_len]
@@ -185,7 +245,19 @@ func buildRequest(url: []u8, parts: &UrlParts, kind: u8, form: []u8, preflight: 
         rp = text.Put(req, rp, b"\r\nContent-Length: ")
         rp = formatUint(req, rp, form.len - offset - 1)
     }
-    rp = text.Put(req[..], rp, b"\r\nAccept-Encoding: gzip\r\nConnection: close\r\n")
+    if sendCookie.len > 0 {
+        rp = text.Put(req[..], rp, b"\r\nCookie: ")
+        rp = text.Put(req[..], rp, sendCookie)
+    }
+    if sendAuth.len > 0 {
+        rp = text.Put(req[..], rp, b"\r\nAuthorization: ")
+        rp = text.Put(req[..], rp, sendAuth)
+    }
+    rp = text.Put(req[..], rp, if keepAlive && !post && !preflight && !ReviewedRequest(kind) {
+        b"\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n"
+    } else {
+        b"\r\nAccept-Encoding: gzip\r\nConnection: close\r\n"
+    })
     rp = text.Put(req[..], rp, b"\r\n")
     if post {
         return text.Put(req, rp, form[offset + 1..])

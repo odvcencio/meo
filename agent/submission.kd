@@ -251,11 +251,11 @@ func ReviewRedirect(t: &mut Trial, policy: &protocol.PolicyEnvelope, code: u16, 
     if !ReviewDestination(&mut target, policy, previous, next) || !text.Equal(next, target.url[..target.urlLen]) {
         return false
     }
-    if code == 301 || code == 302 || code == 303 {
+    if protocol.RedirectStripsBody(code) {
         t.redirectedPost = t.redirectedPost || t.post.size != 0
         t.post = Submission.{  }
     } else if t.post.size > 0 {
-        if text.FindByte(next, 35).is_some() || (t.post.siteMask != 0 && target.crossOrigin) {
+        if text.FindByte(next, 35).is_some() || !protocol.RedirectSiteFieldsAllowed(code, target.crossOrigin, t.post.siteMask != 0) {
             return false
         }
         t.redirectedPost = true

@@ -5,6 +5,7 @@ import (
     meo.compositor
     meo.protocol
     std.cell
+    std.hex
     std.json
     std.text
 )
@@ -66,6 +67,10 @@ func toolLabel(kind: u8) -> str {
         agent.ACT_FORK_TRIAL => "Fork trial",
         agent.ACT_GET_RECEIPT => "Read receipts",
         agent.ACT_GET_TRACE => "Read trace",
+        agent.ACT_GET_CANVAS => "Read canvas scene",
+        agent.ACT_MINT_LEASE => "Mint lease",
+        agent.ACT_LIST_LEASES => "List leases",
+        agent.ACT_REVOKE_LEASE => "Revoke lease",
         _ => "Unknown request",
     }
 }
@@ -127,6 +132,30 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
         compositor.Record(&mut desk, "MCP", "Tab changed", act.if_tab.val, false)
         return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"active tab changed\"}", out)
     }
+    // Enforce scoped multi-agent lease attenuation before budget or cell access.
+    let leaseSlot = activeLeaseSlot
+    if leaseSlot >= 0i32 && (leaseSlot as usize) < agent.MAX_LEASES {
+        let lease = &leaseTable.leases[leaseSlot as usize]
+        if (act.kind == agent.ACT_MINT_LEASE || act.kind == agent.ACT_LIST_LEASES || act.kind == agent.ACT_REVOKE_LEASE) && !protocol.LeaseCanManageLeases(true) {
+            compositor.Record(&mut desk, "MCP", "Lease denied", desk.tabs[desk.active].id, false)
+            return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"lease cannot manage leases\"}", out)
+        }
+        if !protocol.LeaseAllowsTab(true, lease.tab_id, desk.tabs[desk.active].id) || act.kind == agent.ACT_NEW_TAB || act.kind == agent.ACT_SWITCH_TAB || act.kind == agent.ACT_CLOSE_TAB || (act.if_tab.is_some() && !protocol.LeaseAllowsTab(true, lease.tab_id, act.if_tab.val)) {
+            compositor.Record(&mut desk, "MCP", "Lease denied", desk.tabs[desk.active].id, false)
+            return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"lease pinned to another tab\"}", out)
+        }
+        let allowMutForKind = if act.kind == agent.ACT_EVAL_SCRIPT || act.kind == agent.ACT_MODULE {
+            policy.allow_script
+        } else {
+            policy.allow_mutate
+        }
+        if isMutatingAction(act.kind) && !protocol.LeaseAllowsMutate(true, lease.read_only, allowMutForKind) {
+            if lease.read_only || (act.kind != agent.ACT_VIEWPORT && act.kind != agent.ACT_SCROLL) {
+                compositor.Record(&mut desk, "MCP", "Lease denied", desk.tabs[desk.active].id, false)
+                return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"lease is read-only\"}", out)
+            }
+        }
+    }
     if !isBudgetExempt(act.kind) {
         let mutating = isMutatingAction(act.kind)
         if !protocol.ActionBudgetAllows(actionsUsed, policy.max_actions) {
@@ -136,6 +165,21 @@ func handleTool(req: &agent.Request, policy: &protocol.PolicyEnvelope, origin: &
         if !protocol.MutationBudgetAllows(mutationsUsed, policy.max_mutations, mutating) {
             compositor.Record(&mut desk, "MCP", "Budget exhausted", desk.tabs[desk.active].id, false)
             return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"mutation budget exhausted\"}", out)
+        }
+        if leaseSlot >= 0i32 && (leaseSlot as usize) < agent.MAX_LEASES {
+            let ls = leaseSlot as usize
+            if !protocol.ActionBudgetAllows(leaseTable.leases[ls].actions_used, leaseTable.leases[ls].max_actions) {
+                compositor.Record(&mut desk, "MCP", "Lease budget exhausted", desk.tabs[desk.active].id, false)
+                return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"action budget exhausted\"}", out)
+            }
+            if !protocol.MutationBudgetAllows(leaseTable.leases[ls].mutations_used, leaseTable.leases[ls].max_mutations, mutating) {
+                compositor.Record(&mut desk, "MCP", "Lease budget exhausted", desk.tabs[desk.active].id, false)
+                return agent.RpcResult(req, b"{\"ok\":false,\"error\":\"mutation budget exhausted\"}", out)
+            }
+            leaseTable.leases[ls].actions_used += 1u32
+            if mutating {
+                leaseTable.leases[ls].mutations_used += 1u32
+            }
         }
         actionsUsed += 1u32
         if mutating {
@@ -211,6 +255,49 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_GET_TRACE {
         return agent.FormatTraceJson(&traceLog, resp_out)
     }
+    if act.kind == agent.ACT_MINT_LEASE {
+        var rawRand: [32]u8
+        if os.random(rawRand[..]).err != 0 {
+            return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"rng unavailable\"}")
+        }
+        var tokHex: [64]u8
+        if hex.Encode(rawRand[..], tokHex[..]).err != 0 {
+            return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"token encode failed\"}")
+        }
+        let maxMut = protocol.GetU32Le(act.arg_buf[..], 0)
+        let lbl = if act.arg_len > 4 {
+            act.arg_buf[4..act.arg_len]
+        } else {
+            b""
+        }
+        let lid = agent.RegisterLease(&mut leaseTable, tokHex[..], act.ref_id, act.advance, act.number, maxMut, lbl)
+        if lid == 0u32 {
+            return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"lease table full\"}")
+        }
+        var p = text.Put(resp_out, 0, b"{\"ok\":true,\"id\":")
+        p = protocol.appendU32Ascii(resp_out, p, lid)
+        p = text.Put(resp_out, p, b",\"token\":\"")
+        p = text.Put(resp_out, p, tokHex[..])
+        p = text.Put(resp_out, p, b"\",\"tab_id\":")
+        p = protocol.appendU32Ascii(resp_out, p, act.ref_id)
+        p = text.Put(resp_out, p, if act.advance {
+            b",\"read_only\":true}"
+        } else {
+            b",\"read_only\":false}"
+        })
+        return p
+    }
+    if act.kind == agent.ACT_LIST_LEASES {
+        return agent.FormatLeasesJson(&leaseTable, resp_out)
+    }
+    if act.kind == agent.ACT_REVOKE_LEASE {
+        if agent.RevokeLease(&mut leaseTable, act.number) {
+            var p = text.Put(resp_out, 0, b"{\"ok\":true,\"revoked\":true,\"id\":")
+            p = protocol.appendU32Ascii(resp_out, p, act.number)
+            return text.Put(resp_out, p, b"}")
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"unknown lease id\"}")
+    }
     if act.kind == agent.ACT_GET_NET_LOG {
         let filter: ?u32 = if act.advance {
             none
@@ -240,7 +327,7 @@ func executeTool(act: &agent.ToolAction, policy: &protocol.PolicyEnvelope, origi
     if act.kind == agent.ACT_LIST_TABS {
         return listTabs(resp_out)
     }
-    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_FORM || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT || act.kind == agent.ACT_EXTRACT_TABLES || act.kind == agent.ACT_PAGE_TOOLS || act.kind == agent.ACT_GET_CONSOLE || act.kind == agent.ACT_GET_METADATA {
+    if act.kind == agent.ACT_FIND || act.kind == agent.ACT_FORM || act.kind == agent.ACT_OPTIONS || act.kind == agent.ACT_GET_A11Y || act.kind == agent.ACT_GET_TEXT || act.kind == agent.ACT_EXTRACT_TABLES || act.kind == agent.ACT_PAGE_TOOLS || act.kind == agent.ACT_GET_CONSOLE || act.kind == agent.ACT_GET_METADATA || act.kind == agent.ACT_GET_CANVAS {
         if act.trial == 0 {
             return inspectContent(act, origin, resp_out, scratch[..])
         }
@@ -278,6 +365,13 @@ func inspectContent(act: &agent.ToolAction, origin: &mut cell.CellHandle, mut re
             return text.Put(resp_out, 0, r.val)
         }
         return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"metadata unavailable\"}")
+    }
+    if act.kind == agent.ACT_GET_CANVAS {
+        let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 8u8, b"", scratch[..])
+        if r.is_some() && r.val.len <= resp_out.len && validResult(r.val) {
+            return text.Put(resp_out, 0, r.val)
+        }
+        return text.Put(resp_out, 0, b"{\"ok\":false,\"error\":\"canvas scene unavailable\"}")
     }
     if act.kind == agent.ACT_PAGE_TOOLS {
         let r = ipcCall(origin, protocol.OP_QUERY_A11Y, 6u8, b"", scratch[..])

@@ -263,3 +263,83 @@ func ParseTraceJson(raw: []u8, log: &mut TraceLog) -> bool {
     log.count = seen
     return true
 }
+
+func isZeroHash32(h: []u8) -> bool {
+    for i in 0..32 {
+        if h[i] != 0u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func DiffTracesJson(a: &TraceLog, b: &TraceLog, identicalOut: &mut bool, mut out: []mut u8) -> usize {
+    let minLen = if a.count < b.count {
+        a.count
+    } else {
+        b.count
+    }
+    var matched: usize
+    var reason: []u8 = b"none"
+    var divSeq: u32
+    var identical = true
+    for i in 0..minLen {
+        let sa = &a.steps[i]
+        let sb = &b.steps[i]
+        if !text.Equal(sa.tool[0..sa.tool_len], sb.tool[0..sb.tool_len]) {
+            identical = false
+            reason = b"tool"
+            divSeq = (i + 1) as u32
+            break
+        }
+        if sa.ok != sb.ok {
+            identical = false
+            reason = b"status"
+            divSeq = (i + 1) as u32
+            break
+        }
+        if !text.Equal(sa.url[0..sa.url_len], sb.url[0..sb.url_len]) {
+            identical = false
+            reason = b"url"
+            divSeq = (i + 1) as u32
+            break
+        }
+        if !isZeroHash32(sa.page_sha256[..]) && !isZeroHash32(sb.page_sha256[..]) {
+            var sameH = true
+            for k in 0..32 {
+                if sa.page_sha256[k] != sb.page_sha256[k] {
+                    sameH = false
+                    break
+                }
+            }
+            if !sameH {
+                identical = false
+                reason = b"page_sha256"
+                divSeq = (i + 1) as u32
+                break
+            }
+        }
+        matched += 1
+    }
+    if identical && a.count != b.count {
+        identical = false
+        reason = b"step_count"
+        divSeq = (minLen + 1) as u32
+    }
+    *identicalOut = identical
+    var p = text.Put(out, 0, if identical {
+        b"{\"ok\":true,\"identical\":true,\"steps_a\":"
+    } else {
+        b"{\"ok\":true,\"identical\":false,\"steps_a\":"
+    })
+    p = protocol.appendU32Ascii(out, p, a.count as u32)
+    p = text.Put(out, p, b",\"steps_b\":")
+    p = protocol.appendU32Ascii(out, p, b.count as u32)
+    p = text.Put(out, p, b",\"matched_prefix\":")
+    p = protocol.appendU32Ascii(out, p, matched as u32)
+    p = text.Put(out, p, b",\"reason\":\"")
+    p = text.Put(out, p, reason)
+    p = text.Put(out, p, b"\",\"first_divergence_seq\":")
+    p = protocol.appendU32Ascii(out, p, divSeq)
+    return text.Put(out, p, b"}")
+}

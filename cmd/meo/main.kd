@@ -46,6 +46,8 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
     var verifyReceiptPath: str = ""
     var pubkeyPinHex: str = ""
     var replayTracePath: str = ""
+    var diffTraceA: str = ""
+    var diffTraceBPath: str = ""
     var dumpA11y = false
     var dumpMd = false
     var textMode = false
@@ -76,6 +78,7 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("  --pubkey-sha256 HEX       Require matching ML-DSA-65 public key SHA-256 on --verify-receipt")
             println("  --trace-out FILE          Persist sanitized deterministic session trace JSON")
             println("  --replay-trace FILE       Replay a recorded trace JSON under the active policy")
+            println("  --diff-traces A B         Offline-compare two recorded trace JSON files (exit 0=identical, 1=diverged)")
             println("  --max-actions N           Limit total MCP tool actions (0 = unlimited)")
             println("  --max-mutations N         Limit mutating MCP tool actions (0 = unlimited)")
             println("  --vault                   Enable blind cookie capture & injection via meo-vault")
@@ -175,6 +178,10 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
         } else if a == "--replay-trace" && i + 1 < os.argc() {
             i += 1
             replayTracePath = os.argv(i)
+        } else if a == "--diff-traces" && i + 2 < os.argc() {
+            diffTraceA = os.argv(i + 1)
+            diffTraceBPath = os.argv(i + 2)
+            i += 2
         } else if a == "--max-actions" && i + 1 < os.argc() {
             i += 1
             let v = parseU32Arg(os.argv(i))
@@ -309,6 +316,30 @@ func browser() -> i32 uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /w
             println("MEO_RECEIPT_OK count={} head={} signed=false", info.count, hx[..].as_str())
         }
         return 0
+    }
+    if diffTraceA.len > 0 {
+        let ra = files.ReadFileAll(diffTraceA, traceJsonBuf[..])
+        if ra.err != 0 || ra.val == 0 || !agent.ParseTraceJson(traceJsonBuf[0..ra.val], &mut replayLoadedTrace) {
+            eprintln("MEO_TRACE_DIFF_INVALID file={}", diffTraceA)
+            return 2
+        }
+        let rb = files.ReadFileAll(diffTraceBPath, traceJsonBuf[..])
+        if rb.err != 0 || rb.val == 0 || !agent.ParseTraceJson(traceJsonBuf[0..rb.val], &mut diffTraceB) {
+            eprintln("MEO_TRACE_DIFF_INVALID file={}", diffTraceBPath)
+            return 2
+        }
+        var identical = false
+        let dn = agent.DiffTracesJson(&replayLoadedTrace, &diffTraceB, &mut identical, rpcOutput[..])
+        if identical {
+            println("MEO_TRACE_DIFF identical=true")
+        } else {
+            println("MEO_TRACE_DIFF identical=false")
+        }
+        println("{}", rpcOutput[0..dn].as_str())
+        if identical {
+            return 0
+        }
+        return 1
     }
     if desk.review.enabled {
         // Flag order never grants the agent an alternative live input path.

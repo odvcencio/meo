@@ -1,0 +1,130 @@
+// meo.agent — multi-agent scoped capability leases.
+// Stores only SHA-256 digests of lease tokens; never outputs tokens or hashes.
+pkg meo.agent
+
+import (
+    meo.protocol
+    std.crypto
+    std.text
+)
+
+const MAX_LEASES: usize = 4
+
+struct AgentLease {
+    active: bool,
+    id: u32,
+    token_sha256: [32]u8,
+    tab_id: u32,
+    read_only: bool,
+    max_actions: u32,
+    max_mutations: u32,
+    actions_used: u32,
+    mutations_used: u32,
+    label: [32]u8,
+    label_len: usize,
+}
+
+struct LeaseTable {
+    leases: [4]AgentLease,
+    next_id: u32,
+}
+
+func RegisterLease(table: &mut LeaseTable, rawToken: []u8, tab_id: u32, read_only: bool, max_actions: u32, max_mutations: u32, label: []u8) -> u32 {
+    if rawToken.len == 0 {
+        return 0u32
+    }
+    var slot: usize = MAX_LEASES
+    for i in 0..MAX_LEASES {
+        if !table.leases[i].active {
+            slot = i
+            break
+        }
+    }
+    if slot >= MAX_LEASES {
+        return 0u32
+    }
+    table.next_id += 1u32
+    var l: AgentLease
+    l.active = true
+    l.id = table.next_id
+    Sha256Bytes(rawToken, &mut l.token_sha256)
+    l.tab_id = tab_id
+    l.read_only = read_only
+    l.max_actions = max_actions
+    l.max_mutations = max_mutations
+    let lCap = if label.len < l.label.len {
+        label.len
+    } else {
+        l.label.len
+    }
+    l.label_len = text.Put(l.label[..], 0, label[..lCap])
+    table.leases[slot] = l
+    return l.id
+}
+
+func AuthenticateLease(table: &LeaseTable, rawToken: []u8) -> i32 {
+    if rawToken.len == 0 {
+        return -1i32
+    }
+    var digest: [32]u8
+    Sha256Bytes(rawToken, &mut digest)
+    var found: i32 = -1i32
+    for i in 0..MAX_LEASES {
+        if table.leases[i].active && crypto.ConstTimeEq(table.leases[i].token_sha256[..], digest[..]) {
+            found = i as i32
+        }
+    }
+    return found
+}
+
+func RevokeLease(table: &mut LeaseTable, id: u32) -> bool {
+    if id == 0u32 {
+        return false
+    }
+    for i in 0..MAX_LEASES {
+        if table.leases[i].active && table.leases[i].id == id {
+            table.leases[i].active = false
+            for k in 0..32 {
+                table.leases[i].token_sha256[k] = 0u8
+            }
+            return true
+        }
+    }
+    return false
+}
+
+func FormatLeasesJson(table: &LeaseTable, mut out: []mut u8) -> usize {
+    var p = text.Put(out, 0, b"{\"ok\":true,\"leases\":[")
+    var emitted: usize
+    for i in 0..MAX_LEASES {
+        let l = &table.leases[i]
+        if !l.active || p + 256 > out.len {
+            continue
+        }
+        if emitted > 0 {
+            p = text.Put(out, p, b",")
+        }
+        p = text.Put(out, p, b"{\"id\":")
+        p = protocol.appendU32Ascii(out, p, l.id)
+        p = text.Put(out, p, b",\"tab_id\":")
+        p = protocol.appendU32Ascii(out, p, l.tab_id)
+        p = text.Put(out, p, if l.read_only {
+            b",\"read_only\":true"
+        } else {
+            b",\"read_only\":false"
+        })
+        p = text.Put(out, p, b",\"max_actions\":")
+        p = protocol.appendU32Ascii(out, p, l.max_actions)
+        p = text.Put(out, p, b",\"max_mutations\":")
+        p = protocol.appendU32Ascii(out, p, l.max_mutations)
+        p = text.Put(out, p, b",\"actions_used\":")
+        p = protocol.appendU32Ascii(out, p, l.actions_used)
+        p = text.Put(out, p, b",\"mutations_used\":")
+        p = protocol.appendU32Ascii(out, p, l.mutations_used)
+        p = text.Put(out, p, b",\"label\":\"")
+        p = protocol.AppendJsonEscaped(out, p, l.label[0..l.label_len])
+        p = text.Put(out, p, b"\"}")
+        emitted += 1
+    }
+    return text.Put(out, p, b"]}")
+}

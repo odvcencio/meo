@@ -113,6 +113,74 @@ func writeAllFd(fd: i32, data: []u8) -> bool uses /net:rw {
     return true
 }
 
+func asciiLo(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    return b
+}
+
+func eqHdrCI(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if asciiLo(a[i]) != asciiLo(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func findHeaderValue(head: []u8, name: []u8) -> []u8 {
+    var pos: usize
+    while pos < head.len {
+        var lineEnd = pos
+        while lineEnd < head.len && head[lineEnd] != 10u8 {
+            lineEnd += 1
+        }
+        var line = head[pos..lineEnd]
+        if line.len > 0 && line[line.len - 1] == 13u8 {
+            line = line[0..line.len - 1]
+        }
+        var colon: usize = line.len
+        for i in 0..line.len {
+            if line[i] == 58u8 {
+                colon = i
+                break
+            }
+        }
+        if colon < line.len && eqHdrCI(line[0..colon], name) {
+            var vStart = colon + 1
+            while vStart < line.len && (line[vStart] == 32u8 || line[vStart] == 9u8) {
+                vStart += 1
+            }
+            var vEnd = line.len
+            while vEnd > vStart && (line[vEnd - 1] == 32u8 || line[vEnd - 1] == 9u8) {
+                vEnd -= 1
+            }
+            return line[vStart..vEnd]
+        }
+        pos = lineEnd + 1
+    }
+    return b""
+}
+
+func extractLeaseToken(head: []u8, hasLease: &mut bool) -> []u8 {
+    *hasLease = false
+    let direct = findHeaderValue(head, b"X-Meo-Lease")
+    if direct.len > 0 {
+        *hasLease = true
+        return direct
+    }
+    let auth = findHeaderValue(head, b"Authorization")
+    if auth.len >= 7 && eqHdrCI(auth[0..7], b"Bearer ") {
+        *hasLease = true
+        return auth[7..auth.len]
+    }
+    return b""
+}
+
 func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &protocol.PolicyEnvelope, origin: &mut cell.CellHandle, broker: &mut cell.CellHandle, url: &mut [2048]u8, urlLen: &mut usize, shm: &cell.ShmRegion, hasShm: bool, fb: &mut compositor.Framebuffer, mut scratch: []mut u8) -> bool uses /factotum:ctl, /rand:ro, /gpu:rw, /fs:rw, /net:rw, /proc:exec, /window:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var mcpListener: i32 = -1
     var mcpClients: [4]Client
@@ -296,19 +364,45 @@ func serve(windowMode: bool, smoke: usize, mcpAddr: str, p9Addr: str, policy: &p
                     } else if msg.method != http.METHOD_POST {
                         let _bad = http.WriteJSON(mc.fd, 405, b"{\"error\":\"POST required\"}")
                         disconnect(mc)
-                    } else if text.Equal(raw[msg.path..msg.end], b"/shutdown") {
-                        let _ok = http.WriteJSON(mc.fd, 200, b"{\"ok\":true,\"shutdown\":true}")
-                        disconnect(mc)
-                        shouldExit = true
-                        break
                     } else {
-                        let n = dispatch(raw[msg.body..msg.used], policy, origin, broker, url, urlLen, response, &mut dirty)
-                        if n > 0 {
-                            let _w = http.WriteJSON(mc.fd, 200, response[0..n])
+                        var hasLeaseHdr = false
+                        let leaseTok = extractLeaseToken(raw[0..msg.body], &mut hasLeaseHdr)
+                        if hasLeaseHdr {
+                            if text.Equal(raw[msg.path..msg.end], b"/shutdown") {
+                                let _deny = http.WriteJSON(mc.fd, 403, b"{\"ok\":false,\"error\":\"lease cannot shutdown browser\"}")
+                                disconnect(mc)
+                            } else {
+                                let slot = agent.AuthenticateLease(&leaseTable, leaseTok)
+                                if slot < 0i32 {
+                                    let _unauth = http.WriteJSON(mc.fd, 401, b"{\"ok\":false,\"error\":\"invalid or revoked lease\"}")
+                                    disconnect(mc)
+                                } else {
+                                    activeLeaseSlot = slot
+                                    let n = dispatch(raw[msg.body..msg.used], policy, origin, broker, url, urlLen, response, &mut dirty)
+                                    activeLeaseSlot = -1i32
+                                    if n > 0 {
+                                        let _w = http.WriteJSON(mc.fd, 200, response[0..n])
+                                    } else {
+                                        let _empty = http.WriteNoContent(mc.fd)
+                                    }
+                                    disconnect(mc)
+                                }
+                            }
+                        } else if text.Equal(raw[msg.path..msg.end], b"/shutdown") {
+                            let _ok = http.WriteJSON(mc.fd, 200, b"{\"ok\":true,\"shutdown\":true}")
+                            disconnect(mc)
+                            shouldExit = true
+                            break
                         } else {
-                            let _empty = http.WriteNoContent(mc.fd)
+                            activeLeaseSlot = -1i32
+                            let n = dispatch(raw[msg.body..msg.used], policy, origin, broker, url, urlLen, response, &mut dirty)
+                            if n > 0 {
+                                let _w = http.WriteJSON(mc.fd, 200, response[0..n])
+                            } else {
+                                let _empty = http.WriteNoContent(mc.fd)
+                            }
+                            disconnect(mc)
                         }
-                        disconnect(mc)
                     }
                 }
             }
@@ -448,6 +542,8 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
                     data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_TABLES, 0u8, b"", scratch) ?? b""
                 } else if fid == agent.Q_META {
                     data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_A11Y, 7u8, b"", scratch) ?? b""
+                } else if fid == agent.Q_CANVAS {
+                    data = ipcCall(&mut trialCells[idx], protocol.OP_QUERY_A11Y, 8u8, b"", scratch) ?? b""
                 } else if fid == agent.Q_STATUS {
                     let n = trialStatus(scratch)
                     data = scratch[0..n]
@@ -515,6 +611,8 @@ func pumpPlan9(client: &mut Client, sess: &mut agent.P9Session, origin: &mut cel
                 data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 6u8, b"", scratch) ?? b""
             } else if fid == agent.Q_META {
                 data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 7u8, b"", scratch) ?? b""
+            } else if fid == agent.Q_CANVAS {
+                data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 8u8, b"", scratch) ?? b""
             } else if fid == agent.Q_FORMS {
                 data = ipcCall(targetCell, protocol.OP_QUERY_A11Y, 2u8, b"\x00\x00\x00\x00\x04\x00\x00\x00form", scratch) ?? b""
             } else if fid == agent.Q_SHOT {

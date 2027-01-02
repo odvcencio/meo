@@ -497,3 +497,40 @@ test "trace log sanitizes URLs, redacts sensitive inputs, and round-trips strict
     let bad = b"{\"ok\":true,\"count\":1,\"steps\":[{\"seq\":1,\"ts\":1,\"tab\":0,\"tool\":\"type_text\",\"ref\":1,\"arg\":\"leak\",\"number\":0,\"redacted\":true,\"ok\":false,\"url\":\"\",\"page_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}"
     assert(!ParseTraceJson(bad, &mut parsed))
 }
+
+test "multi-agent leases authenticate constant-time, hide secrets, revoke, and trace diff identifies divergence" {
+    var tbl: LeaseTable
+    let id = RegisterLease(&mut tbl, b"tok-alpha-secret", 2u32, true, 5u32, 0u32, b"reader")
+    assert(id == 1u32)
+    assert(AuthenticateLease(&tbl, b"tok-alpha-secret") == 0i32)
+    assert(AuthenticateLease(&tbl, b"tok-wrong") == -1i32)
+    var out: [1024]u8
+    let ln = FormatLeasesJson(&tbl, out[..])
+    let ls = out[0..ln].as_str()
+    assert(str.contains(ls, "\"tab_id\":2") && str.contains(ls, "\"read_only\":true") && !str.contains(ls, "tok-alpha-secret"))
+    assert(RevokeLease(&mut tbl, id))
+    assert(AuthenticateLease(&tbl, b"tok-alpha-secret") == -1i32)
+    var p = protocol.DefaultPolicy()
+    var act: ToolAction
+    var msg: []u8 = b""
+    assert(ParseToolCall(&p, b"{\"name\":\"get_canvas_scene\",\"arguments\":{\"trial_id\":2}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_GET_CANVAS && act.trial == 2)
+    assert(ParseToolCall(&p, b"{\"name\":\"mint_lease\",\"arguments\":{\"tab_id\":0,\"read_only\":true,\"max_actions\":3,\"label\":\"obs\"}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_MINT_LEASE && act.advance && act.number == 3)
+    assert(ParseToolCall(&p, b"{\"name\":\"list_leases\"}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_LIST_LEASES)
+    assert(ParseToolCall(&p, b"{\"name\":\"revoke_lease\",\"arguments\":{\"id\":1}}", &mut act, &mut msg) == MCP_OK && act.kind == ACT_REVOKE_LEASE && act.number == 1)
+    assert(LookupQid(Q_TAB0, b"canvas") == Q_CANVAS)
+    // DiffTracesJson: identical vs page_sha256 divergence
+    var a: TraceLog
+    var b: TraceLog
+    var h1: [32]u8
+    var h2: [32]u8
+    h1[0] = 1u8
+    h2[0] = 2u8
+    RecordTraceStep(&mut a, 1u64, 0u32, b"click", 1u32, b"", 0i32, false, true, b"http://a.test/", h1[..])
+    RecordTraceStep(&mut b, 2u64, 0u32, b"click", 1u32, b"", 0i32, false, true, b"http://a.test/", h1[..])
+    var ident = false
+    let dn1 = DiffTracesJson(&a, &b, &mut ident, out[..])
+    assert(ident && str.contains(out[0..dn1].as_str(), "\"identical\":true"))
+    b.steps[0].page_sha256[0] = h2[0]
+    let dn2 = DiffTracesJson(&a, &b, &mut ident, out[..])
+    assert(!ident && str.contains(out[0..dn2].as_str(), "\"reason\":\"page_sha256\""))
+}

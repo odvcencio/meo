@@ -67,6 +67,10 @@ const (
     ACT_GET_RECEIPT: u8 = 37
     ACT_GET_METADATA: u8 = 38
     ACT_GET_TRACE: u8 = 39
+    ACT_GET_CANVAS: u8 = 40
+    ACT_MINT_LEASE: u8 = 41
+    ACT_LIST_LEASES: u8 = 42
+    ACT_REVOKE_LEASE: u8 = 43
 )
 
 func selectionMode(args: []u8, byValue: bool) -> ?u8 {
@@ -190,7 +194,7 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     let name = nameBuf[0..nameOpt.val].as_str()
     if json.FindFieldValue(args, b"trial_id").is_some() {
         let id = readNumber(args, b"trial_id")
-        let eligible = name == "try_actions" || name == "find_elements" || name == "get_form" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text" || name == "get_screenshot" || name == "extract_tables" || name == "compare_tabs" || name == "list_page_tools" || name == "get_console" || name == "wait_for" || name == "get_metadata"
+        let eligible = name == "try_actions" || name == "find_elements" || name == "get_form" || name == "list_options" || name == "get_a11y_tree" || name == "get_page_text" || name == "get_screenshot" || name == "extract_tables" || name == "compare_tabs" || name == "list_page_tools" || name == "get_console" || name == "wait_for" || name == "get_metadata" || name == "get_canvas_scene"
         if !eligible || id.is_none() || id.val == 0 {
             *err_out = b"expected a positive trial_id on a trial or inspection tool"
             return MCP_ERR_BAD_REQ
@@ -235,6 +239,45 @@ func ParseToolCall(policy: &protocol.PolicyEnvelope, json_body: []u8, act: &mut 
     }
     if name == "get_metadata" {
         act.kind = ACT_GET_METADATA
+        return MCP_OK
+    }
+    if name == "get_canvas_scene" {
+        act.kind = ACT_GET_CANVAS
+        return MCP_OK
+    }
+    if name == "list_leases" {
+        act.kind = ACT_LIST_LEASES
+        return MCP_OK
+    }
+    if name == "revoke_lease" {
+        let id = readNumber(args, b"id")
+        if id.is_none() || id.val == 0 {
+            *err_out = b"expected a positive lease id"
+            return MCP_ERR_BAD_REQ
+        }
+        act.number = id.val
+        act.kind = ACT_REVOKE_LEASE
+        return MCP_OK
+    }
+    if name == "mint_lease" {
+        let tabId = readNumber(args, b"tab_id")
+        if tabId.is_none() {
+            *err_out = b"expected tab_id"
+            return MCP_ERR_BAD_REQ
+        }
+        let maxAct = readNumber(args, b"max_actions") ?? 0u32
+        let maxMut = readNumber(args, b"max_mutations") ?? 0u32
+        let roField = json.Field(args, b"read_only")
+        if roField.err == 0 && args[roField.val.start..roField.val.end].as_str() == "true" {
+            act.advance = true
+        }
+        var lbl: [32]u8
+        let lblLen = jsonFindStrField(args, b"label", lbl[..]) ?? 0usize
+        act.ref_id = tabId.val
+        act.number = maxAct
+        protocol.PutU32Le(act.arg_buf[..], 0, maxMut)
+        act.arg_len = text.Put(act.arg_buf[..], 4, lbl[0..lblLen])
+        act.kind = ACT_MINT_LEASE
         return MCP_OK
     }
     if name == "get_net_log" {
@@ -620,6 +663,10 @@ func ToolsListJson() -> []u8 {
   {"name":"wait_for","description":"Wait up to timeout_ms (max 5000) for page text, a matching element, or a review_status change.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"text":{"type":"string"},"role":{"type":"string"},"name":{"type":"string"},"review_status":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0,"maximum":5000}}}},
   {"name":"list_page_tools","description":"Discover declarative data-meo-tool / meta[name=meo-tool] actions declared by the page. Purely read-only; execution still uses standard gated tools.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"get_metadata","description":"Extract sanitized document title, lang, canonical link, Open Graph / Twitter / description meta tags, and validated JSON-LD blocks.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
+  {"name":"get_canvas_scene","description":"Extract bounded semantic 2D <canvas> scene graphs (primitive counts, palette hex colors, shapes, and sanitized text labels).","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
+  {"name":"mint_lease","description":"Mint a scoped capability lease token pinned to a tab with optional read-only and budget attenuation (root controller only).","inputSchema":{"type":"object","properties":{"tab_id":{"type":"integer","minimum":0,"maximum":999999999},"read_only":{"type":"boolean"},"max_actions":{"type":"integer","minimum":0},"max_mutations":{"type":"integer","minimum":0},"label":{"type":"string"}},"required":["tab_id"]}},
+  {"name":"list_leases","description":"List active scoped agent leases without exposing tokens or hashes (root controller only).","inputSchema":{"type":"object","properties":{}}},
+  {"name":"revoke_lease","description":"Revoke an active scoped agent lease by ID (root controller only).","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1}},"required":["id"]}},
   {"name":"compare_tabs","description":"Compare the readable text of another tab or trial (before) with the active tab or trial (after). Returns bounded, untrusted excerpts and UTF-8 byte offsets.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999},"trial_id":{"type":"integer","minimum":1,"maximum":999999999},"other_trial_id":{"type":"integer","minimum":1,"maximum":999999999}}}},
   {"name":"switch_tab","description":"Select a tab and keep its document state.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},
   {"name":"close_tab","description":"Close a tab by ID. The last tab stays open.","inputSchema":{"type":"object","properties":{"if_tab":{"type":"integer","minimum":0,"maximum":999999999,"description":"Require this tab to be active."},"id":{"type":"integer","minimum":0,"maximum":999999999}},"required":["id"]}},

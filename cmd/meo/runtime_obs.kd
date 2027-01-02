@@ -30,6 +30,12 @@ var tracePath: str
 
 var traceJsonBuf: [131072]u8
 
+var diffTraceB: agent.TraceLog
+
+var leaseTable: agent.LeaseTable
+
+var activeLeaseSlot: i32 = -1i32
+
 var actionsUsed: u32
 
 var mutationsUsed: u32

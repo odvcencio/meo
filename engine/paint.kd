@@ -238,46 +238,66 @@ func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0:
     }
     if nd.kind == NODE_ELEM {
         let tag = NodeTag(doc, idx)
-        if nd.hasShadow && nd.lw > 0i32 && nd.lh > 0i32 {
-            emitShadow(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.shadowX as i32, nd.shadowY as i32, nd.shadowBlur as i32, nd.shadowColor, parentBg, effAlpha)
-        }
-        if nd.has_bg && nd.lw > 0i32 && nd.lh > 0i32 {
-            if nd.hasGrad {
-                emitGradientRect(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.bg, nd.gradEnd, nd.gradHorizontal, effAlpha, parentBg)
-            } else if nd.borderRadius > 0u8 {
-                emitRoundedRectBox(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.borderRadius as i32, localBg)
-            } else {
-                emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, localBg)
+        if !nd.visibilityHidden {
+            if nd.hasShadow && nd.lw > 0i32 && nd.lh > 0i32 {
+                emitShadow(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.shadowX as i32, nd.shadowY as i32, nd.shadowBlur as i32, nd.shadowColor, parentBg, effAlpha)
             }
-        }
-        if (nd.has_border || nd.focused) && nd.lw > 0i32 && nd.lh > 0i32 {
-            let rawBc = if nd.focused {
-                0x0038bdf8u32
-            } else {
-                nd.border_color
+            if nd.has_bg && nd.lw > 0i32 && nd.lh > 0i32 {
+                if nd.hasGrad {
+                    emitGradientRect(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.bg, nd.gradEnd, nd.gradHorizontal, effAlpha, parentBg)
+                } else if nd.borderRadius > 0u8 {
+                    emitRoundedRectBox(ps, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, nd.borderRadius as i32, localBg)
+                } else {
+                    emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, localBg)
+                }
             }
-            emitClippedRectBox(ps, protocol.CMD_STROKE_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, blendColor(rawBc, localBg, effAlpha))
-        }
-        if nd.codeEditor {
-            paintCode(doc, idx, vw, vh, ps)
-            return
+            if (nd.has_border || nd.focused) && nd.lw > 0i32 && nd.lh > 0i32 {
+                let rawBc = if nd.focused {
+                    0x0038bdf8u32
+                } else {
+                    nd.border_color
+                }
+                let bc = blendColor(rawBc, localBg, effAlpha)
+                if !nd.focused && nd.borderEdges != 0u8 && nd.borderEdges != 15u8 {
+                    if (nd.borderEdges & 1u8) != 0u8 {
+                        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, 1i32, bc)
+                    }
+                    if (nd.borderEdges & 2u8) != 0u8 {
+                        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, nd.lx + nd.lw - 1i32, nd.ly, 1i32, nd.lh, bc)
+                    }
+                    if (nd.borderEdges & 4u8) != 0u8 {
+                        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly + nd.lh - 1i32, nd.lw, 1i32, bc)
+                    }
+                    if (nd.borderEdges & 8u8) != 0u8 {
+                        emitClippedRectBox(ps, protocol.CMD_FILL_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, 1i32, nd.lh, bc)
+                    }
+                } else {
+                    emitClippedRectBox(ps, protocol.CMD_STROKE_RECT, cx0, cy0, cx1, cy1, nd.lx, nd.ly, nd.lw, nd.lh, bc)
+                }
+            }
+            if nd.codeEditor {
+                paintCode(doc, idx, vw, vh, ps)
+                return
+            }
         }
         let image = text.Equal(tag, b"img")
         let inView = nd.lx < cx1 && nd.lx + nd.lw > cx0 && nd.ly < cy1 && nd.ly + nd.lh > cy0
         let backdrop = nd.imageKey > 0 && nd.imageKey == nd.backgroundKey && nd.lw > 0 && nd.lw <= 1024 && nd.lh > 0 && nd.lh <= 1024
         if inView && (image || backdrop) {
-            let size = ((nd.samples & 65535u32) * (nd.samples >> 16u32) * 4) as usize
-            let off = ps.pool_len
-            let area = (nd.lw * nd.lh) as usize
-            if size > 0 && off + size <= ps.pool.len && area <= protocol.IMAGE_AREA - ps.imageArea && size / 4 <= protocol.IMAGE_PIXELS - ps.imagePixels {
-                ps.imagePixels += size / 4
-                ps.imageArea += area
-                ps.pool_len = text.Put(ps.pool[..], off, doc.rgba[nd.imageOffset..nd.imageOffset + size])
-                emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_IMAGE_RECT, x: nd.lx, y: nd.ly, w: nd.lw, h: nd.lh, color: nd.samples, text_off: off as u32, text_len: size as u32 })
-            } else if image {
-                let fallback = GetAttr(doc, idx, b"alt")
-                if fallback.is_some() {
-                    emitText(ps, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, 1u8, false, false, nd.fg, fallback.val)
+            if !nd.visibilityHidden {
+                let size = ((nd.samples & 65535u32) * (nd.samples >> 16u32) * 4) as usize
+                let off = ps.pool_len
+                let area = (nd.lw * nd.lh) as usize
+                if size > 0 && off + size <= ps.pool.len && area <= protocol.IMAGE_AREA - ps.imageArea && size / 4 <= protocol.IMAGE_PIXELS - ps.imagePixels {
+                    ps.imagePixels += size / 4
+                    ps.imageArea += area
+                    ps.pool_len = text.Put(ps.pool[..], off, doc.rgba[nd.imageOffset..nd.imageOffset + size])
+                    emitCmd(ps, protocol.DrawCmd.{ kind: protocol.CMD_IMAGE_RECT, x: nd.lx, y: nd.ly, w: nd.lw, h: nd.lh, color: nd.samples, text_off: off as u32, text_len: size as u32 })
+                } else if image {
+                    let fallback = GetAttr(doc, idx, b"alt")
+                    if fallback.is_some() {
+                        emitText(ps, vw, vh, nd.lx, nd.ly, nd.lw, nd.lh, 1u8, false, false, nd.fg, fallback.val)
+                    }
                 }
             }
             if image {
@@ -285,31 +305,37 @@ func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0:
             }
         }
         if nd.disclosure {
-            for line in 0..4 {
-                let d = line as i32
-                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx + 4 + d, nd.ly + nd.lh / 2 - 2 + d, 8 - d * 2, 1, nd.fg)
+            if !nd.visibilityHidden {
+                for line in 0..4 {
+                    let d = line as i32
+                    emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx + 4 + d, nd.ly + nd.lh / 2 - 2 + d, 8 - d * 2, 1, nd.fg)
+                }
             }
             return
         }
         if text.Equal(tag, b"svg") {
-            paintSvg(doc, idx, vw, vh, ps)
+            if !nd.visibilityHidden {
+                paintSvg(doc, idx, vw, vh, ps)
+            }
             return
         }
         if selectControl(doc, idx) {
-            let label = optionLabel(doc, currentOption(doc, idx))
-            let width = nd.lw - nd.pad - nd.padRight - 14
-            if width > 0 {
-                emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.padTop, width, nd.lh, 1u8, false, false, nd.fg, label[..protocol.Fit(label, width, 1u8, false)])
-                for line in 0..4 {
-                    let d = line as i32
-                    emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx + nd.lw - 14 + d, nd.ly + nd.lh / 2 - 2 + d, 8 - d * 2, 1, nd.fg)
+            if !nd.visibilityHidden {
+                let label = optionLabel(doc, currentOption(doc, idx))
+                let width = nd.lw - nd.pad - nd.padRight - 14
+                if width > 0 {
+                    emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.padTop, width, nd.lh, 1u8, false, false, nd.fg, label[..protocol.Fit(label, width, 1u8, false)])
+                    for line in 0..4 {
+                        let d = line as i32
+                        emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, nd.lx + nd.lw - 14 + d, nd.ly + nd.lh / 2 - 2 + d, 8 - d * 2, 1, nd.fg)
+                    }
                 }
             }
             return
         }
         let toggle = toggleKind(doc, idx)
         if toggle != 0 {
-            if nd.checked && nd.lw >= 12 && nd.lh >= 12 {
+            if !nd.visibilityHidden && nd.checked && nd.lw >= 12 && nd.lh >= 12 {
                 let x = nd.lx + nd.lw / 2
                 let y = nd.ly + nd.lh / 2
                 if toggle == Radio {
@@ -329,36 +355,38 @@ func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0:
             return
         }
         if text.Equal(tag, b"input") {
-            let val = GetAttr(doc, idx, b"value")
-            let ph = GetAttr(doc, idx, b"placeholder")
-            let width = nd.lw - nd.pad - nd.padRight
-            if width < protocol.GlyphAdvance(1u8) {
-                return
-            }
-            var shown: []u8 = b""
-            var color = nd.fg
-            if val.is_some() && val.val.len > 0 {
-                shown = val.val
-                var start = shown.len
-                var used: i32
-                while start > 0 {
-                    let prev = protocol.ClusterStart(shown, start)
-                    used += protocol.Measure(shown[prev..start], 1u8, false)
-                    if used + 2i32 > width {
-                        break
-                    }
-                    start = prev
+            if !nd.visibilityHidden {
+                let val = GetAttr(doc, idx, b"value")
+                let ph = GetAttr(doc, idx, b"placeholder")
+                let width = nd.lw - nd.pad - nd.padRight
+                if width < protocol.GlyphAdvance(1u8) {
+                    return
                 }
-                shown = shown[start..shown.len]
-            } else if ph.is_some() && !nd.focused {
-                color = 0x0094a3b8u32
-                shown = ph.val[0..protocol.Fit(ph.val, width, 1u8, false)]
+                var shown: []u8 = b""
+                var color = nd.fg
+                if val.is_some() && val.val.len > 0 {
+                    shown = val.val
+                    var start = shown.len
+                    var used: i32
+                    while start > 0 {
+                        let prev = protocol.ClusterStart(shown, start)
+                        used += protocol.Measure(shown[prev..start], 1u8, false)
+                        if used + 2i32 > width {
+                            break
+                        }
+                        start = prev
+                    }
+                    shown = shown[start..shown.len]
+                } else if ph.is_some() && !nd.focused {
+                    color = 0x0094a3b8u32
+                    shown = ph.val[0..protocol.Fit(ph.val, width, 1u8, false)]
+                }
+                if nd.focused {
+                    let cursor = nd.lx + nd.pad + protocol.Measure(shown, 1u8, false)
+                    emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, cursor, nd.ly + nd.padTop + 2i32, 2i32, 18i32, nd.fg)
+                }
+                emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.padTop, width, nd.lh, 1u8, false, false, color, shown)
             }
-            if nd.focused {
-                let cursor = nd.lx + nd.pad + protocol.Measure(shown, 1u8, false)
-                emitClippedRect(ps, protocol.CMD_FILL_RECT, vw, vh, cursor, nd.ly + nd.padTop + 2i32, 2i32, 18i32, nd.fg)
-            }
-            emitText(ps, vw, vh, nd.lx + nd.pad, nd.ly + nd.padTop, width, nd.lh, 1u8, false, false, color, shown)
             return
         }
         var ccx0 = cx0
@@ -391,11 +419,15 @@ func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0:
     }
     if nd.kind == NODE_TEXT {
         let parentIdx = nd.parent
+        if parentIdx >= 0i32 && doc.nodes[parentIdx as usize].visibilityHidden {
+            return
+        }
         var fg = 0x00e2e8f0u32
         var sc: u8 = 1u8
         var bold = false
         var underline = false
         var preserve = false
+        var tt: u8
         if parentIdx >= 0i32 {
             fg = blendColor(doc.nodes[parentIdx as usize].fg, localBg, effAlpha)
             sc = if doc.nodes[parentIdx as usize].font_scale > 0u8 {
@@ -406,8 +438,33 @@ func paintWalkClipped(doc: &Document, idx: i32, vw: i32, vh: i32, cx0: i32, cy0:
             bold = doc.nodes[parentIdx as usize].bold
             underline = doc.nodes[parentIdx as usize].underline
             preserve = doc.nodes[parentIdx as usize].preserveLines
+            tt = doc.nodes[parentIdx as usize].textTransform
         }
-        let t = NodeText(doc, idx)
+        let rawText = NodeText(doc, idx)
+        var ttBuf: [1024]u8
+        var t = rawText
+        if tt != 0u8 && rawText.len <= ttBuf.len {
+            var newWord = true
+            for k in 0..rawText.len {
+                var c = rawText[k]
+                if tt == 1u8 && c >= 97u8 && c <= 122u8 {
+                    c -= 32u8
+                } else if tt == 2u8 && c >= 65u8 && c <= 90u8 {
+                    c += 32u8
+                } else if tt == 3u8 {
+                    if c == 32u8 || c == 9u8 || c == 10u8 {
+                        newWord = true
+                    } else if newWord {
+                        if c >= 97u8 && c <= 122u8 {
+                            c -= 32u8
+                        }
+                        newWord = false
+                    }
+                }
+                ttBuf[k] = c
+            }
+            t = ttBuf[0..rawText.len].as_str().bytes()
+        }
         var pos: usize
         var y = nd.ly
         while pos < t.len && y < cy1 {

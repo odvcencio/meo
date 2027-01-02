@@ -417,6 +417,11 @@ func jsGet(st: &mut ScriptState, doc: &mut Document, obj: Value, key: Value) -> 
             return readMember(vm, obj.n as usize, jsString(vm, name.bytes()))
         }
     }
+    if obj.kind == JCustomEvent {
+        if name == "type" || name == "detail" || name == "bubbles" || name == "cancelable" || name == "defaultPrevented" || name == "target" || name == "currentTarget" {
+            return readMember(vm, obj.n as usize, jsString(vm, name.bytes()))
+        }
+    }
     if obj.kind == JParams && name == "size" {
         return num((sequenceLength(vm, vm.objects[obj.n as usize].bound) / 2) as i32)
     }

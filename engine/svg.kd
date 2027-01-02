@@ -1,6 +1,9 @@
 pkg meo.engine
 
-import std.text
+import (
+    meo.protocol
+    std.text
+)
 
 // This tree is never attached to the page. It has no script state, no
 // resource loader and no event handlers. Only retained pixels cross over.
@@ -37,13 +40,232 @@ func vectorFill(doc: &mut Document, idx: i32, value: []u8) {
     }
 }
 
+func appendF64(mut out: []mut u8, at: usize, v: f64) -> usize {
+    var p = at
+    var x = v
+    if x < 0.0 {
+        if p >= out.len {
+            return p
+        }
+        out[p] = 45u8
+        p += 1
+        x = -x
+    }
+    let scaled = (x * 100.0 + 0.5) as u64
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    p = protocol.appendU32Ascii(out, p, whole as u32)
+    if frac > 0u64 && p + 3 <= out.len {
+        out[p] = 46u8
+        out[p + 1] = (48u64 + frac / 10u64) as u8
+        out[p + 2] = (48u64 + frac % 10u64) as u8
+        p += 3
+    }
+    return p
+}
+
+func appendSpaced(mut out: []mut u8, at: usize, s: []u8) -> usize {
+    var p = text.Put(out, at, s)
+    if p < out.len {
+        out[p] = 32u8
+        p += 1
+    }
+    return p
+}
+
+func attrF64(doc: &Document, idx: i32, name: []u8, fallback: f64) -> f64 {
+    let raw = GetAttr(doc, idx, name)
+    if raw.is_none() {
+        return fallback
+    }
+    var pos: usize
+    return coordinate(raw.val, &mut pos) ?? fallback
+}
+
+func buildBasicShapePath(doc: &Document, idx: i32, tag: []u8, mut out: []mut u8, forceNoFill: &mut bool) -> usize {
+    *forceNoFill = false
+    var p: usize
+    if text.Equal(tag, b"rect") {
+        let x = attrF64(doc, idx, b"x", 0.0)
+        let y = attrF64(doc, idx, b"y", 0.0)
+        let w = attrF64(doc, idx, b"width", 0.0)
+        let h = attrF64(doc, idx, b"height", 0.0)
+        if w <= 0.0 || h <= 0.0 {
+            return 0
+        }
+        var rx = attrF64(doc, idx, b"rx", 0.0)
+        var ry = attrF64(doc, idx, b"ry", rx)
+        if rx == 0.0 && ry > 0.0 {
+            rx = ry
+        }
+        if rx > w * 0.5 {
+            rx = w * 0.5
+        }
+        if ry > h * 0.5 {
+            ry = h * 0.5
+        }
+        if rx > 0.0 && ry > 0.0 {
+            p = appendSpaced(out, p, b"M")
+            p = appendF64(out, p, x + rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y)
+            p = appendSpaced(out, p, b" L")
+            p = appendF64(out, p, x + w - rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y)
+            p = appendSpaced(out, p, b" A")
+            p = appendF64(out, p, rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, ry)
+            p = appendSpaced(out, p, b" 0 0 1")
+            p = appendF64(out, p, x + w)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y + ry)
+            p = appendSpaced(out, p, b" L")
+            p = appendF64(out, p, x + w)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y + h - ry)
+            p = appendSpaced(out, p, b" A")
+            p = appendF64(out, p, rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, ry)
+            p = appendSpaced(out, p, b" 0 0 1")
+            p = appendF64(out, p, x + w - rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y + h)
+            p = appendSpaced(out, p, b" L")
+            p = appendF64(out, p, x + rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y + h)
+            p = appendSpaced(out, p, b" A")
+            p = appendF64(out, p, rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, ry)
+            p = appendSpaced(out, p, b" 0 0 1")
+            p = appendF64(out, p, x)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y + h - ry)
+            p = appendSpaced(out, p, b" L")
+            p = appendF64(out, p, x)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y + ry)
+            p = appendSpaced(out, p, b" A")
+            p = appendF64(out, p, rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, ry)
+            p = appendSpaced(out, p, b" 0 0 1")
+            p = appendF64(out, p, x + rx)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y)
+            return text.Put(out, p, b" Z")
+        }
+        p = appendSpaced(out, p, b"M")
+        p = appendF64(out, p, x)
+        p = appendSpaced(out, p, b"")
+        p = appendF64(out, p, y)
+        p = appendSpaced(out, p, b" h")
+        p = appendF64(out, p, w)
+        p = appendSpaced(out, p, b" v")
+        p = appendF64(out, p, h)
+        p = appendSpaced(out, p, b" h")
+        p = appendF64(out, p, -w)
+        return text.Put(out, p, b" Z")
+    }
+    if text.Equal(tag, b"circle") || text.Equal(tag, b"ellipse") {
+        let cx = attrF64(doc, idx, b"cx", 0.0)
+        let cy = attrF64(doc, idx, b"cy", 0.0)
+        let rx = if text.Equal(tag, b"circle") {
+            attrF64(doc, idx, b"r", 0.0)
+        } else {
+            attrF64(doc, idx, b"rx", 0.0)
+        }
+        let ry = if text.Equal(tag, b"circle") {
+            rx
+        } else {
+            attrF64(doc, idx, b"ry", 0.0)
+        }
+        if rx <= 0.0 || ry <= 0.0 {
+            return 0
+        }
+        p = appendSpaced(out, p, b"M")
+        p = appendF64(out, p, cx - rx)
+        p = appendSpaced(out, p, b"")
+        p = appendF64(out, p, cy)
+        p = appendSpaced(out, p, b" A")
+        p = appendF64(out, p, rx)
+        p = appendSpaced(out, p, b"")
+        p = appendF64(out, p, ry)
+        p = appendSpaced(out, p, b" 0 1 0")
+        p = appendF64(out, p, cx + rx)
+        p = appendSpaced(out, p, b"")
+        p = appendF64(out, p, cy)
+        p = appendSpaced(out, p, b" A")
+        p = appendF64(out, p, rx)
+        p = appendSpaced(out, p, b"")
+        p = appendF64(out, p, ry)
+        p = appendSpaced(out, p, b" 0 1 0")
+        p = appendF64(out, p, cx - rx)
+        p = appendSpaced(out, p, b"")
+        p = appendF64(out, p, cy)
+        return text.Put(out, p, b" Z")
+    }
+    if text.Equal(tag, b"line") {
+        *forceNoFill = true
+        let x1 = attrF64(doc, idx, b"x1", 0.0)
+        let y1 = attrF64(doc, idx, b"y1", 0.0)
+        let x2 = attrF64(doc, idx, b"x2", 0.0)
+        let y2 = attrF64(doc, idx, b"y2", 0.0)
+        p = appendSpaced(out, p, b"M")
+        p = appendF64(out, p, x1)
+        p = appendSpaced(out, p, b"")
+        p = appendF64(out, p, y1)
+        p = appendSpaced(out, p, b" L")
+        p = appendF64(out, p, x2)
+        p = appendSpaced(out, p, b"")
+        return appendF64(out, p, y2)
+    }
+    if text.Equal(tag, b"polyline") || text.Equal(tag, b"polygon") {
+        let pts = GetAttr(doc, idx, b"points") ?? b""
+        var pos: usize
+        var count: usize
+        while pos < pts.len && count < 64 && p + 32 < out.len {
+            let x = coordinate(pts, &mut pos)
+            if x.is_none() {
+                break
+            }
+            let y = coordinate(pts, &mut pos)
+            if y.is_none() {
+                break
+            }
+            p = appendSpaced(out, p, if count == 0 {
+                b"M"
+            } else {
+                b" L"
+            })
+            p = appendF64(out, p, x.val)
+            p = appendSpaced(out, p, b"")
+            p = appendF64(out, p, y.val)
+            count += 1
+        }
+        if count < 2 {
+            return 0
+        }
+        if text.Equal(tag, b"polygon") {
+            p = text.Put(out, p, b" Z")
+        }
+        return p
+    }
+    return 0
+}
+
 func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize) -> bool {
     let node = &vectorDoc.nodes[idx as usize]
     if node.display == DISP_NONE || node.kind != NODE_ELEM {
         return true
     }
     let tag = NodeTag(&vectorDoc, idx)
-    if !text.Equal(tag, b"svg") && !text.Equal(tag, b"g") && !text.Equal(tag, b"path") {
+    let isBasic = text.Equal(tag, b"rect") || text.Equal(tag, b"circle") || text.Equal(tag, b"ellipse") || text.Equal(tag, b"line") || text.Equal(tag, b"polyline") || text.Equal(tag, b"polygon")
+    if !text.Equal(tag, b"svg") && !text.Equal(tag, b"g") && !text.Equal(tag, b"path") && !isBasic {
         return true
     }
     let oldLeft = r.left
@@ -88,9 +310,24 @@ func vectorShapes(r: &mut PathRaster, idx: i32, parity: bool, drawn: &mut usize)
     } else {
         parity
     }
-    if text.Equal(tag, b"path") {
-        let path = GetAttr(&vectorDoc, idx, b"d") ?? b""
-        if !node.skipFill {
+    if text.Equal(tag, b"path") || isBasic {
+        var shapeBuf: [2048]u8
+        var forceNoFill = false
+        var path: []u8 = b""
+        if isBasic {
+            let sn = buildBasicShapePath(&vectorDoc, idx, tag, shapeBuf[..], &mut forceNoFill)
+            if sn == 0 {
+                r.sx = oldSx
+                r.sy = oldSy
+                r.left = oldLeft
+                r.top = oldTop
+                return true
+            }
+            path = shapeBuf[0..sn].as_str().bytes()
+        } else {
+            path = GetAttr(&vectorDoc, idx, b"d") ?? b""
+        }
+        if !node.skipFill && !forceNoFill {
             if !fillPath(r, path, node.fg, evenOdd) {
                 return false
             }

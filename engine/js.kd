@@ -58,6 +58,8 @@ const (
     JAbortSig: u8 = 45
     JResizeObs: u8 = 46
     JInterObs: u8 = 47
+    JCustomEvent: u8 = 48
+    JFormData: u8 = 49
     JBad: u8 = 255
 )
 
@@ -652,7 +654,7 @@ func jsName(vm: &mut Runtime, scope: usize, key: Value) -> Value {
     if text.Equal(name, b"navigator") {
         return Value.{ kind: JNavigator }
     }
-    let globals = ["ResizeObserver", "IntersectionObserver", "AbortController", "AbortSignal", "btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "getComputedStyle", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Intl", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "NodeFilter", "cancelAnimationFrame", "requestAnimationFrame", "URL", "URLSearchParams", "Array", "location", "history", "parseInt", "parseFloat", "isFinite", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
+    let globals = ["performance", "Event", "CustomEvent", "structuredClone", "FormData", "ResizeObserver", "IntersectionObserver", "AbortController", "AbortSignal", "btoa", "atob", "XMLHttpRequest", "Element", "Node", "HTMLElement", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "matchMedia", "getComputedStyle", "ArrayBuffer", "DataView", "Uint32Array", "Int8Array", "Uint8Array", "Uint16Array", "Int32Array", "MutationObserver", "Proxy", "Reflect", "Boolean", "Function", "Symbol", "Object", "Date", "Intl", "Math", "RegExp", "TypeError", "RangeError", "SyntaxError", "Error", "Map", "WeakMap", "Set", "WeakSet", "console", "JSON", "Promise", "fetch", "queueMicrotask", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "NodeFilter", "cancelAnimationFrame", "requestAnimationFrame", "URL", "URLSearchParams", "Array", "location", "history", "parseInt", "parseFloat", "isFinite", "isNaN", "String", "Number", "addEventListener", "removeEventListener"]
     for i in 0..globals.len {
         if text.Equal(name, globals[i].bytes()) {
             return Value.{ kind: JNative, n: key.n, size: key.size }

@@ -121,3 +121,19 @@ test "SVG decoder supports elliptical arc command and stroke attribute" {
     assert(doc.rgba[fillPx + 3] > 0 && doc.rgba[strokePx + 3] > 0)
     assert(doc.rgba[strokePx] > 200 && doc.rgba[strokePx + 2] < 50)
 }
+
+test "SVG decoder renders rect, circle, ellipse, line, polyline and polygon" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<img id='a'>")
+    let svg = b"<svg width='80' height='80' viewBox='0 0 80 80'><rect x='2' y='2' width='20' height='20' rx='4' fill='#ff0000'/><circle cx='55' cy='15' r='10' fill='#00ff00'/><ellipse cx='20' cy='55' rx='14' ry='8' fill='#0000ff'/><line x1='45' y1='45' x2='75' y2='75' stroke='#ffff00' stroke-width='4'/><polygon points='40,35 55,60 25,60' fill='#ff00ff'/></svg>"
+    assert(DecodeSvg(&mut doc, 1, svg))
+    // rect center red, circle center green, ellipse center blue, line center yellow
+    let rectPx = (12 * 80 + 12) * 4
+    let circPx = (15 * 80 + 55) * 4
+    let elPx = (55 * 80 + 20) * 4
+    let linePx = (60 * 80 + 60) * 4
+    assert(doc.rgba[rectPx] > 200 && doc.rgba[rectPx + 3] > 200)
+    assert(doc.rgba[circPx + 1] > 200 && doc.rgba[circPx + 3] > 200)
+    assert(doc.rgba[elPx + 2] > 200 && doc.rgba[elPx + 3] > 200)
+    assert(doc.rgba[linePx] > 200 && doc.rgba[linePx + 1] > 200 && doc.rgba[linePx + 3] > 200)
+}

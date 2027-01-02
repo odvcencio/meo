@@ -24,7 +24,7 @@ func markObject(g: &mut LiveGraph, i: usize) {
 }
 
 func refersToObject(v: Value) -> bool {
-    return objectLike(v) || v.kind == JObserver || v.kind == JMap || v.kind == JSet || v.kind == JPromise || v.kind == JAbortCtrl || v.kind == JAbortSig || v.kind == JResizeObs || v.kind == JInterObs
+    return objectLike(v) || v.kind == JObserver || v.kind == JMap || v.kind == JSet || v.kind == JPromise || v.kind == JAbortCtrl || v.kind == JAbortSig || v.kind == JResizeObs || v.kind == JInterObs || v.kind == JCustomEvent || v.kind == JFormData
 }
 
 func markValue(g: &mut LiveGraph, v: Value) {

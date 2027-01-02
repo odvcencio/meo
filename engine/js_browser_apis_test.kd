@@ -376,3 +376,27 @@ test "ResizeObserver and IntersectionObserver deliver element geometry" {
     let log = st.console_buf[..st.console_len].as_str()
     assert(log == "120 60 true 1\n", "{}", log)
 }
+
+test "performance.now, CustomEvent dispatch, structuredClone and safe FormData work" {
+    var doc: Document
+    var st: ScriptState
+    InitScript(&mut st)
+    ParseHtml(&mut doc, b"<form id='f'><input name='user' value='alice'><input type='password' name='pw' value='canary'><input type='hidden' name='tok' value='hsec'><button id='btn'>Go</button></form>")
+    let code = """
+    let gotDetail = '';
+    const f = document.getElementById('f');
+    const btn = document.getElementById('btn');
+    f.addEventListener('ping', e => { gotDetail = e.detail.msg; e.preventDefault(); });
+    const ev = new CustomEvent('ping', {bubbles: true, cancelable: true, detail: {msg: 'hi'}});
+    const notCancelled = btn.dispatchEvent(ev);
+    const orig = {a: 1, nested: [2, 3]};
+    const copy = structuredClone(orig);
+    copy.nested[0] = 99;
+    const fd = new FormData(f);
+    fd.append('extra', 'ok');
+    console.log(performance.now() >= 0, gotDetail, notCancelled, ev.defaultPrevented, orig.nested[0], fd.get('user'), fd.has('pw'), fd.has('tok'), fd.get('extra'));
+    """
+    assert(runClassic(&mut st, &mut doc, code.bytes()))
+    let log = st.console_buf[..st.console_len].as_str()
+    assert(log == "true hi false true 2 alice false false ok\n", "{}", log)
+}

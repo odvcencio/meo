@@ -398,6 +398,24 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
                 }
             }
         }
+    } else if protocol.eqAsciiCI(prop, b"visibility") {
+        let s = text.TrimAscii(val)
+        if protocol.eqAsciiCI(s, b"hidden") || protocol.eqAsciiCI(s, b"collapse") {
+            node.visibilityHidden = true
+        } else if protocol.eqAsciiCI(s, b"visible") {
+            node.visibilityHidden = false
+        }
+    } else if protocol.eqAsciiCI(prop, b"text-transform") {
+        let s = text.TrimAscii(val)
+        if protocol.eqAsciiCI(s, b"uppercase") {
+            node.textTransform = 1u8
+        } else if protocol.eqAsciiCI(s, b"lowercase") {
+            node.textTransform = 2u8
+        } else if protocol.eqAsciiCI(s, b"capitalize") {
+            node.textTransform = 3u8
+        } else if protocol.eqAsciiCI(s, b"none") {
+            node.textTransform = 0u8
+        }
     } else if protocol.eqAsciiCI(prop, b"overflow") || protocol.eqAsciiCI(prop, b"overflow-x") || protocol.eqAsciiCI(prop, b"overflow-y") {
         let s = text.TrimAscii(val)
         if protocol.eqAsciiCI(s, b"hidden") || protocol.eqAsciiCI(s, b"clip") {
@@ -492,12 +510,36 @@ func applyValue(doc: &mut Document, idx: i32, prop: []u8, val: []u8) {
         }
     } else if protocol.eqAsciiCI(prop, b"border") {
         node.has_border = !text.Equal(val, b"none") && !text.Equal(val, b"0") && !text.Equal(val, b"0px")
+        node.borderEdges = 0u8
         let hashOpt = text.FindByte(val, 35u8)
         if hashOpt.is_some() {
             let c = ParseColor(val[hashOpt.val..val.len])
             if c.is_some() {
                 doc.nodes[idx as usize].border_color = c.val
             }
+        }
+    } else if protocol.eqAsciiCI(prop, b"border-top") || protocol.eqAsciiCI(prop, b"border-right") || protocol.eqAsciiCI(prop, b"border-bottom") || protocol.eqAsciiCI(prop, b"border-left") {
+        let edgeBit: u8 = if protocol.eqAsciiCI(prop, b"border-top") {
+            1u8
+        } else if protocol.eqAsciiCI(prop, b"border-right") {
+            2u8
+        } else if protocol.eqAsciiCI(prop, b"border-bottom") {
+            4u8
+        } else {
+            8u8
+        }
+        if !text.Equal(val, b"none") && !text.Equal(val, b"0") && !text.Equal(val, b"0px") {
+            node.has_border = true
+            node.borderEdges |= edgeBit
+            let hashOpt = text.FindByte(val, 35u8)
+            if hashOpt.is_some() {
+                let c = ParseColor(val[hashOpt.val..val.len])
+                if c.is_some() {
+                    node.border_color = c.val
+                }
+            }
+        } else {
+            node.borderEdges &= (255u8 ^ edgeBit)
         }
     } else if protocol.eqAsciiCI(prop, b"border-color") {
         let c = ParseColor(val)
@@ -759,6 +801,9 @@ func ApplyStylesAt(doc: &mut Document, width: i32) {
         node.hasGrad = false
         node.gradEnd = 0u32
         node.gradHorizontal = false
+        node.visibilityHidden = parent.visibilityHidden
+        node.borderEdges = 0u8
+        node.textTransform = parent.textTransform
         node.flex_row = true
         node.fg = parent.fg
         node.font_scale = parent.font_scale

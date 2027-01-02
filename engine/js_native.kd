@@ -381,6 +381,107 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
             JInts
         }, first)
     }
+    if receiver.kind == JNative && rawValue(vm, receiver).as_str() == "performance" && method == "now" {
+        return num(vm.elapsedMillis as i32)
+    }
+    if global && (method == "Event" || method == "CustomEvent") {
+        let ev = allocObject(vm, JCustomEvent, 0)
+        let evType = if args.len > 0 {
+            jsString(vm, jsText(vm, args[0]))
+        } else {
+            jsString(vm, b"")
+        }
+        var bubbles = false
+        var cancelable = false
+        var detail = Value.{ kind: JNull }
+        if args.len >= 2 && objectLike(args[1]) {
+            bubbles = truth(readMember(vm, args[1].n as usize, jsString(vm, b"bubbles")))
+            cancelable = truth(readMember(vm, args[1].n as usize, jsString(vm, b"cancelable")))
+            if method == "CustomEvent" {
+                let d = readMember(vm, args[1].n as usize, jsString(vm, b"detail"))
+                if d.kind != JUndefined {
+                    detail = d
+                }
+            }
+        }
+        putMember(vm, ev.n as usize, jsString(vm, b"type"), evType)
+        putMember(vm, ev.n as usize, jsString(vm, b"detail"), detail)
+        putMember(vm, ev.n as usize, jsString(vm, b"bubbles"), boolean(bubbles))
+        putMember(vm, ev.n as usize, jsString(vm, b"cancelable"), boolean(cancelable))
+        putMember(vm, ev.n as usize, jsString(vm, b"defaultPrevented"), boolean(false))
+        putMember(vm, ev.n as usize, jsString(vm, b"stopped"), boolean(false))
+        vm.keep = true
+        return ev
+    }
+    if receiver.kind == JCustomEvent {
+        if method == "preventDefault" {
+            if truth(readMember(vm, receiver.n as usize, jsString(vm, b"cancelable"))) {
+                putMember(vm, receiver.n as usize, jsString(vm, b"defaultPrevented"), boolean(true))
+            }
+            return Value.{  }
+        }
+        if method == "stopPropagation" || method == "stopImmediatePropagation" {
+            putMember(vm, receiver.n as usize, jsString(vm, b"stopped"), boolean(true))
+            return Value.{  }
+        }
+    }
+    if global && method == "structuredClone" {
+        var budget = 256usize
+        return cloneValueBounded(vm, first, 0, &mut budget)
+    }
+    if global && method == "FormData" {
+        let fd = allocObject(vm, JFormData, 0)
+        let keys = allocObject(vm, JArray, 0)
+        let vals = allocObject(vm, JArray, 0)
+        putMember(vm, fd.n as usize, jsString(vm, b"_k"), keys)
+        putMember(vm, fd.n as usize, jsString(vm, b"_v"), vals)
+        if args.len >= 1 && args[0].kind == JElement && args[0].n > 0 && text.Equal(NodeTag(doc, args[0].n), b"form") {
+            collectFormData(vm, doc, args[0].n, keys, vals)
+        }
+        vm.keep = true
+        return fd
+    }
+    if receiver.kind == JFormData {
+        return formDataCall(vm, receiver, method, args)
+    }
+    if (global || receiver.kind == JElement) && method == "dispatchEvent" && first.kind == JCustomEvent {
+        let startNode = if global {
+            0i32
+        } else {
+            receiver.n
+        }
+        let evType = readMember(vm, first.n as usize, jsString(vm, b"type"))
+        let bubbles = truth(readMember(vm, first.n as usize, jsString(vm, b"bubbles")))
+        putMember(vm, first.n as usize, jsString(vm, b"target"), if global {
+            Value.{ kind: JObject, n: 1 }
+        } else {
+            receiver
+        })
+        let lCount = vm.listenerCount
+        var cur = startNode
+        while cur >= 0 {
+            putMember(vm, first.n as usize, jsString(vm, b"currentTarget"), element(cur))
+            for i in 0..lCount {
+                let h = vm.listeners[i]
+                if h.node == cur && same(vm, h.event, evType) {
+                    let cbArgs = [first]
+                    let _r = invokeJs(st, doc, h.callback, cbArgs[..], element(cur))
+                    if truth(readMember(vm, first.n as usize, jsString(vm, b"stopped"))) {
+                        cur = -1i32
+                        break
+                    }
+                }
+            }
+            if cur < 0 || !bubbles {
+                break
+            }
+            if cur == 0 {
+                break
+            }
+            cur = doc.nodes[cur as usize].parent
+        }
+        return boolean(!truth(readMember(vm, first.n as usize, jsString(vm, b"defaultPrevented"))))
+    }
     if global && method == "AbortController" {
         let ctrl = allocObject(vm, JAbortCtrl, 0)
         let sig = allocObject(vm, JAbortSig, 0)
@@ -1226,6 +1327,171 @@ func nativeCall(st: &mut ScriptState, doc: &mut Document, receiver: Value, metho
         }
         let _task = queueJs(vm, JsJob.{ kind: TimerJob, repeating: method == "setInterval", fn: first, arg: num(delay), key: id, depends: timestamp })
         return id
+    }
+    return jsFail(vm)
+}
+
+func cloneValueBounded(vm: &mut Runtime, v: Value, depth: usize, budget: &mut usize) -> Value {
+    if depth >= 16 || *budget == 0 {
+        return Value.{  }
+    }
+    if v.kind == JArray {
+        *budget -= 1
+        let out = allocObject(vm, JArray, 0)
+        let n = sequenceLength(vm, v)
+        for i in 0..n {
+            let item = readMember(vm, v.n as usize, num(i as i32))
+            jsPush(vm, out, cloneValueBounded(vm, item, depth + 1, budget))
+        }
+        return out
+    }
+    if v.kind == JObject {
+        *budget -= 1
+        let out = allocObject(vm, JObject, 0)
+        var i = vm.objects[v.n as usize].head
+        while i != 0 && *budget > 0 {
+            let m = vm.props[i]
+            if m.key.kind == JString {
+                let cv = cloneValueBounded(vm, m.value, depth + 1, budget)
+                putMember(vm, out.n as usize, m.key, cv)
+            }
+            i = m.prev
+        }
+        return out
+    }
+    return v
+}
+
+func collectFormData(vm: &mut Runtime, doc: &Document, formIdx: i32, keys: Value, vals: Value) {
+    var cur = doc.nodes[formIdx as usize].first_child
+    while cur > 0 {
+        let nd = &doc.nodes[cur as usize]
+        if nd.kind == NODE_ELEM && !nd.disabled && !nd.privateInput && GetAttr(doc, cur, b"disabled").is_none() && !disabledByGroup(doc, cur) {
+            let tag = NodeTag(doc, cur)
+            let name = GetAttr(doc, cur, b"name") ?? b""
+            if name.len > 0 {
+                if text.Equal(tag, b"input") {
+                    let typ = GetAttr(doc, cur, b"type") ?? b"text"
+                    let isToggle = protocol.eqAsciiCI(typ, b"checkbox") || protocol.eqAsciiCI(typ, b"radio")
+                    if !protocol.eqAsciiCI(typ, b"password") && !protocol.eqAsciiCI(typ, b"hidden") && !protocol.eqAsciiCI(typ, b"file") && (!isToggle || nd.checked) {
+                        let val = GetAttr(doc, cur, b"value") ?? (if isToggle {
+                            b"on"
+                        } else {
+                            b""
+                        })
+                        jsPush(vm, keys, jsString(vm, name))
+                        jsPush(vm, vals, jsString(vm, val))
+                    }
+                } else if text.Equal(tag, b"textarea") {
+                    var area: [2049]u8
+                    let size = CollectText(doc, cur, area[..], 0)
+                    if size < area.len {
+                        let val = GetAttr(doc, cur, b"value") ?? area[..size]
+                        jsPush(vm, keys, jsString(vm, name))
+                        jsPush(vm, vals, jsString(vm, val))
+                    }
+                } else if text.Equal(tag, b"select") {
+                    let choice = selectValue(doc, cur)
+                    if choice.is_some() {
+                        jsPush(vm, keys, jsString(vm, name))
+                        jsPush(vm, vals, jsString(vm, choice.val))
+                    }
+                }
+            }
+        }
+        if nd.first_child > 0 {
+            cur = nd.first_child
+        } else {
+            while cur != formIdx && doc.nodes[cur as usize].next_sibling < 0 {
+                cur = doc.nodes[cur as usize].parent
+            }
+            if cur == formIdx {
+                break
+            }
+            cur = doc.nodes[cur as usize].next_sibling
+        }
+    }
+}
+
+func formDataCall(vm: &mut Runtime, receiver: Value, method: str, args: []Value) -> Value {
+    let keys = readMember(vm, receiver.n as usize, jsString(vm, b"_k"))
+    let vals = readMember(vm, receiver.n as usize, jsString(vm, b"_v"))
+    if keys.kind != JArray || vals.kind != JArray {
+        return jsFail(vm)
+    }
+    if args.len == 0 {
+        return jsFail(vm)
+    }
+    let key = jsString(vm, jsText(vm, args[0]))
+    let n = sequenceLength(vm, keys)
+    if method == "append" && args.len >= 2 {
+        jsPush(vm, keys, key)
+        jsPush(vm, vals, jsString(vm, jsText(vm, args[1])))
+        return Value.{  }
+    }
+    if method == "set" && args.len >= 2 {
+        let newKeys = allocObject(vm, JArray, 0)
+        let newVals = allocObject(vm, JArray, 0)
+        var replaced = false
+        for i in 0..n {
+            let k = readMember(vm, keys.n as usize, num(i as i32))
+            if same(vm, k, key) {
+                if !replaced {
+                    jsPush(vm, newKeys, key)
+                    jsPush(vm, newVals, jsString(vm, jsText(vm, args[1])))
+                    replaced = true
+                }
+            } else {
+                jsPush(vm, newKeys, k)
+                jsPush(vm, newVals, readMember(vm, vals.n as usize, num(i as i32)))
+            }
+        }
+        if !replaced {
+            jsPush(vm, newKeys, key)
+            jsPush(vm, newVals, jsString(vm, jsText(vm, args[1])))
+        }
+        putMember(vm, receiver.n as usize, jsString(vm, b"_k"), newKeys)
+        putMember(vm, receiver.n as usize, jsString(vm, b"_v"), newVals)
+        return Value.{  }
+    }
+    if method == "delete" {
+        let newKeys = allocObject(vm, JArray, 0)
+        let newVals = allocObject(vm, JArray, 0)
+        for i in 0..n {
+            let k = readMember(vm, keys.n as usize, num(i as i32))
+            if !same(vm, k, key) {
+                jsPush(vm, newKeys, k)
+                jsPush(vm, newVals, readMember(vm, vals.n as usize, num(i as i32)))
+            }
+        }
+        putMember(vm, receiver.n as usize, jsString(vm, b"_k"), newKeys)
+        putMember(vm, receiver.n as usize, jsString(vm, b"_v"), newVals)
+        return Value.{  }
+    }
+    if method == "has" {
+        for i in 0..n {
+            if same(vm, readMember(vm, keys.n as usize, num(i as i32)), key) {
+                return boolean(true)
+            }
+        }
+        return boolean(false)
+    }
+    if method == "get" {
+        for i in 0..n {
+            if same(vm, readMember(vm, keys.n as usize, num(i as i32)), key) {
+                return readMember(vm, vals.n as usize, num(i as i32))
+            }
+        }
+        return Value.{ kind: JNull }
+    }
+    if method == "getAll" {
+        let out = allocObject(vm, JArray, 0)
+        for i in 0..n {
+            if same(vm, readMember(vm, keys.n as usize, num(i as i32)), key) {
+                jsPush(vm, out, readMember(vm, vals.n as usize, num(i as i32)))
+            }
+        }
+        return out
     }
     return jsFail(vm)
 }

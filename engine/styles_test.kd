@@ -311,3 +311,40 @@ test "CSS overflow hidden clips children and box-shadow/linear-gradient paint" {
     }
     assert(foundGreenClipped && gradBands >= 8)
 }
+
+test "CSS visibility hidden, border-bottom edge, and text-transform uppercase work" {
+    var doc: Document
+    ParseHtml(&mut doc, b"<html><body style='background:#ffffff'><div id='wrap' style='visibility:hidden;background:#ff0000'><p id='hid'>secret</p><span id='vis' style='visibility:visible;text-transform:uppercase;border-bottom:1px solid #0000ff'>hello</span></div></body></html>")
+    ApplyStylesAt(&mut doc, 640)
+    let _h = Layout(&mut doc, 640)
+    let wrap = FindById(&doc, b"wrap") as usize
+    let vis = FindById(&doc, b"vis") as usize
+    assert(doc.nodes[wrap].visibilityHidden && !doc.nodes[vis].visibilityHidden)
+    assert(doc.nodes[vis].borderEdges == 4u8 && doc.nodes[vis].textTransform == 1u8)
+    var ps: PaintState
+    var dl: [65536]u8
+    let _dn = Paint(&doc, 640, 480, &mut ps, dl[..])
+    var sawRed = false
+    var sawSecret = false
+    var sawHello = false
+    var sawEdge = false
+    for i in 0..ps.cmd_count {
+        let cmd = ps.cmds[i]
+        if cmd.kind == protocol.CMD_FILL_RECT && cmd.color == 0xff0000u32 {
+            sawRed = true
+        }
+        if cmd.kind == protocol.CMD_FILL_RECT && cmd.color == 0x0000ffu32 && cmd.h == 1 {
+            sawEdge = true
+        }
+        if cmd.kind == protocol.CMD_TEXT_RUN {
+            let txt = ps.pool[cmd.text_off as usize..(cmd.text_off + cmd.text_len) as usize].as_str()
+            if str.contains(txt, "secret") {
+                sawSecret = true
+            }
+            if str.contains(txt, "HELLO") {
+                sawHello = true
+            }
+        }
+    }
+    assert(!sawRed && !sawSecret && sawHello && sawEdge)
+}
